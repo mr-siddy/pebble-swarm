@@ -58,12 +58,13 @@ class Rate:
 
 
 def price(usage: Usage, rate: Rate) -> int:
-    """Cost in micros, rounded up so metering never under-charges."""
+    """Cost in micros, rounded up so metering never under-charges. Without a price of their own,
+    tokens written to the cache cost what other input does."""
     total = (
         usage.input_tokens * rate.input_per_mtok
         + usage.output_tokens * rate.output_per_mtok
         + usage.cache_read_tokens * rate.cache_read_per_mtok
-        + usage.cache_write_tokens * rate.cache_write_per_mtok
+        + usage.cache_write_tokens * (rate.cache_write_per_mtok or rate.input_per_mtok)
     )
     return -(-total // TOKENS_PER_MTOK)
 

@@ -81,5 +81,6 @@ if __name__ == "__main__":
         ("claude_opus45", "claude", "claude-opus-4-5", P, None),
         ("codex_gpt55", "codex", "gpt-5.5", P, None),
         ("codex_gpt55_nosearch", "codex", "gpt-5.5", P, 'web_search = "disabled"'),
+        ("codex_gpt62", "codex", "gpt-6.2-sol", P, None),
     ]
     main(out, [r for r in runs if which == "all" or r[0] in which.split(",")])

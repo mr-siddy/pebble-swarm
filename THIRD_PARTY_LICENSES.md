@@ -21,7 +21,8 @@ The built web app contains code or fonts from these npm packages. Their licence 
 | [react-dom](https://www.npmjs.com/package/react-dom/v/19.3.1) | 19.3.1 | MIT |
 | [react-use-measure](https://www.npmjs.com/package/react-use-measure/v/2.1.7) | 2.1.7 | MIT |
 | [scheduler](https://www.npmjs.com/package/scheduler/v/0.28.0) | 0.28.0 | MIT |
-| [three](https://www.npmjs.com/package/three/v/0.170.0) | 0.170.0 | MIT |
+| [suspend-react](https://www.npmjs.com/package/suspend-react/v/0.1.3) | 0.1.3 | MIT |
+| [three](https://www.npmjs.com/package/three/v/0.187.0) | 0.187.0 | MIT |
 | [use-sync-external-store](https://www.npmjs.com/package/use-sync-external-store/v/1.7.0) | 1.7.0 | MIT |
 | [zustand](https://www.npmjs.com/package/zustand/v/5.1.0) | 5.1.0 | MIT |
 
@@ -529,12 +530,38 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### three 0.170.0 (MIT)
+### suspend-react 0.1.3 (MIT)
+
+```text
+MIT License
+
+Copyright (c) 2021 Paul Henschel
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### three 0.187.0 (MIT)
 
 ```text
 The MIT License
 
-Copyright © 2010-2024 three.js authors
+Copyright © 2010-2026 three.js authors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -4,7 +4,7 @@ Bug reports, results with local models, example tasks and code are all welcome. 
 
 ## Set up a checkout
 
-You need git, [uv](https://docs.astral.sh/uv/getting-started/installation/), [Node.js](https://nodejs.org/) 18 or later with npm, and Docker, running.
+You need git, [uv](https://docs.astral.sh/uv/getting-started/installation/), [Node.js](https://nodejs.org/) 22.12 or later with npm, and Docker, running.
 
 ```sh
 git clone https://github.com/mr-siddy/pebble-swarm

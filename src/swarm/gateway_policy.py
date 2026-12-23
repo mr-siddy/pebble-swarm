@@ -17,6 +17,11 @@ blocks (returned instead of `thinking` when the provider redacts), base64/text `
 (Claude Code's Read on a PDF), `cache_control` with the default 5-minute TTL anywhere, the
 `clear_tool_uses_20250919` context edit, OpenAI assistant `output_text`/`refusal` parts (history
 of earlier turns) and `tool_choice` none/required.
+
+For OpenAI's newer models (gpt-5.6 and later) Codex sends its tools in the input, as an
+`additional_tools` item, and `reasoning.context` (which earlier reasoning in the request the model sees;
+nothing is stored or fetched). The tools in that item follow the same rule as `tools`: only those that
+Codex runs itself, in the groups it needs.
 """
 from __future__ import annotations
 
@@ -40,6 +45,7 @@ FORWARD_REQUEST_HEADERS = {
     "openai": frozenset({
         "accept", "user-agent", "originator", "session-id", "thread-id", "x-codex-beta-features",
         "x-codex-exclude", "x-codex-exclude-stream-fields", "x-codex-turn-metadata", "x-codex-window-id",
+        "x-openai-internal-codex-responses-lite",      # sent with `additional_tools`
     }),
 }
 # Response headers passed back to the agent (all others, e.g. organisation ids and rate-limit
@@ -227,6 +233,10 @@ O_TOP = frozenset({"model", "input", "tools", "tool_choice", "parallel_tool_call
                    "stream", "include", "prompt_cache_key", "text", "client_metadata", "max_output_tokens"})
 O_INCLUDE = frozenset({"reasoning.encrypted_content"})
 O_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
+O_CONTEXTS = frozenset({"auto", "current_turn", "all_turns"})
+# Tool groups inside `additional_tools`. Not `collaboration` (sub-agents): swarm.agents switches it off.
+O_TOOL_GROUPS = frozenset({"functions", "clock"})
+ASK_USER_TOOLS = frozenset({"request_user_input_async", "send_message_to_user_async"})
 O_ROLES = frozenset({"user", "assistant", "developer", "system"})
 
 
@@ -249,6 +259,35 @@ def _o_part(part: Any, where: str, allowed: frozenset) -> None:
             raise PolicyError(f"{where}.image_url: only inline data: images are allowed")
         if "detail" in p:
             _one_of(p["detail"], {"auto", "low", "high", "original"}, f"{where}.detail")
+
+
+def _o_tool(tool: Any, where: str) -> None:
+    t = _obj(tool, where)
+    kind = t.get("type")
+    if kind == "function":
+        _keys(t, {"type", "name", "description", "parameters", "strict"}, where)
+    elif kind == "custom":
+        _keys(t, {"type", "name", "description", "format"}, where)
+    elif kind == "tool_search":
+        _keys(t, {"type", "execution", "description", "parameters"}, where)
+        _one_of(t.get("execution"), {"client"}, f"{where}.execution")
+    else:   # web_search, file_search, code_interpreter, image_generation, mcp, computer_use, ...
+        raise PolicyError(f"{where}.type: value {kind!r} is not allowed through this gateway")
+
+
+def _o_additional_tools(item: dict, where: str) -> None:
+    _keys(item, {"type", "id", "role", "tools"}, where)
+    _one_of(item.get("role"), {"developer"}, f"{where}.role")
+    for i, tool in enumerate(_list(item.get("tools"), f"{where}.tools")):
+        at = f"{where}.tools[{i}]"
+        t = _obj(tool, at)
+        if t.get("type") != "namespace":
+            _o_tool(t, at)
+            continue
+        _keys(t, {"type", "name", "description", "tools"}, at)
+        _one_of(t.get("name"), O_TOOL_GROUPS, f"{at}.name")
+        for j, inner in enumerate(_list(t.get("tools"), f"{at}.tools")):
+            _o_tool(inner, f"{at}.tools[{j}]")          # a group inside a group is refused there
 
 
 def _o_item(item: Any, where: str) -> None:
@@ -274,18 +313,27 @@ def _o_item(item: Any, where: str) -> None:
                 _o_part(part, f"{where}.output[{j}]", frozenset({"input_text", "input_image"}))
     elif kind == "reasoning":
         _keys(it, {"type", "id", "summary", "encrypted_content", "content", "status"}, where)
+    elif kind == "additional_tools":
+        _o_additional_tools(it, where)
     else:
         raise PolicyError(f"{where}.type: value {kind!r} is not allowed through this gateway")
 
 
 def drop_ask_user(body: dict) -> None:
-    """Remove codex's `message_user` tool group (request_user_input), sent for models without their
-    own tool set and impossible to switch off: nobody is there to answer. Other groups stay and are
-    refused by check_openai."""
+    """Remove codex's tools for asking the user, which cannot be switched off: nobody is there to
+    answer. They are the `message_user` group (models without their own tool set) or two functions
+    inside `additional_tools` (newer models). Everything else stays, for check_openai to judge."""
     tools = body.get("tools")
     if isinstance(tools, list):
         body["tools"] = [t for t in tools if not (isinstance(t, dict) and t.get("type") == "namespace"
                                                   and t.get("name") == "message_user")]
+    items = body.get("input")
+    for item in items if isinstance(items, list) else []:
+        groups = item.get("tools") if isinstance(item, dict) and item.get("type") == "additional_tools" else None
+        for group in groups if isinstance(groups, list) else []:
+            if isinstance(group, dict) and group.get("name") == "functions" and isinstance(group.get("tools"), list):
+                group["tools"] = [t for t in group["tools"]
+                                  if not (isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"] in ASK_USER_TOOLS)]
 
 
 def check_openai(body: dict) -> None:
@@ -300,7 +348,9 @@ def check_openai(body: dict) -> None:
         _one_of(inc, O_INCLUDE, f"include[{i}]")
     if "reasoning" in body:
         r = _obj(body["reasoning"], "reasoning")
-        _keys(r, {"effort", "summary"}, "reasoning")
+        _keys(r, {"effort", "summary", "context"}, "reasoning")
+        if "context" in r:
+            _one_of(r["context"], O_CONTEXTS, "reasoning.context")
         if "effort" in r:
             _one_of(r["effort"], O_EFFORTS, "reasoning.effort")
         if "summary" in r and r["summary"] is not None:
@@ -321,17 +371,7 @@ def check_openai(body: dict) -> None:
         for k, v in md.items():
             _str(v, f"client_metadata.{k}")
     for i, tool in enumerate(_list(body.get("tools", []), "tools")):
-        t = _obj(tool, f"tools[{i}]")
-        kind = t.get("type")
-        if kind == "function":
-            _keys(t, {"type", "name", "description", "parameters", "strict"}, f"tools[{i}]")
-        elif kind == "custom":
-            _keys(t, {"type", "name", "description", "format"}, f"tools[{i}]")
-        elif kind == "tool_search":
-            _keys(t, {"type", "execution", "description", "parameters"}, f"tools[{i}]")
-            _one_of(t.get("execution"), {"client"}, f"tools[{i}].execution")
-        else:   # web_search, file_search, code_interpreter, image_generation, mcp, computer_use, ...
-            raise PolicyError(f"tools[{i}].type: value {kind!r} is not allowed through this gateway")
+        _o_tool(tool, f"tools[{i}]")
     inp = body.get("input")
     if not isinstance(inp, str):
         for i, item in enumerate(_list(inp, "input")):

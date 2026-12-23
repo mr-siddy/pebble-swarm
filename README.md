@@ -1,4 +1,12 @@
-# Pebble Swarm
+<h1 align="center">
+  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/banner.jpg" alt="Pebble Swarm: Open Decentral Swarm Intelligence for Humankind" width="100%">
+</h1>
+
+<p align="center">
+  <a href="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.mp4"><img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.webp" alt="Video, 20 seconds: agents at work on an island, their patches being tested, then thousands of islands" width="100%"></a>
+  <br>
+  <sub>An example run, then the aim: many swarms together. Click to download the full-size video (9 MB).</sub>
+</p>
 
 Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex with a free model on your own computer) work on the same bug or slow program. They run in Docker containers on your computer, pass on what they tried and what failed, and only a fix that passes hidden tests, which the agents never see, is accepted. Every job ends with a signed result: the patch, the checks and the bill.
 
@@ -27,7 +35,7 @@ From PyPI (once published; it is not there yet):
 uv tool install pebble-swarm
 ```
 
-From a checkout, which also needs [Node.js](https://nodejs.org/) with npm to build the web app:
+From a checkout, which also needs [Node.js](https://nodejs.org/) 22.12 or later with npm to build the web app:
 
 ```sh
 git clone https://github.com/mr-siddy/pebble-swarm
@@ -74,6 +82,8 @@ pebble-swarm start
 pebble-swarm connect claude --api     # or: codex --api
 pebble-swarm submit tasks/invoice-rounding --source claude-api --cap 2 --wait
 ```
+
+With an OpenAI key, `--model gpt-6.2-sol` chooses a newer model that costs less than the default.
 
 Without `--source`, a job may use everything you have connected, also what costs money.
 

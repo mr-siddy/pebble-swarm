@@ -13,7 +13,7 @@ from swarm.money import Rate
 
 def test_default_file_loads_and_prices_both_default_models():
     rf = rates.load_rate_file()
-    assert rf.version == "2026-12-23"
+    assert rf.version == "2026-12-23.2"
     assert set(rf.default_models) == {"claude", "codex"}
     for agent, model in rf.default_models.items():
         assert (rates.SUPPLIERS[agent], model) in rf.rates

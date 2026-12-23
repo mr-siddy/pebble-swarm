@@ -32,8 +32,8 @@ SPDX = {"ISC License": "ISC", "Apache 2.0": "Apache-2.0", "PSF": "PSF-2.0",
 WINDOWS_ONLY = {"colorama": "BSD-3-Clause", "pywin32": "PSF-2.0", "tzdata": "Apache-2.0"}
 
 # In the npm lock file for the packages above them, but not in the built web app. built_packages() checks it.
-NOT_IN_BUILD = {"@babel/runtime", "@tweenjs/tween.js", "@webgpu/types", "base64-js", "buffer", "csstype", "fflate",
-                "ieee754", "meshoptimizer", "suspend-react"}
+NOT_IN_BUILD = {"@babel/runtime", "@dimforge/rapier3d-compat", "@tweenjs/tween.js", "@webgpu/types", "base64-js", "buffer",
+                "csstype", "fflate", "ieee754", "meshoptimizer"}
 
 MIT = """Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

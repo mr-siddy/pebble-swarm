@@ -190,6 +190,26 @@ def _codex_fix_turns(path: str, content: str) -> list[dict]:
             {"text": "Fixed the rounding.", "input_tokens": 600, "output_tokens": 20}]
 
 
+def test_newer_codex_model_with_an_api_key(swarmd, fake_stack, tmp_path):  # noqa: F811
+    """gpt-6.2-sol gets its tools as `additional_tools` and runs commands by writing JavaScript for `exec`."""
+    task, path, fixed = seed_task(tmp_path)
+    cmd = _codex_fix_turns(path, fixed)[0]["tool_calls"][0]["input"]
+    fake_stack.script(turns=[
+        {"tool_calls": [{"name": "exec", "input": f"text(await tools.exec_command({json.dumps(cmd)}));"}],
+         "input_tokens": 900, "output_tokens": 400},
+        {"text": "Fixed the rounding.", "input_tokens": 600, "output_tokens": 20}])
+    swarmd.start()
+    r = swarmd.cli("submit", str(task), "--agent", "codex", "--model", "gpt-6.2-sol", "--cap", CAP, "--ttl", "1h",
+                   "--wait", "--poll", "1")
+    job_id = _job_id(r.stdout)
+    assert r.returncode == 0, swarmd.dump(job_id)
+    bodies = [json.loads(q["body"]) for q in fake_stack.requests()]
+    assert {b["model"] for b in bodies} == {"gpt-6.2-sol"}
+    (tools,) = [i for i in bodies[0]["input"] if i["type"] == "additional_tools"]
+    assert {g["name"]: [t["name"] for t in g["tools"]] for g in tools["tools"]} == {"functions": ["exec", "wait"], "clock": ["sleep"]}
+    assert job_checks(swarmd.database_url, job_id, swarmd.home)["job"]["outcome"] == "accepted"
+
+
 def _connect_local_model(swarmd) -> None:
     r = swarmd.cli("connect", "endpoint", "--name", "local", "--base-url", f"http://{FAKE}:9999/v1",
                    "--model", "qwen3-coder", "--context", "65536")

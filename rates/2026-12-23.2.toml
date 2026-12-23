@@ -17,16 +17,16 @@
 #
 # Tiered prices (e.g. a higher price beyond some context length) cannot be expressed: enter the
 # HIGHER tier so metering never under-charges. cache_write is the price of writing the prompt
-# cache (Anthropic 5-minute cache writes); models without a separate price use 0.
+# cache (Anthropic 5-minute cache writes); 0 means: no price of its own,
+# so such tokens cost what other input does.
 
-version = "2026-12-23"
+version = "2026-12-23.2"
 
 # Model used when a job does not name one (swarm submit --model).
 [default_models]
 claude = "claude-sonnet-5-5"
-# gpt-5-codex, the default before, was shut down by OpenAI on 2026-07-23. OpenAI's newer models
-# (gpt-5.6 and gpt-6) are not here: Codex sends requests for them that the gateway does not let through
-# yet.
+# gpt-5-codex, the default before, was shut down by OpenAI on 2026-07-23. gpt-6.2-sol is cheaper and has
+# a price below: `--model gpt-6.2-sol`.
 codex = "gpt-5.5"
 
 # The same for a subscription login, where it differs. No price is needed: a plan is not billed per token.
@@ -64,3 +64,14 @@ input_usd_per_mtok = "10.00"
 output_usd_per_mtok = "45.00"
 cache_read_usd_per_mtok = "1.00"
 cache_write_usd_per_mtok = "0"
+
+# https://developers.openai.com/api/docs/pricing and https://developers.openai.com/api/docs/models/gpt-6.2-sol
+# Higher tier (prompts over 272,000 tokens). Up to that: 2.00, 10.00, 0.10, 2.50. The cache write price is for
+# 30 minutes; the gateway does not let through requests for a longer time, which costs more.
+[[rates]]
+supplier = "openai"
+model = "gpt-6.2-sol"
+input_usd_per_mtok = "4.00"
+output_usd_per_mtok = "15.00"
+cache_read_usd_per_mtok = "0.20"
+cache_write_usd_per_mtok = "5.00"

@@ -3,8 +3,9 @@
 Anthropic Messages API: `usage.input_tokens` already excludes cache reads/writes, which are
 reported separately (`cache_read_input_tokens`, `cache_creation_input_tokens`).
 OpenAI Responses API: `usage.input_tokens` INCLUDES `input_tokens_details.cached_tokens`; we
-subtract them so `Usage.input_tokens` always means uncached input. OpenAI has no cache-write
-charge. `output_tokens` includes reasoning tokens for both suppliers.
+subtract them so `Usage.input_tokens` always means uncached input. The same goes for
+`cache_write_tokens`, which newer models report and charge at a price of their own.
+`output_tokens` includes reasoning tokens for both suppliers.
 
 Streams are Server-Sent Events. StreamMeter parses them incrementally as bytes pass through the
 gateway: it holds at most one incomplete line plus the data lines of the current event, and drops
@@ -71,12 +72,15 @@ def _anthropic_usage(usage: dict) -> Usage:
 
 def _openai_usage(usage: dict) -> Usage:
     details = usage.get("input_tokens_details")
-    cached = _count(details.get("cached_tokens")) if isinstance(details, dict) else 0
+    details = details if isinstance(details, dict) else {}
     total_input = _count(usage.get("input_tokens"))
+    cached = _count(details.get("cached_tokens"))
+    written = min(_count(details.get("cache_write_tokens")), max(total_input - cached, 0))
     return Usage(
-        input_tokens=max(total_input - cached, 0),
+        input_tokens=max(total_input - cached - written, 0),
         output_tokens=_count(usage.get("output_tokens")),
         cache_read_tokens=cached,
+        cache_write_tokens=written,
     )
 
 
