@@ -2,8 +2,6 @@
   <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/banner.jpg" alt="Pebble Swarm: Open Decentral Swarm Intelligence for Humankind" width="100%">
 </h1>
 
-<h3 align="center">Several coding agents work on one bug. Only a fix that passes the hidden tests is accepted.</h3>
-
 <p align="center">
   <a href="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.mp4"><img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.webp" alt="Video, 20 seconds: agents at work on an island, their patches being tested, then thousands of islands" width="100%"></a>
   <br>
