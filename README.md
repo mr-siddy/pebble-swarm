@@ -5,9 +5,9 @@
 <h3 align="center">Several coding agents work on one bug. Only a fix that passes the hidden tests is accepted.</h3>
 
 <p align="center">
-  <a href="https://github.com/mr-siddy/pebble-swarm/blob/main/docs/assets/pebble-swarm-world.mp4"><img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.webp" alt="Video, 20 seconds: agents at work on an island, their patches being tested, then thousands of islands" width="100%"></a>
+  <a href="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.mp4"><img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.webp" alt="Video, 20 seconds: agents at work on an island, their patches being tested, then thousands of islands" width="100%"></a>
   <br>
-  <sub>An example run, then the aim: many swarms together. Click for the full-size video.</sub>
+  <sub>An example run, then the aim: many swarms together. Click to download the full-size video (9 MB).</sub>
 </p>
 
 Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex with a free model on your own computer) work on the same bug or slow program. They run in Docker containers on your computer, pass on what they tried and what failed, and only a fix that passes hidden tests, which the agents never see, is accepted. Every job ends with a signed result: the patch, the checks and the bill.
