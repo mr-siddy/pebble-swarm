@@ -8,6 +8,26 @@
   <sub>An example run, then the aim: many swarms together. Click to download the full-size video (9 MB).</sub>
 </p>
 
+## Let your coding agent do it
+
+Claude Code and Codex can set up Pebble Swarm and hand it problems. Give yours the [skill](https://github.com/mr-siddy/pebble-swarm/blob/main/skills/pebble-swarm/SKILL.md):
+
+```sh
+# Claude Code
+curl -fsSL --create-dirs -o ~/.claude/skills/pebble-swarm/SKILL.md https://github.com/mr-siddy/pebble-swarm/raw/main/skills/pebble-swarm/SKILL.md
+
+# Codex
+curl -fsSL --create-dirs -o ~/.agents/skills/pebble-swarm/SKILL.md https://github.com/mr-siddy/pebble-swarm/raw/main/skills/pebble-swarm/SKILL.md
+```
+
+Then start it again and ask, for example:
+
+> Set up pebble-swarm, then use it to fix the rounding bug in `invoice.py`.
+
+It is told to ask before it downloads a model, uses your plan or spends money, and to show you the patch. You sign in and enter API keys yourself. It suits Python projects that need only pytest.
+
+## What it does
+
 Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex with a free model on your own computer) work on the same bug or slow program. They run in Docker containers on your computer, pass on what they tried and what failed, and only a fix that passes hidden tests, which the agents never see, is accepted. Every job ends with a signed result: the patch, the checks and the bill.
 
 ## Know this first
