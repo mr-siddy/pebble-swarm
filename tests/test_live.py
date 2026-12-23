@@ -22,7 +22,7 @@ How to run (from the repo root, Docker and Postgres up, agent image built):
 
 Optional: SWARM_LIVE_TASK (seed task, default pagination-last-page), SWARM_LIVE_CLAUDE_MODEL /
 SWARM_LIVE_CODEX_MODEL (default: the rate file's default models), SWARM_LIVE_RATE_FILE (default
-rates/2026-12-23.toml; CHECK ITS PRICES FIRST: metering, holds and the cap all use them).
+rates/2026-12-23.2.toml; CHECK ITS PRICES FIRST: metering, holds and the cap all use them).
 
 Cost bound: each api-mode job has cap $1.00 (grading reserve $0.20, at most 2 sessions), so the
 api runs cost at most $2.00 in total at the rate file's prices; the owner_subscription runs are

@@ -172,6 +172,10 @@ def _codex_config(model: str, gateway_base: str | None, context_window: int | No
             "multi_agent = false",
             "goals = false",
             "",
+            # The same for newer models (gpt-5.6 and later), where codex ignores `multi_agent`.
+            "[agents]",
+            "enabled = false",
+            "",
             "[model_providers.swarm]",
             'name = "swarm"',
             f"base_url = {_toml_str(gateway_base + '/openai/v1')}",

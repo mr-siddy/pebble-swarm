@@ -54,3 +54,8 @@ def test_negative_rate_rejected():
         Rate(input_per_mtok=-1, output_per_mtok=0)
     with pytest.raises(ValueError):
         Rate(input_per_mtok=0, output_per_mtok=0, cache_write_per_mtok=-1)
+
+
+def test_a_cache_write_without_its_own_price_costs_what_input_does():
+    assert price(Usage(cache_write_tokens=1_000_000), Rate(input_per_mtok=5, output_per_mtok=9)) == 5
+    assert price(Usage(cache_write_tokens=1_000_000), Rate(input_per_mtok=5, output_per_mtok=9, cache_write_per_mtok=6)) == 6

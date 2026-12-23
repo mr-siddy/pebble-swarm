@@ -335,3 +335,12 @@ def test_openai_completed_event_over_1mib_is_parsed():
     raw = sse(OPENAI_EVENTS[:-1] + [("response.completed", {"type": "response.completed", "response": resp})])
     parsed = meter("openai", *[raw[i:i + 65536] for i in range(0, len(raw), 65536)])
     assert parsed.complete and parsed.usage.output_tokens == 100_000
+
+
+@pytest.mark.parametrize("details, want", [
+    ({"cached_tokens": 4000, "cache_write_tokens": 7000}, Usage(1000, 5, 4000, 7000)),
+    ({"cache_write_tokens": 99_999}, Usage(0, 5, 0, 12_000)),          # never more than the whole input
+    ({"cached_tokens": 4000}, Usage(8000, 5, 4000, 0)), (None, Usage(12_000, 5, 0, 0))])
+def test_openai_cache_writes_are_part_of_the_input(details, want):
+    body = {"model": "gpt-6.2-sol", "usage": {"input_tokens": 12_000, "output_tokens": 5, "input_tokens_details": details}}
+    assert parse_response("openai", json.dumps(body).encode()).usage == want

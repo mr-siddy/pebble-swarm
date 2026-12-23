@@ -657,7 +657,7 @@ def tasks_seed(root: Optional[Path] = typer.Option(
 
 @rates_app.command("seed")
 def rates_seed(file: Optional[Path] = typer.Option(
-        None, "--file", help="Rate file (default: $SWARM_RATE_FILE or rates/2026-12-23.toml).")) -> None:
+        None, "--file", help="Rate file (default: $SWARM_RATE_FILE or rates/2026-12-23.2.toml).")) -> None:
     """Load a rate file into the database. A version is immutable once seeded: to change prices,
     give the file a new version. Prices must be checked before real use."""
     import psycopg

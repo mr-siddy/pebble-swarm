@@ -20,7 +20,7 @@ from swarm.money import Rate, usd_to_micros
 
 SUPPLIERS = {"claude": "anthropic", "codex": "openai"}   # agent -> metered supplier (gateway route)
 RATES_DIR = resources.path("rates")
-DEFAULT_RATE_FILE = RATES_DIR / "2026-12-23.toml"
+DEFAULT_RATE_FILE = RATES_DIR / "2026-12-23.2.toml"
 _PRICES = {"input_usd_per_mtok": "input_per_mtok", "output_usd_per_mtok": "output_per_mtok",
            "cache_read_usd_per_mtok": "cache_read_per_mtok", "cache_write_usd_per_mtok": "cache_write_per_mtok"}
 _REQUIRED = ("input_usd_per_mtok", "output_usd_per_mtok")

@@ -86,6 +86,14 @@ supplier = "openai"
 model = "gpt-5.5"
 input_usd_per_mtok = "10.00"
 output_usd_per_mtok = "45.00"
+
+[[rates]]
+supplier = "openai"
+model = "gpt-6.2-sol"
+input_usd_per_mtok = "4.00"
+output_usd_per_mtok = "15.00"
+cache_read_usd_per_mtok = "0.20"
+cache_write_usd_per_mtok = "5.00"
 """
 STALE_AFTER_S = 5         # test-only: see RunnerConfig.stale_after_s
 RUNNER_POLL_S = 0.5

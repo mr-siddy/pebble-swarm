@@ -45,7 +45,7 @@ def test_wheel(tmp_path):
     wheel, = (root / "out").glob("pebble_swarm-*.whl")
     names = set(zipfile.ZipFile(wheel).namelist())
     for f in ("pyproject.toml", "uv.lock", "frontend/dist/index.html", "images/agent/Dockerfile",
-              "images/gateway/Dockerfile", "images/task-python/Dockerfile", "rates/2026-12-23.toml",
+              "images/gateway/Dockerfile", "images/task-python/Dockerfile", "rates/2026-12-23.2.toml",
               "models/catalog.toml",
               "tasks/first-check/task.toml", "tasks/first-check/source/temperature.py",
               "tasks/first-check/hidden/test_hidden_temperature.py", "tasks/invoice-rounding/task.toml", "tasks/invoice-rounding/source/invoicing/invoice.py"):

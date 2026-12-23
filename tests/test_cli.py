@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import types
 from uuid import UUID
@@ -54,7 +55,7 @@ def test_submit_timeouts_sessions_reserve(api, db, task):  # noqa: F811
     assert (job["cap_micros"], job["grading_reserve_micros"]) == (3_000_000, 400_000)
     assert job["settings"] == {"ttl_s": 3600, "session_timeout_s": 1200, "idle_timeout_s": 300,
                                "max_sessions": 4, "max_turns": 50}
-    help_text = run("submit", "--help").output
+    help_text = re.sub(r"\x1b\[[0-9;]*m", "", run("submit", "--help").output)       # GitHub's terminal has colours
     for opt in ("--session-timeout", "--idle-timeout", "--max-sessions", "--max-turns", "--reserve"):
         assert opt in help_text
 
@@ -156,8 +157,8 @@ def test_rates_seed(db, monkeypatch):
     monkeypatch.setenv("SWARM_DATABASE_URL", TEST_DATABASE_URL)
     r = run("rates", "seed")
     assert r.exit_code == 0, r.output
-    assert "seeded 3 rates as version 2026-12-23" in r.output and "check these" in r.output
-    assert db.execute("SELECT count(*) AS n FROM rate_cards").fetchone()["n"] == 3
+    assert "seeded 4 rates as version 2026-12-23.2" in r.output and "check these" in r.output
+    assert db.execute("SELECT count(*) AS n FROM rate_cards").fetchone()["n"] == 4
 
 
 def test_rates_seed_refuses_repricing(db, monkeypatch, tmp_path):

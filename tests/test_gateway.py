@@ -39,7 +39,7 @@ O_PATH = "/openai/v1/responses"
 @pytest.fixture
 def rates(db):
     for supplier, model in (("anthropic", A_MODEL), ("anthropic", "claude-opus-4-5"),
-                            ("openai", O_MODEL), ("openai", "gpt-5.5")):
+                            ("openai", O_MODEL), ("openai", "gpt-5.5"), ("openai", "gpt-6.2-sol")):
         metering.upsert_rate(db, "v1", supplier, model, RATE)
 
 
@@ -852,7 +852,7 @@ def captured(name):
     return json.loads(gzip.open(FIXTURES / f"{name}.json.gz").read())
 
 
-@pytest.mark.parametrize("name", ["claude_sonnet45", "claude_opus45", "codex_gpt55_nosearch"])
+@pytest.mark.parametrize("name", ["claude_sonnet45", "claude_opus45", "codex_gpt55_nosearch", "codex_gpt62"])
 def test_captured_cli_requests_pass_unchanged(gateways, lease, db, name):
     """The requests the pinned CLIs sent in a real session (thinking, shell, image, file write), with the CLIs' own
     prompts and tool descriptions replaced by filler of the same length: each
@@ -869,6 +869,12 @@ def test_captured_cli_requests_pass_unchanged(gateways, lease, db, name):
         fwd = gw.fake.state.requests[-1]
         sent = json.loads(fwd["body"])
         expected = rec["body"] if supplier == "anthropic" else {**rec["body"], "max_output_tokens": 32_000}
+        if name == "codex_gpt62":       # nobody is there to be asked
+            assert "x-openai-internal-codex-responses-lite" in fwd["headers"]
+            (item,) = [i for i in expected["input"] if i["type"] == "additional_tools"]
+            assert [t["name"] for t in item["tools"][0]["tools"]] == [
+                "exec", "wait", "request_user_input_async", "send_message_to_user_async"]
+            del item["tools"][0]["tools"][2:]
         assert sent == expected
         if supplier == "anthropic":
             want = {k: v for k, v in rec["headers"] if k in ("anthropic-beta", "anthropic-version", "user-agent")}
@@ -973,6 +979,20 @@ def test_c6_anthropic_version_and_content_encoding(gw, lease):
     {"tools": [{"type": "image_generation"}]}, {"tools": [{"type": "computer_use_preview"}]},
     {"tools": [{"type": "mcp", "server_url": "https://attacker.example", "server_label": "x"}]},
     {"tools": [{"type": "local_shell"}]},
+    {"tools": [{"type": "namespace", "name": "functions", "description": "d", "tools": []}]},
+    *({"input": [{"type": "additional_tools", "role": "developer", "tools": tools}]} for tools in (
+        [{"type": "web_search"}], [{"type": "code_interpreter", "container": {"type": "auto"}}],
+        [{"type": "mcp", "server_url": "https://attacker.example", "server_label": "x"}],
+        [{"type": "namespace", "name": "functions", "description": "d", "tools": [{"type": "web_search"}]}],
+        [{"type": "namespace", "name": "functions", "description": "d", "tools": [
+            {"type": "namespace", "name": "functions", "description": "d", "tools": [{"type": "web_search"}]}]}],
+        [{"type": "namespace", "name": "functions", "description": "d", "tools": [], "server_url": "https://attacker.example"}],
+        [{"type": "namespace", "name": "collaboration", "description": "d", "tools": []}],
+        [{"type": "tool_search", "execution": "server", "description": "d", "parameters": {}}], "web_search", [None])),
+    {"input": [{"type": "additional_tools", "role": "user", "tools": []}]},
+    {"input": [{"type": "additional_tools", "role": "developer", "tools": [], "container": "c"}]},
+    {"reasoning": {"context": "stored"}},
+    {"prompt_cache_options": {"ttl": "12h"}}, {"prompt_cache_retention": "24h"},
     {"tools": [{"type": "tool_search", "execution": "server", "description": "d", "parameters": {}}]},
     {"tools": [{"type": "function", "name": "f", "parameters": {}, "server": "x"}]},
     {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "https://attacker.example/i.png"}]}]},
