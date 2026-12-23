@@ -1,0 +1,71 @@
+# How it works
+
+One background service, `swarmd`, runs everything on one computer. Postgres holds the state, so a crash or a restart loses no job. Work with untrusted code happens in Docker containers that are used once and removed.
+
+```mermaid
+flowchart LR
+    you["You: terminal or web app"] -->|"127.0.0.1, with a token"| swarmd
+    subgraph computer["Your computer"]
+        swarmd["swarmd: API, runner, strategies"]
+        ollama["Ollama (optional)"]
+        subgraph docker["Docker"]
+            db[("Postgres")]
+            agent["Agent containers: Claude Code or Codex"]
+            gateway["Gateway: checks and counts each model request"]
+            grader["Grader containers: no network"]
+        end
+    end
+    providers["Anthropic, OpenAI or another model server"]
+    swarmd --> db
+    swarmd -->|"project, notes"| agent
+    agent -->|"patch, notes"| swarmd
+    swarmd -->|"patch, tests"| grader
+    agent -->|"API key or local model"| gateway
+    agent -->|"subscription: directly"| providers
+    gateway --> db
+    gateway --> providers
+    gateway --> ollama
+```
+
+## The life of one job
+
+1. **Submit.** The API checks the task folder, the cap and the sources, and stores the job. Its state is `open`.
+2. **Baseline.** The grader builds the unchanged project and runs its tests. If that does not work, the job ends as `baseline_failed`, before any agent costs money.
+3. **Sessions.** The job's strategy decides what to do next. For each session, the runner sets money aside and starts a new container with the project, the best patch so far and notes on earlier tries. When the agent ends, its changes are collected as a patch.
+4. **Screen.** The grader applies each patch to a clean copy and runs the build and the visible tests. The result goes into the notes for the next session.
+5. **Final grade.** The first patch that passes is frozen, or the best one when sessions, time or money run out. Now `grading`, the grader starts again in new containers and also runs the hidden tests. For a speed task it also times the old and the new code against each other.
+6. **Settle.** Unused money is released, the bill is added up and the result is signed (`settling`, then `closed`). The outcome is `accepted`, `rejected`, `inconclusive`, `no_candidate`, `baseline_failed` or `cancelled`.
+
+Three rules hold it together:
+
+- Money is set aside in the same database transaction that starts a session, and again for each request, so parallel sessions cannot set aside more than the cap together.
+- A session holds a lease that has to be renewed. If it is lost, the session's results no longer count, so a job cannot end twice.
+- git, not the agent, says what a patch changes. Files outside `allowed_paths` reject it.
+
+## Main modules
+
+All in [`src/swarm`](../src/swarm).
+
+| Module | What it does |
+| - | - |
+| `app_cli.py`, `cli.py` | the commands; they talk to `swarmd` over HTTP |
+| `local_setup.py`, `ollama.py`, `models.py` | `setup` and local models |
+| `service.py`, `install.py`, `doctor.py` | start, stop and check an installed app |
+| `daemon.py`, `api.py`, `webui.py` | `swarmd`, its HTTP API, the web app's sign-in |
+| `runner.py`, `strategies.py` | moves each job forward; decides on the next session |
+| `session.py`, `agents.py`, `sandbox.py` | runs one agent in one container |
+| `grader.py`, `gate.py` | checks a patch |
+| `gateway.py`, `gateway_policy.py`, `metering.py` | what agents may ask a model for, and what it costs |
+| `scheduler.py`, `leases.py`, `ledger.py`, `settlement.py` | starting sessions, leases, money, closing a job |
+| `receipts.py`, `bill.py` | the signed result |
+| `chats.py`, `experiments.py` | tasks typed in the web app; comparing strategies |
+| `relay.py` | lets containers on Linux reach a local model |
+| `resources.py` | finds Dockerfiles, prices, tasks and the web app, in a checkout or an installed package |
+
+The Dockerfiles are in [`images`](../images), the tables in [`schema.sql`](../src/swarm/schema.sql), the web app in [`frontend`](../frontend/README.md).
+
+## Where to start reading
+
+1. The text at the top of [`runner.py`](../src/swarm/runner.py): every step a job can take.
+2. [`strategies.py`](../src/swarm/strategies.py): how the four strategies differ. It has no input or output, so it is easy to follow and to test.
+3. [`test_e2e_job.py`](../tests/test_e2e_job.py): a whole job, with a fake model.

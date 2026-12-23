@@ -1,0 +1,10 @@
+diff --git a/temperature.py b/temperature.py
+index a5d2bca..d51414d 100644
+--- a/temperature.py
++++ b/temperature.py
+@@ -3,4 +3,4 @@
+ 
+ def fahrenheit(celsius):
+     """Celsius to Fahrenheit: multiply by 9/5, then add 32."""
+-    return celsius * 9 / 5 - 32
++    return celsius * 9 / 5 + 32

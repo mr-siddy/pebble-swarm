@@ -1,0 +1,32 @@
+# Dependabot opens at most one pull request a week for each kind of dependency below.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule: {interval: weekly}
+    groups:
+      python: {patterns: ["*"]}
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule: {interval: weekly}
+    groups:
+      web-app: {patterns: ["*"]}
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: weekly}
+    groups:
+      actions: {patterns: ["*"]}
+
+  - package-ecosystem: docker
+    directories: ["/images/agent", "/images/gateway", "/images/task-python"]
+    schedule: {interval: weekly}
+    groups:
+      images: {patterns: ["*"]}
+    ignore:
+      # A new Python or Node version changes what tasks are graded with: choose it by hand.
+      - dependency-name: python
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: node
+        update-types: [version-update:semver-major]

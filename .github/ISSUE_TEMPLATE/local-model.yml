@@ -1,0 +1,46 @@
+name: Local model result
+description: You ran the nine test jobs with a local model
+body:
+  - type: markdown
+    attributes:
+      value: |
+        CONTRIBUTING.md, "Test a local model", has the steps. Results that do not pass help too.
+        **Issues are public.** Remove your user name in paths.
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Its Ollama name.
+      placeholder: gpt-oss:20b
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Accepted jobs for each task
+      description: Count every run, also the failed ones.
+      value: |
+        csv-escaped-quotes: _ of 3
+        invoice-rounding: _ of 3
+        pagination-last-page: _ of 3
+    validations:
+      required: true
+  - type: input
+    id: computer
+    attributes:
+      label: Computer
+      description: Processor, graphics card and memory.
+    validations:
+      required: true
+  - type: input
+    id: software
+    attributes:
+      label: Versions
+      description: Operating system, Ollama (`ollama --version`), Pebble Swarm (`pebble-swarm --version`), and the date.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: How long a job took, warnings during setup, changed settings.

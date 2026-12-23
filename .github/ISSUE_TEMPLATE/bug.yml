@@ -1,0 +1,40 @@
+name: Bug
+description: Something does not work
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** Before you send this, remove API keys, sign-in links, your user name in paths, and code that is not yours to share.
+        A security problem? Do not use this form, see SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: With the command you ran and what it printed.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `pebble-swarm doctor`
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your system
+      placeholder: macOS 26 with Docker Desktop, or Ubuntu 26.04 with Docker Engine
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: From `pebble-swarm --version`, or the commit of your checkout.
+  - type: textarea
+    id: log
+    attributes:
+      label: The end of the log, if it helps
+      description: "`tail -n 50 ~/.pebble-swarm/logs/swarmd.log`. Read it first: it can name your files."
+      render: text

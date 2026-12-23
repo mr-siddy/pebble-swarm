@@ -1,0 +1,305 @@
+"""Runner-facing database helpers. Each function is one short transaction.
+
+Lock order everywhere: jobs -> tasks -> attempts, with FOR NO KEY UPDATE (see ledger.py).
+Called inside a caller's transaction, a function's transaction becomes a savepoint, so callers
+can group several of them atomically (e.g. set_state + open_grade_task at Freeze).
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Protocol
+from uuid import UUID
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from swarm import jobs, leases, ledger, outbox
+from swarm.tasks import Task
+from swarm.views import BaselineRecord, JobView, RunningSession, SessionRecord
+
+# Job state machine below `closed`; closing is settlement.close's job (it sets the outcome).
+TRANSITIONS = {("open", "grading"), ("open", "settling"), ("grading", "settling")}
+FINISHED_ATTEMPT_STATES = ("succeeded", "failed", "lost")
+
+request_cancel = jobs.request_cancel
+
+
+class Objects(Protocol):
+    def get(self, digest: str) -> bytes: ...
+
+
+# ---- jobs ----
+
+def active_jobs(conn: psycopg.Connection) -> list[UUID]:
+    """Every job not yet closed, oldest first."""
+    rows = conn.execute("SELECT id FROM jobs WHERE state <> 'closed' ORDER BY created_at, id").fetchall()
+    return [r["id"] for r in rows]
+
+
+def job_row(conn: psycopg.Connection, job_id: UUID) -> dict:
+    row = jobs.get_job(conn, job_id)
+    if row is None:
+        raise LookupError(f"unknown job {job_id}")
+    return row
+
+
+def set_state(conn: psycopg.Connection, job_id: UUID, from_state: str, to_state: str,
+              reason: str | None = None) -> bool:
+    """Compare-and-set the job state: open -> grading | settling, grading -> settling.
+
+    Returns False if the job is not in `from_state` (someone else moved it). `reason`, if given,
+    is stored in jobs.outcome_reason (e.g. grader_unavailable). Emits `job.state`.
+    Raises ValueError for any other transition; `closed` is reached only via settlement.close.
+    """
+    if (from_state, to_state) not in TRANSITIONS:
+        raise ValueError(f"illegal job transition {from_state} -> {to_state}")
+    with conn.transaction():
+        cur = conn.execute(
+            "UPDATE jobs SET state = %s, outcome_reason = COALESCE(%s, outcome_reason) "
+            "WHERE id = %s AND state = %s",
+            (to_state, reason, job_id, from_state),
+        )
+        if cur.rowcount != 1:
+            return False
+        outbox.emit(conn, "job.state", {"job_id": str(job_id), "from": from_state, "to": to_state,
+                                        "reason": reason})
+        return True
+
+
+# ---- baseline ----
+
+def record_baseline(conn: psycopg.Connection, job_id: UUID, rec: BaselineRecord) -> None:
+    """Store the job's baseline (first record wins) and mark its baseline task done."""
+    with conn.transaction():
+        conn.execute("SELECT 1 FROM jobs WHERE id = %s FOR NO KEY UPDATE", (job_id,))
+        conn.execute(
+            "INSERT INTO job_baselines (job_id, ok, check_seconds, visible_tests, detail) "
+            "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (job_id) DO NOTHING",
+            (job_id, rec.ok, rec.check_seconds, rec.visible_tests, Jsonb(dict(rec.detail))),
+        )
+        cur = conn.execute(
+            "UPDATE tasks SET state = 'done' WHERE job_id = %s AND kind = 'baseline' AND state <> 'done'",
+            (job_id,),
+        )
+        if cur.rowcount:
+            outbox.emit(conn, "job.baseline", {"job_id": str(job_id), "ok": rec.ok})
+
+
+def baseline(conn: psycopg.Connection, job_id: UUID) -> BaselineRecord | None:
+    row = conn.execute("SELECT * FROM job_baselines WHERE job_id = %s", (job_id,)).fetchone()
+    return _baseline(row)
+
+
+def _baseline(row: dict | None) -> BaselineRecord | None:
+    if row is None:
+        return None
+    return BaselineRecord(ok=row["ok"], check_seconds=float(row["check_seconds"]),
+                          visible_tests=row["visible_tests"], detail=row["detail"] or {})
+
+
+# ---- artifacts and evidence ----
+
+def put_artifact(conn: psycopg.Connection, job_id: UUID, digest: str, kind: str,
+                 parent_digests: list[str], attempt_id: UUID | None, label: str = "public") -> None:
+    """Record that `job_id` (attempt `attempt_id`) produced the object `digest`. Idempotent.
+
+    Objects are global and content-addressed: `artifacts` keeps one row per digest (its first
+    producer, kept for backward compatibility); `job_artifacts` attributes the digest to each job
+    that produced it, so two jobs with the same patch never share attribution or evidence. Within
+    a job the link names an accepted (succeeded) producer once there is one: a later producer of
+    the same digest replaces a lost/orphaned one (e.g. a retry after a crash between the artifact
+    write and finish_session), never a succeeded one."""
+    with conn.transaction():
+        conn.execute(
+            "INSERT INTO artifacts (digest, job_id, kind, parent_digests, producing_attempt_id, label) "
+            "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (digest) DO NOTHING",
+            (digest, job_id, kind, list(parent_digests), attempt_id, label),
+        )
+        conn.execute(
+            "INSERT INTO job_artifacts (job_id, digest, kind, parent_digests, producing_attempt_id) "
+            "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (job_id, digest, kind) DO UPDATE "
+            "SET producing_attempt_id = EXCLUDED.producing_attempt_id, parent_digests = EXCLUDED.parent_digests "
+            "WHERE job_artifacts.producing_attempt_id IS DISTINCT FROM EXCLUDED.producing_attempt_id "
+            "AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.id = job_artifacts.producing_attempt_id "
+            "AND a.state = 'succeeded')",
+            (job_id, digest, kind, list(parent_digests), attempt_id),
+        )
+
+
+def record_evidence(conn: psycopg.Connection, job_id: UUID, artifact_digest: str, stage: str, verdict: str,
+                    metrics: dict[str, Any], evaluator_version: str) -> None:
+    """Append grader evidence for `job_id`'s artifact (failures kept on purpose). Evidence is
+    per job: every read filters by job_id. build_view uses the job's latest screen row."""
+    conn.execute(
+        "INSERT INTO evidence (job_id, artifact_digest, stage, verdict, metrics, evaluator_version) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (job_id, artifact_digest, stage, verdict, Jsonb(dict(metrics)), evaluator_version),
+    )
+
+
+# ---- grade task ----
+
+def open_grade_task(conn: psycopg.Connection, job_id: UUID, frozen_digest: str) -> UUID:
+    """The job's live grade task for `frozen_digest`, creating it if there is none.
+
+    Idempotent: a ready or leased grade task for the digest is returned as is, so a runner
+    restarted after Freeze does not open a second one. After a lost grade attempt (its task is
+    `interrupted`) a new task is created. Requires the job to be `grading` (ValueError).
+    """
+    with conn.transaction():
+        job = conn.execute("SELECT state FROM jobs WHERE id = %s FOR NO KEY UPDATE", (job_id,)).fetchone()
+        if job is None or job["state"] != "grading":
+            raise ValueError(f"job {job_id} is not grading")
+        live = conn.execute(
+            "SELECT id FROM tasks WHERE job_id = %s AND kind = 'grade' AND parent_digest = %s "
+            "AND state IN ('ready', 'leased') ORDER BY created_at DESC LIMIT 1",
+            (job_id, frozen_digest),
+        ).fetchone()
+        if live is not None:
+            return live["id"]
+        return jobs.add_task(conn, job_id, "grade", parent_digest=frozen_digest)
+
+
+# ---- attempts ----
+
+def running_attempts(conn: psycopg.Connection, job_id: UUID | None = None) -> list[dict]:
+    """Running attempts (any kind), oldest first: id, task_id, job_id, epoch, kind, supplier,
+    hold_micros, lease_expires_at, last_progress_at, created_at."""
+    return conn.execute(
+        """
+        SELECT a.id, a.task_id, a.job_id, a.epoch, t.kind, a.supplier, a.hold_micros,
+               a.lease_expires_at, a.last_progress_at, a.created_at
+        FROM attempts a JOIN tasks t ON t.id = a.task_id
+        WHERE a.state = 'running' AND (%(job)s::uuid IS NULL OR a.job_id = %(job)s::uuid)
+        ORDER BY a.created_at, a.id
+        """,
+        {"job": job_id},
+    ).fetchall()
+
+
+def finish_session(conn: psycopg.Connection, attempt_id: UUID, epoch: int, expected_parent: str | None,
+                   patch_digest: str | None, handoff_digest: str | None, result: dict[str, Any],
+                   now: datetime) -> bool:
+    """Accept a session's output (leases.complete CAS) and store its summary, atomically.
+
+    output_digest is the patch digest, or "" when the session produced no patch; the attempt is
+    marked succeeded either way. attempts.result = result + {"patch_digest", "handoff_digest"}.
+    Returns False for an orphan (CAS failed: fenced, expired, wrong parent, job no longer in the
+    state the task needs): the result is still stored (with "orphan": true) if the attempt
+    exists, and a still-running attempt is fenced ("orphan") so it stops counting as running.
+    """
+    summary = {**result, "patch_digest": patch_digest, "handoff_digest": handoff_digest}
+    with conn.transaction():
+        ok = leases.complete(conn, attempt_id, epoch, patch_digest or "", expected_parent, now)
+        if not ok:
+            summary["orphan"] = True
+            leases.fence(conn, attempt_id, "orphan")  # False (no-op) unless still running
+        cur = conn.execute("UPDATE attempts SET result = %s WHERE id = %s", (Jsonb(summary), attempt_id))
+        if cur.rowcount == 0:
+            return False
+        return ok
+
+
+# ---- the strategy's view ----
+
+def build_view(conn: psycopg.Connection, job_id: UUID, task: Task, now: datetime,
+               objects: Objects | None = None) -> JobView:
+    """Assemble views.JobView from one consistent snapshot of the database.
+
+    `objects` (an ObjectStore) is used to read each session's HANDOFF.md text; without it
+    handoffs are "". max_sessions / session_timeout_s come from jobs.settings, else the task's
+    [defaults].
+    """
+    outermost = conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+    with conn.transaction():
+        if outermost:  # one snapshot for every read below (must be the first statement)
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        job = job_row(conn, job_id)
+        settings = job["settings"] or {}
+        sessions = tuple(_session(conn, job_id, a, objects) for a in conn.execute(
+            """
+            SELECT a.id, a.state, a.output_digest, a.result, t.parent_digest, t.role, t.lane, t.wave, t.source
+            FROM attempts a JOIN tasks t ON t.id = a.task_id
+            WHERE a.job_id = %s AND t.kind = 'explore' AND a.state = ANY(%s)
+            ORDER BY a.created_at, a.id
+            """,
+            (job_id, list(FINISHED_ATTEMPT_STATES)),
+        ).fetchall())
+        running = conn.execute(
+            "SELECT t.role, t.lane, t.wave FROM attempts a JOIN tasks t ON t.id = a.task_id "
+            "WHERE a.job_id = %s AND t.kind = 'explore' AND a.state = 'running' ORDER BY a.created_at, a.id",
+            (job_id,),
+        ).fetchall()
+        return JobView(
+            job_id=job_id,
+            kind=task.kind,
+            prompt=task.prompt,
+            perf_pairs=task.perf.pairs if task.perf is not None else 0,
+            cap_micros=int(job["cap_micros"]),
+            grading_reserve_micros=int(job["grading_reserve_micros"]),
+            committed_micros=ledger.committed(conn, job_id),
+            deadline=job["deadline"],
+            now=now,
+            max_sessions=int(settings.get("max_sessions", task.defaults.max_sessions)),
+            session_timeout_s=int(settings.get("session_timeout_s", task.defaults.session_timeout_s)),
+            baseline=baseline(conn, job_id),
+            sessions=sessions,
+            running_attempts=len(running),
+            cancel_requested=job["cancel_requested_at"] is not None,
+            strategy=job["strategy"],
+            running=tuple(RunningSession(r["role"], r["lane"], r["wave"]) for r in running),
+        )
+
+
+def _session(conn: psycopg.Connection, job_id: UUID, a: dict, objects: Objects | None) -> SessionRecord:
+    result = a["result"] or {}
+    lost = a["state"] == "lost"
+    # Only an accepted (CAS-succeeded) output counts; an orphan's patch never does.
+    patch = (a["output_digest"] or None) if a["state"] == "succeeded" else None
+    handoff_digest = result.get("handoff_digest") or _linked(conn, a["id"], "handoff")
+    screen = None
+    if patch is not None:
+        screen = conn.execute(
+            "SELECT verdict, metrics FROM evidence WHERE job_id = %s AND artifact_digest = %s "
+            "AND stage = 'screen' ORDER BY id DESC LIMIT 1",
+            (job_id, patch),
+        ).fetchone()
+    cost = conn.execute(
+        "SELECT COALESCE(SUM(amount_micros), 0) AS c FROM ledger "
+        "WHERE job_id = %s AND attempt_id = %s AND entry_type = 'charge'",
+        (job_id, a["id"]),
+    ).fetchone()["c"]
+    return SessionRecord(
+        attempt_id=a["id"],
+        parent_digest=a["parent_digest"],
+        patch_digest=patch,
+        handoff=_text(objects, handoff_digest),
+        ended_by=result.get("ended_by") or ("lease_lost" if lost else "error"),
+        cli_ok=bool(result.get("cli_ok", False)),
+        cost_micros=int(cost),
+        screen_verdict=screen["verdict"] if screen else None,
+        screen_metrics=(screen["metrics"] or {}) if screen else {},
+        lost=lost,
+        role=a["role"],
+        lane=a["lane"],
+        wave=a["wave"],
+        source=a["source"],
+    )
+
+
+def _linked(conn: psycopg.Connection, attempt_id: UUID, kind: str) -> str | None:
+    row = conn.execute(
+        "SELECT digest FROM job_artifacts WHERE producing_attempt_id = %s AND kind = %s "
+        "ORDER BY created_at DESC LIMIT 1",
+        (attempt_id, kind),
+    ).fetchone()
+    return row["digest"] if row else None
+
+
+def _text(objects: Objects | None, digest: str | None) -> str:
+    if objects is None or not digest:
+        return ""
+    try:
+        return objects.get(digest).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - a missing/corrupt handoff must not stop the job
+        return ""

@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.hypothesis/
+*.egg-info/
+dist/
+tasks/*/repo/
+tasks/*/.repo-*/
+.DS_Store

@@ -1,0 +1,55 @@
+"""A chat end to end: swarmd, real Claude Code in its container, the fake provider, the real grader."""
+from __future__ import annotations
+
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from tests.swarmd_stack import e2e_db, fake_stack, job_checks, swarmd  # noqa: F401
+from tests.test_agents import agent_image  # noqa: F401 - fixture
+
+pytestmark = pytest.mark.docker
+
+
+def writes(name: str, content: str, says: str) -> list[dict]:
+    return [{"tool_calls": [{"name": "Write", "input": {"file_path": f"/work/repo/{name}", "content": content}}],
+             "input_tokens": 900, "output_tokens": 100},
+            {"text": says, "input_tokens": 600, "output_tokens": 20}]
+
+
+def test_a_conversation(swarmd, fake_stack, tmp_path):  # noqa: F811
+    swarmd.start()
+    http = httpx.Client(base_url=swarmd.api, headers=swarmd.headers, timeout=30)
+    assert http.post("/sources", json={"kind": "api", "agent": "claude", "name": "claude-api"}).status_code == 200
+    ask = {"strategy": "restarted_solo", "max_sessions": 2, "cap_usd": "3"}
+
+    fake_stack.script(turns=writes("hello.py", "print('hi')\n", "I wrote hello.py."))
+    cid = str(uuid4())
+    r = http.post("/chats", json={"id": cid, "text": "Write a hello program", **ask})
+    assert r.status_code == 200, r.text
+    job = r.json()["job_id"]
+    s = swarmd.wait_closed(job, 240)
+    assert (s["outcome"], s["reason"]) == ("accepted", "pass"), swarmd.dump(job)
+    job_checks(swarmd.database_url, job, swarmd.home)
+    d = http.get(f"/jobs/{job}/detail").json()
+    assert d["evidence"][0]["stages"]["visible"]["tested"] is False
+    got = http.get(f"/jobs/{job}/patches/{d['frozen_digest']}/file", params={"path": "hello.py"})
+    assert got.text.strip() == "print('hi')"
+
+    # the next message starts from hello.py
+    test = "import subprocess, sys\n\ndef test_hi():\n    assert subprocess.check_output([sys.executable, 'hello.py']) == b'hi\\n'\n"
+    fake_stack.script(turns=writes("test_hello.py", test, "I added a test."))
+    job = http.post(f"/chats/{cid}/messages", json={"text": "Add a test", **ask}).json()["job_id"]
+    assert swarmd.wait_closed(job, 240)["outcome"] == "accepted", swarmd.dump(job)
+    d = http.get(f"/jobs/{job}/detail").json()
+    v = d["evidence"][0]["stages"]["visible"]
+    assert (v["tested"], v["executed"], v["failures"]) == (True, 1, 0)
+
+    # a question changes nothing and starts one agent only
+    fake_stack.script(turns=[{"text": "It prints hi.", "input_tokens": 500, "output_tokens": 15}])
+    job = http.post(f"/chats/{cid}/messages", json={"text": "What does it do?", **ask}).json()["job_id"]
+    s = swarmd.wait_closed(job, 240)
+    assert (s["outcome"], s["reason"]) == ("no_candidate", "answered") and len(s["sessions"]) == 1
+    assert http.get(f"/jobs/{job}/detail").json()["attempts"][0]["summary"] == "It prints hi."
+    assert len(http.get(f"/chats/{cid}").json()["messages"]) == 3

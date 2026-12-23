@@ -1,0 +1,54 @@
+diff --git a/csvlite/reader.py b/csvlite/reader.py
+index 4fc3930..951739e 100644
+--- a/csvlite/reader.py
++++ b/csvlite/reader.py
+@@ -10,21 +10,36 @@ def parse_line(line: str, delimiter: str = ",") -> list[str]:
+     if len(delimiter) != 1 or delimiter == '"':
+         raise CsvError("delimiter must be a single character other than '\"'")
+     fields: list[str] = []
+-    field: list[str] = []
+-    in_quotes = False
+-    for ch in line:
+-        if ch == '"' and (in_quotes or not field):
+-            # Opening or closing quote of a quoted field.
+-            in_quotes = not in_quotes
+-        elif ch == delimiter and not in_quotes:
++    i, n = 0, len(line)
++    while True:
++        if i < n and line[i] == '"':
++            # Quoted field: runs to the next quote that is not doubled.
++            i += 1
++            field: list[str] = []
++            while True:
++                if i >= n:
++                    raise CsvError(f"unterminated quoted field in line: {line!r}")
++                ch = line[i]
++                if ch == '"':
++                    if i + 1 < n and line[i + 1] == '"':
++                        field.append('"')
++                        i += 2
++                        continue
++                    i += 1
++                    break
++                field.append(ch)
++                i += 1
++            if i < n and line[i] != delimiter:
++                raise CsvError(f"unexpected character after closing quote in line: {line!r}")
+             fields.append("".join(field))
+-            field = []
+         else:
+-            field.append(ch)
+-    if in_quotes:
+-        raise CsvError(f"unterminated quoted field in line: {line!r}")
+-    fields.append("".join(field))
+-    return fields
++            end = line.find(delimiter, i)
++            end = n if end == -1 else end
++            fields.append(line[i:end])
++            i = end
++        if i >= n:
++            return fields
++        i += 1  # skip the delimiter
+ 
+ 
+ def read_records(text: str, delimiter: str = ",") -> list[list[str]]:

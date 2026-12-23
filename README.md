@@ -1,0 +1,256 @@
+# Pebble Swarm
+
+Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex with a free model on your own computer) work on the same bug or slow program. They run in Docker containers on your computer, pass on what they tried and what failed, and only a fix that passes hidden tests, which the agents never see, is accepted. Every job ends with a signed result: the patch, the checks and the bill.
+
+## Know this first
+
+- **One computer.** The aim is a decentral network, but today everything runs on your own machine. People cannot share compute with each other yet.
+- **Free local models are unproven here.** We have not tested any of the four models that setup suggests. Small models solve fewer tasks than Claude or Codex.
+- **Only use code you trust.** Agents run in containers. With a Claude or ChatGPT subscription they also have internet access, can read that login and can reach other programs on your computer. With an API key or a local model they have none of this, with one exception on Linux ([details](https://github.com/mr-siddy/pebble-swarm/blob/main/SECURITY.md)).
+- **The example tasks are examples, not a benchmark.** Their hidden tests are in this repository.
+- **Not tested by us yet:** a real Ollama model, real Claude and Codex accounts with this version, native Linux, Windows. Our tests use stand-ins for the models.
+- **The spending cap is only as right as the prices it uses.** See [what the cap covers](#spending-cap).
+
+## What you need
+
+- macOS or Linux
+- [Docker](https://docs.docker.com/get-docker/), running, with at least 6 GB of memory (Docker Desktop: Settings, Resources)
+- [git](https://git-scm.com/downloads) and [uv](https://docs.astral.sh/uv/getting-started/installation/), which installs the app and gets Python 3.12 or later if you do not have it
+- About 5 GB of free disk for the app's Docker images and room to work, plus 7 to 23 GB for a local model
+- For a local model: [Ollama](https://ollama.com/download) 0.13.3 or later, running, and a computer with at least 16 GB of memory (an estimate)
+
+## Install
+
+From PyPI (once published; it is not there yet):
+
+```sh
+uv tool install pebble-swarm
+```
+
+From a checkout, which also needs [Node.js](https://nodejs.org/) with npm to build the web app:
+
+```sh
+git clone https://github.com/mr-siddy/pebble-swarm
+cd pebble-swarm
+(cd frontend && npm ci && npm run build)
+uv tool install .
+```
+
+If your shell does not find `pebble-swarm` afterwards, run `uv tool update-shell` and open a new terminal.
+
+## Your first swarm, with a free local model
+
+```sh
+pebble-swarm setup
+```
+
+This lists models and says which suit your computer, asks before it downloads one, starts the app and gives the model a very small bug to fix. The first start builds Docker images and takes several minutes. If the model passes, setup prints its name. Use it for a harder example:
+
+```sh
+pebble-swarm submit tasks/invoice-rounding --source NAME --wait
+pebble-swarm ui
+```
+
+`ui` opens the web app, signed in, where you can watch each step. If something does not work, `pebble-swarm doctor` says what is wrong and how to fix it.
+
+## With Claude or Codex
+
+**A subscription.** The sign-in happens in your terminal, and the login stays in a Docker volume on your computer. Agents can read it and have internet access. Check that your plan's terms allow this use.
+
+```sh
+pebble-swarm start
+pebble-swarm connect claude
+pebble-swarm submit tasks/invoice-rounding --source claude --wait
+```
+
+For Codex: `pebble-swarm connect codex`. It uses `gpt-6.2-sol`, which paid ChatGPT plans offer; `--model` chooses another.
+
+**An API key.** This costs money. The app reads the key only when it starts, from the terminal that starts it:
+
+```sh
+export ANTHROPIC_API_KEY=...          # or OPENAI_API_KEY
+pebble-swarm stop
+pebble-swarm start
+pebble-swarm connect claude --api     # or: codex --api
+pebble-swarm submit tasks/invoice-rounding --source claude-api --cap 2 --wait
+```
+
+Without `--source`, a job may use everything you have connected, also what costs money.
+
+**More than one agent.** By default one agent works at a time, and the next one starts from the best result and notes so far. `--strategy` chooses another way:
+
+| Strategy | What happens |
+| - | - |
+| `restarted_solo` | the default |
+| `independent_branches` | up to four agents, each on its own; the best result wins |
+| `planning_team` | up to four agents write plans, then one builds from them |
+| `adaptive_swarm` | rounds of two agents that share all results |
+
+At most two agents run at once, and a local model serves one at a time.
+
+With an API key, the agents share the job's cap. Use well over $1 for the last three: in our check with a cap of $1, some agents had too little for a single request.
+
+## Your own task
+
+The quickest way is **Chat** in the web app: say what you want and name a folder. The app works on a private copy and never changes the folder. There are no hidden tests there, so results are checked with the project's own tests only. Files that git ignores and files whose names look like secrets are left out; the agents and the model's provider can read all the others.
+
+A message in Chat uses everything you have connected, with up to four agents. If any of it costs money, the line below the message says how much it may cost: $5, unless you change it there.
+
+For a fix that hidden tests must confirm, make a task folder:
+
+```
+slug-task/
+  task.toml
+  prompt.md                    what the agent is told
+  hidden/test_hidden_slug.py   tests the agent never sees
+  repo/                        your project, a git repository
+    slug.py
+    tests/test_slug.py
+```
+
+`repo/slug.py` has the bug, and `hidden/test_hidden_slug.py` tests for it:
+
+```python
+def slug(title):
+    return title.lower().replace(" ", "-")
+```
+
+```python
+from slug import slug
+
+
+def test_many_spaces():
+    assert slug("  Hello   World ") == "hello-world"
+```
+
+`repo/tests/test_slug.py` is a test the agent sees. A fix must not break it:
+
+```python
+from slug import slug
+
+
+def test_two_words():
+    assert slug("Hello World") == "hello-world"
+```
+
+`prompt.md`:
+
+```
+slug("Hello   World") returns "hello---world". It should return "hello-world": one dash
+between words, and none at the ends. Fix slug.py.
+```
+
+`task.toml`, with the commit that `git -C repo rev-parse HEAD` prints:
+
+```toml
+[task]
+kind = "bugfix"
+repo = "repo"                    # or an absolute path
+base_commit = "PUT THE COMMIT HERE"
+image = "swarm-task-python:2"    # Python 3.12, git and pytest, nothing else
+allowed_paths = ["slug.py"]      # a fix may change only these
+protected = ["tests/**"]
+
+[checks]
+build = "python -m compileall -q slug.py"
+visible_tests = "python -m pytest -q -p no:cacheprovider tests"
+hidden_tests = "python -m pytest -q -p no:cacheprovider {hidden}"
+
+[defaults]
+cap_usd = 1
+ttl = "30m"
+session_timeout = "10m"
+max_sessions = 2
+```
+
+Then `pebble-swarm submit slug-task --wait`. At the end it prints the folder with the result; `patch.diff` there is the fix. Before you share that folder, know that `replay.sh` in it names the path of your project. Nothing is merged into your project: apply it yourself with `git apply`.
+
+Test commands must run pytest, and there is no network while tests run. A project that needs more packages is not supported well yet, because agents always work in the standard image. The [example tasks](https://github.com/mr-siddy/pebble-swarm/tree/main/tasks) also show tasks for making code faster (`kind = "perf"`).
+
+## Spending cap
+
+Every job has a cap: `--cap`, or `cap_usd` in `task.toml`, or $5. It can be at most $50, and $0.50 of it is held back for the final grade unless you set `--reserve`.
+
+- Before each request to a paid API, the app sets aside an estimate of the most it could cost. If that does not fit in what is left, the request is not sent.
+- Costs are counted with the prices in [`rates/`](https://github.com/mr-siddy/pebble-swarm/tree/main/rates), not with your provider's bill. **Compare them with your provider's page before you spend money.** If a real price is higher, you pay more than the cap. To use other prices, copy the file, give it a new `version`, and set `SWARM_RATE_FILE` to its path each time you start the app.
+- The estimate counts one token for every three bytes, and dense text can need more. If a request costs more than was set aside for it, the job shows the rest as "absorbed". Your provider still bills it to you.
+- **Subscriptions are not covered.** Their use counts against your plan's limits, and the job only shows an estimate.
+- A model server you connect without prices counts as free.
+- An experiment has a cap for each run, not for the whole. It shows the total before it starts.
+
+As a second limit, set one in your provider's account too.
+
+## Stop, update, uninstall
+
+```sh
+pebble-swarm stop      # keeps everything; `pebble-swarm start` goes on
+```
+
+Update:
+
+```sh
+pebble-swarm stop
+uv tool upgrade pebble-swarm      # in a checkout: git pull, build the web app again, then: uv tool install --reinstall .
+pebble-swarm start
+```
+
+Uninstall. **This deletes your jobs, results and logins.** Run it in this order:
+
+```sh
+pebble-swarm stop
+ID=$(sed 's/.*"id": "\([0-9a-f]*\)".*/\1/' ~/.pebble-swarm/install.json)
+docker rm -f pebble-swarm-$ID-postgres
+docker volume rm -f pebble-swarm-$ID-pg swarm-login-$ID-claude swarm-login-$ID-codex
+docker network rm pebble-swarm-$ID-db pebble-swarm-$ID-internal
+docker image rm pebble-swarm-gateway:$ID
+rm -rf ~/.pebble-swarm
+uv tool uninstall pebble-swarm
+```
+
+If nothing else on your computer uses them, also remove the shared images: `docker image rm swarm-task-python:2 postgres:16`, and the `pebble-swarm-agent` images that `docker image ls` shows. To end a subscription login everywhere, use the provider's website.
+
+Local models stay in Ollama. `ollama list` shows them. Remove both the model and the copy whose name starts with `pebble-`, because they share their files:
+
+```sh
+ollama rm pebble-gpt-oss-20b-64k gpt-oss:20b      # for example
+```
+
+## Commands
+
+`pebble-swarm COMMAND --help` shows the options.
+
+| Command | What it does |
+| - | - |
+| `setup` | get a free local model and check it |
+| `start`, `stop` | run the app in the background, or end it |
+| `doctor` | find problems and say how to fix them |
+| `ui` | open the web app, signed in |
+| `connect`, `sources`, `disconnect` | add, list or remove models and logins |
+| `submit` | start a job |
+| `status`, `cancel`, `result` | follow, end or read a job |
+| `verify` | check that a result was not changed |
+| `experiment` | compare the strategies on the same tasks |
+| `tasks seed`, `rates seed` | rebuild the example projects; load a price file |
+
+Two more commands are installed: `swarm` (the same without `setup`, `start`, `stop` and `doctor`) and `swarmd` (the background service). You do not need them.
+
+## Where your data is
+
+| Place | What |
+| - | - |
+| `~/.pebble-swarm` | settings, example tasks, results, chats, logs, the signing key |
+| Docker volume `pebble-swarm-ID-pg` | the database: jobs, costs, connected sources |
+| Docker volumes `swarm-login-ID-claude`, `-codex` | subscription logins |
+
+`ID` is in `~/.pebble-swarm/install.json`. Set `SWARM_HOME` to use another folder. The app itself sends no usage data. Your code goes to the model you choose, so with Claude, Codex or an API it leaves your computer.
+
+## More
+
+- [How it works](https://github.com/mr-siddy/pebble-swarm/blob/main/docs/architecture.md)
+- [Contributing](https://github.com/mr-siddy/pebble-swarm/blob/main/CONTRIBUTING.md)
+- [Security](https://github.com/mr-siddy/pebble-swarm/blob/main/SECURITY.md)
+- [The web app](https://github.com/mr-siddy/pebble-swarm/blob/main/frontend/README.md)
+
+## Licence
+
+[Apache-2.0](https://github.com/mr-siddy/pebble-swarm/blob/main/LICENSE). Licences of other people's work in it: [THIRD_PARTY_LICENSES.md](https://github.com/mr-siddy/pebble-swarm/blob/main/THIRD_PARTY_LICENSES.md). Claude Code and Codex are not part of this repository; they are downloaded when the app builds its Docker image.

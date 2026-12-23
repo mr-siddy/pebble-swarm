@@ -1,0 +1,18 @@
+[task]
+kind = "bugfix"
+repo = "repo"
+base_commit = "de54aba13e03b994f411df307658db6f246b36a9"
+image = "swarm-task-python:2"
+allowed_paths = ["pager/**"]
+protected = ["tests/**", "README.md"]
+
+[checks]
+build = "python -m compileall -q pager"
+visible_tests = "python -m pytest -q -p no:cacheprovider tests"
+hidden_tests = "python -m pytest -q -p no:cacheprovider {hidden}"
+
+[defaults]
+cap_usd = 2
+ttl = "20m"
+session_timeout = "8m"
+max_sessions = 4

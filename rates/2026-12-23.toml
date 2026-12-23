@@ -1,0 +1,66 @@
+# Default rate card for swarmd. Loaded by `swarm rates seed`, and by swarmd on start when the
+# database has no rows for this version.
+#
+# Prices are US dollars per million tokens, as strings (exact decimals). Every price below was read
+# on 2026-12-23 from the provider's own page, named above each entry. Providers change prices and
+# retire models: compare again before you spend real money.
+#   Anthropic  https://platform.claude.com/docs/en/about-claude/pricing
+#              https://platform.claude.com/docs/en/about-claude/models/overview  (model ids)
+#   OpenAI     https://developers.openai.com/api/docs/pricing
+#              https://developers.openai.com/api/docs/deprecations               (retired models)
+#
+# To change prices, copy this file to a new version (e.g. 2027-02-01.toml with
+# version = "2027-02-01") and point SWARM_RATE_FILE at it. Do not edit prices under a version that a
+# database already holds: `swarm rates seed` only adds rows and refuses to change a stored price, and
+# swarmd does not read the file again for a version it has. A job keeps the version it was submitted
+# under.
+#
+# Tiered prices (e.g. a higher price beyond some context length) cannot be expressed: enter the
+# HIGHER tier so metering never under-charges. cache_write is the price of writing the prompt
+# cache (Anthropic 5-minute cache writes); models without a separate price use 0.
+
+version = "2026-12-23"
+
+# Model used when a job does not name one (swarm submit --model).
+[default_models]
+claude = "claude-sonnet-5-5"
+# gpt-5-codex, the default before, was shut down by OpenAI on 2026-07-23. OpenAI's newer models
+# (gpt-5.6 and gpt-6) are not here: Codex sends requests for them that the gateway does not let through
+# yet.
+codex = "gpt-5.5"
+
+# The same for a subscription login, where it differs. No price is needed: a plan is not billed per token.
+# OpenAI retired gpt-5.5 for Codex with a ChatGPT login on 2026-10-14. This one is for paid plans; for Free and
+# Go OpenAI names gpt-6-luna. https://learn.chatgpt.com/docs/models
+[subscription_models]
+codex = "gpt-6.2-sol"
+
+# https://platform.claude.com/docs/en/about-claude/pricing (one price for every prompt length)
+[[rates]]
+supplier = "anthropic"
+model = "claude-sonnet-5-5"
+input_usd_per_mtok = "2.00"
+output_usd_per_mtok = "10.00"
+cache_read_usd_per_mtok = "0.10"
+cache_write_usd_per_mtok = "2.50"
+
+# Claude Code may call a small model for background work; price it so such calls are metered.
+# https://platform.claude.com/docs/en/about-claude/pricing
+# Higher tier (prompts over 100,000 tokens). Up to that: 0.10, 0.50, 0.01, 0.125.
+[[rates]]
+supplier = "anthropic"
+model = "claude-haiku-5-5"
+input_usd_per_mtok = "0.50"
+output_usd_per_mtok = "2.50"
+cache_read_usd_per_mtok = "0.05"
+cache_write_usd_per_mtok = "0.625"
+
+# https://developers.openai.com/api/docs/pricing and https://developers.openai.com/api/docs/models/gpt-5.5
+# Higher tier (prompts over 272,000 tokens). Up to that: 5.00, 30.00, 0.50. No cache write price.
+[[rates]]
+supplier = "openai"
+model = "gpt-5.5"
+input_usd_per_mtok = "10.00"
+output_usd_per_mtok = "45.00"
+cache_read_usd_per_mtok = "1.00"
+cache_write_usd_per_mtok = "0"

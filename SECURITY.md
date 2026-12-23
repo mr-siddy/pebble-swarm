@@ -1,0 +1,39 @@
+# Security
+
+## Report a problem
+
+Please do not open a public issue. Use GitHub's private form: <https://github.com/mr-siddy/pebble-swarm/security/advisories/new>. Say what you did, what happened and which version you have (`pebble-swarm --version`). Leave out real keys and logins.
+
+## Supported versions
+
+Only the newest release gets security fixes.
+
+## What is protected, and what is not
+
+Pebble Swarm is made for one person on their own computer. It treats the code that agents write as untrusted. It trusts you, your computer's administrator and anyone who may use Docker on it.
+
+**Containers.** Agents and tests run in Docker containers as an ordinary user, with no added rights, a read-only system and limits on memory, processors and processes. They get a copy of the project, not your folders. A container is not a virtual machine: a flaw in Docker or the kernel could let code out. Only use projects and tasks you trust.
+
+**Network.**
+
+| Agent uses | Internet access | Can read |
+| - | - | - |
+| an API key | no, only our gateway (on Linux see below) | the project, a token for this one session |
+| a local model | no, only our gateway (on Linux see below) | the project, a token for this one session |
+| a subscription | **yes**, your local network and, with Docker Desktop, programs on your computer that listen only on 127.0.0.1 | the project **and the login** |
+
+Tests run without any network. An agent with a subscription could send your code or your login elsewhere, for example because a file in the project tells it to. The project always goes to the provider of the model you chose.
+
+**Keys.** API keys are read from the environment of the terminal that starts the app. The app does not write them to a file and never gives them to an agent. They are in the environment of the gateway container, which exists only while the app runs. Anyone who may use Docker on your computer can read them there. Subscription logins are in Docker volumes, readable in the same way.
+
+**The local API and web app** listen on 127.0.0.1 only. Every request that shows or changes anything needs a token, which is in `~/.pebble-swarm/api-token` and readable by you alone. Requests from other websites are refused. The link that `pebble-swarm ui` prints works once, within a minute. Anyone who has the token can make the app read any project folder that you can read; `SWARM_TASK_ROOTS` limits that to the folders you name.
+
+**Services on a Linux computer.** Without Docker Desktop, every agent can also reach programs on your computer that listen on all addresses (`0.0.0.0`), for example a development server or a database. They cannot reach programs that listen only on 127.0.0.1. Let such programs listen on 127.0.0.1, or block Docker's networks in your firewall.
+
+**Local models on Linux.** Containers there cannot reach a program that listens only on 127.0.0.1, as Ollama does. So while the app runs and a local model is connected, it opens a small relay on Docker's own network address. Every container on Docker's default network can then use that model. The relay is not opened to your local network.
+
+**Hidden tests** are never put in an agent's container. But a fix runs in the same process as the hidden tests that check it, so code written to cheat could look for them. Read a fix before you use it.
+
+**Results** are signed with a key in `~/.pebble-swarm/keys`. `pebble-swarm verify` shows that a result was not changed after it was made on this computer. It does not show that the fix is good.
+
+**The spending cap** is not a security limit. See [what it covers](README.md#spending-cap).

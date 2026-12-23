@@ -1,0 +1,35 @@
+diff --git a/invoicing/invoice.py b/invoicing/invoice.py
+index 79347da..1a3706b 100644
+--- a/invoicing/invoice.py
++++ b/invoicing/invoice.py
+@@ -2,7 +2,7 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass, field
+-from decimal import Decimal
++from decimal import ROUND_HALF_UP, Decimal
+ 
+ 
+ @dataclass(frozen=True)
+@@ -24,13 +24,17 @@ class LineTotals:
+         return self.net + self.tax
+ 
+ 
+-def _cents(value: float) -> Decimal:
+-    return Decimal(str(round(value, 2))).quantize(Decimal("0.01"))
++CENT = Decimal("0.01")
++
++
++def _cents(value: Decimal) -> Decimal:
++    """Round to whole cents, half away from zero (Decimal's ROUND_HALF_UP)."""
++    return value.quantize(CENT, rounding=ROUND_HALF_UP)
+ 
+ 
+ def line_totals(line: Line) -> LineTotals:
+-    net = _cents(line.quantity * float(line.unit_price) * (1 - float(line.discount)))
+-    tax = _cents(float(net) * float(line.tax_rate))
++    net = _cents(line.quantity * Decimal(line.unit_price) * (1 - Decimal(line.discount)))
++    tax = _cents(net * Decimal(line.tax_rate))
+     return LineTotals(net, tax)
+ 
+ 

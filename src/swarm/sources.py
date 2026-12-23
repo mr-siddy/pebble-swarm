@@ -1,0 +1,330 @@
+"""Connected sources: the compute a user has given the swarm (see the connected-sources spec).
+
+  subscription  the user's own CLI login (kept by the CLI in a Docker volume, never read by us)
+  api           a provider API key held by the gateway
+  endpoint      an OpenAI-Responses-compatible server (Ollama, LM Studio, vLLM, a hosted API), run
+                through Codex and the gateway
+
+A row never holds a secret: `key_env` is only the NAME of an environment variable of swarmd. A job
+stores a snapshot of its sources in jobs.settings["sources"]; `job_sources` reads it (and describes
+a job submitted with --agent as its one source). `choose` is pure.
+"""
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import re
+from dataclasses import asdict, dataclass
+from typing import Any, Iterable, Mapping
+from urllib.parse import urlsplit
+
+import psycopg
+
+from swarm import metering
+from swarm.agents import AGENTS, CliResult
+from swarm.money import Rate
+
+KINDS = ("subscription", "api", "endpoint")
+ROLES = ("plan", "work")
+PROVIDERS = {"claude": "anthropic", "codex": "openai"}      # agent -> metered supplier
+DEFAULT_PARALLEL = {"subscription": 2, "api": 4, "endpoint": 1}   # a local model serves one at a time
+MAX_PARALLEL = 16
+MIN_CONTEXT = 8_192
+ENDPOINT_PREFIX = "endpoint:"
+SUBSCRIPTION_PREFIX = "subscription:"
+MIXED = "mixed"                  # jobs.agent / jobs.auth_mode when a job's sources differ
+BLOCK_S = 900                    # how long a limited or logged-out subscription is left alone
+USAGE_LIMIT, LOGIN_EXPIRED = "usage_limit", "login_expired"
+
+_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+_ENV = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+_RESERVED_ENV = re.compile(r"SWARM_.*|ANTHROPIC_.*|OPENAI_.*|CLAUDE_.*|CODEX_.*|PATH|HOME")
+_LIMIT = re.compile(r"(usage|session|weekly|hourly|5-hour|rate|opus|sonnet) limit|hit your .{0,30}limit|"
+                    r"limit reached|too many requests|\b429\b", re.I)
+_LOGIN = re.compile(r"not logged in|/login\b|log ?in again|sign in again|token (has )?expired|"
+                    r"authentication_error|invalid (api key|bearer|authentication)|refresh token|\b401\b", re.I)
+
+
+class SourceError(ValueError):
+    """A source or source selection the user has to correct."""
+
+
+class SourceConflict(SourceError):
+    pass
+
+
+@dataclass(frozen=True)
+class Source:
+    name: str
+    kind: str
+    agent: str
+    supplier: str
+    model: str
+    max_parallel: int
+    base_url: str | None = None
+    key_env: str | None = None
+    context_window: int | None = None
+    input_per_mtok: int = 0          # endpoint prices, micro-dollars per million tokens
+    output_per_mtok: int = 0
+
+    @property
+    def rate(self) -> Rate:
+        # no separate cache prices for endpoints: cached input is priced as input, never less
+        return Rate(self.input_per_mtok, self.output_per_mtok, self.input_per_mtok, 0)
+
+
+@dataclass(frozen=True)
+class JobSource:
+    name: str
+    kind: str
+    agent: str
+    supplier: str
+    model: str
+    max_parallel: int
+    context_window: int | None = None
+    roles: tuple[str, ...] = ROLES
+
+    @property
+    def subscription(self) -> bool:
+        return self.kind == "subscription"
+
+    @property
+    def auth_mode(self) -> str:
+        return "owner_subscription" if self.subscription else "api"
+
+
+def is_endpoint(supplier: str) -> bool:
+    return supplier.startswith(ENDPOINT_PREFIX)
+
+
+# ---------------------------------------------------------------- building and storing
+
+def _loopback(host: str) -> bool:
+    if host in ("localhost", "host.docker.internal"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def clean_url(url: str | None, *, keyed: bool) -> str:
+    """The endpoint's base URL (the part before /responses, usually ending in /v1)."""
+    text = (url or "").strip().rstrip("/")
+    try:
+        parts = urlsplit(text)
+        host, _ = parts.hostname, parts.port
+    except ValueError:
+        raise SourceError(f"base URL {url!r} is not valid") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise SourceError("an endpoint needs a base URL such as http://localhost:11434/v1")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise SourceError("the base URL must not contain credentials, a query or a fragment")
+    if keyed and parts.scheme != "https" and not _loopback(host):
+        raise SourceError("an endpoint with a key needs an https base URL")
+    return text
+
+
+def container_url(url: str) -> str:
+    """The URL as a container reaches it: this machine's loopback is host.docker.internal there."""
+    parts = urlsplit(url)
+    if not _loopback(parts.hostname or ""):
+        return url
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://host.docker.internal{port}{parts.path}"
+
+
+def build(*, kind: str, agent: str, model: str | None, name: str | None = None, base_url: str | None = None,
+          key_env: str | None = None, context_window: int | None = None, max_parallel: int | None = None,
+          input_per_mtok: int | None = None, output_per_mtok: int | None = None) -> Source:
+    """A validated Source, or SourceError."""
+    if kind not in KINDS:
+        raise SourceError(f"kind must be one of {KINDS}")
+    if agent not in AGENTS:
+        raise SourceError(f"agent must be one of {AGENTS}")
+    if not model or len(model) > 200 or not model.isprintable():
+        raise SourceError("a model name is required")
+    if kind == "endpoint":
+        if agent != "codex":
+            raise SourceError("endpoints run in codex: Claude Code does not support other models")
+        if not name:
+            raise SourceError("an endpoint needs a name")
+        if key_env is not None and (not _ENV.fullmatch(key_env) or _RESERVED_ENV.fullmatch(key_env)):
+            raise SourceError(f"key variable {key_env!r} must be a plain name such as MY_API_KEY, not one that "
+                              "belongs to swarm, Anthropic or OpenAI")
+        base_url = clean_url(base_url, keyed=key_env is not None)
+        if (input_per_mtok is None) != (output_per_mtok is None):
+            raise SourceError("give both the input and the output price, or neither for a free endpoint")
+        if input_per_mtok is None and key_env is not None:
+            raise SourceError("an endpoint with a key needs its input and output prices (0 if it is free), "
+                              "or the job's cap could not limit it")
+        prices = (input_per_mtok or 0, output_per_mtok or 0)
+        if min(prices) < 0:
+            raise SourceError("prices must not be negative")
+        if context_window is not None and context_window < MIN_CONTEXT:
+            raise SourceError(f"the context window must be at least {MIN_CONTEXT} tokens")
+        digest = hashlib.sha256(repr((base_url, key_env, model, prices)).encode()).hexdigest()[:12]
+        supplier = f"{ENDPOINT_PREFIX}{name}:{digest}"
+    else:
+        if any(v is not None for v in (base_url, key_env, context_window, input_per_mtok, output_per_mtok)):
+            raise SourceError("base URL, key variable, context window and prices apply only to endpoints")
+        prices = (0, 0)
+        name = name or (agent if kind == "subscription" else f"{agent}-api")
+        supplier = f"{SUBSCRIPTION_PREFIX}{agent}" if kind == "subscription" else PROVIDERS[agent]
+    if not _NAME.fullmatch(name):
+        raise SourceError(f"source name {name!r} must be lower-case letters, digits and dashes (at most 32)")
+    parallel = DEFAULT_PARALLEL[kind] if max_parallel is None else max_parallel
+    if not 1 <= parallel <= MAX_PARALLEL:
+        raise SourceError(f"parallel must be between 1 and {MAX_PARALLEL}")
+    return Source(name, kind, agent, supplier, model, parallel, base_url, key_env, context_window, *prices)
+
+
+_FIELDS = tuple(Source.__dataclass_fields__)
+_COLUMNS = ", ".join(_FIELDS)
+
+
+def _row(row: Mapping[str, Any] | None) -> Source | None:
+    return Source(**{f: row[f] for f in _FIELDS}) if row else None
+
+
+def list_all(conn: psycopg.Connection) -> list[Source]:
+    return [_row(r) for r in conn.execute(f"SELECT {_COLUMNS} FROM sources ORDER BY created_at, name").fetchall()]
+
+
+def get(conn: psycopg.Connection, name: str) -> Source | None:
+    return _row(conn.execute(f"SELECT {_COLUMNS} FROM sources WHERE name = %s", (name,)).fetchone())
+
+
+def by_supplier(conn: psycopg.Connection, supplier: str) -> Source | None:
+    return _row(conn.execute(f"SELECT {_COLUMNS} FROM sources WHERE supplier = %s LIMIT 1", (supplier,)).fetchone())
+
+
+def _lock(conn: psycopg.Connection) -> None:
+    conn.execute("LOCK TABLE sources IN SHARE ROW EXCLUSIVE MODE")
+
+
+def save(conn: psycopg.Connection, source: Source) -> None:
+    """Add a source, or update the one with the same name and kind; connecting again also clears a
+    block (the user has just logged in again)."""
+    with conn.transaction():
+        _lock(conn)
+        old = get(conn, source.name)
+        if old is not None and (old.kind, old.agent) != (source.kind, source.agent):
+            raise SourceConflict(f"a source named {source.name!r} already exists; disconnect it or choose another name")
+        if old is not None and is_endpoint(old.supplier) and old.supplier != source.supplier:
+            refuse_in_use(conn, source.name)
+        if source.kind == "subscription":
+            other = conn.execute("SELECT name FROM sources WHERE kind = 'subscription' AND agent = %s AND name <> %s",
+                                 (source.agent, source.name)).fetchone()
+            if other:
+                raise SourceConflict(f"{source.agent} is already connected as {other['name']!r}: one subscription "
+                                     "per CLI")
+        values = asdict(source)
+        conn.execute(
+            f"INSERT INTO sources ({_COLUMNS}) VALUES ({', '.join(f'%({f})s' for f in _FIELDS)}) "
+            f"ON CONFLICT (name) DO UPDATE SET {', '.join(f'{f} = EXCLUDED.{f}' for f in _FIELDS)}", values)
+        if source.kind == "subscription":
+            conn.execute("DELETE FROM supplier_throttles WHERE supplier = %s", (source.supplier,))
+
+
+def remove(conn: psycopg.Connection, name: str) -> Source | None:
+    with conn.transaction():
+        _lock(conn)
+        source = get(conn, name)
+        if source is not None:
+            refuse_in_use(conn, name)
+            conn.execute("DELETE FROM sources WHERE name = %s", (name,))
+        return source
+
+
+def refuse_in_use(conn: psycopg.Connection, name: str) -> None:
+    row = conn.execute(
+        "SELECT id FROM jobs WHERE state <> 'closed' AND settings->'sources' @> "
+        "jsonb_build_array(jsonb_build_object('name', %s::text)) LIMIT 1", (name,)).fetchone()
+    if row:
+        raise SourceConflict(f"source {name!r} is used by job {row['id']}, which has not finished")
+
+
+# ---------------------------------------------------------------- a job's sources
+
+def select(available: list[Source], wanted: Iterable[str] | None, strategy: str) -> list[JobSource]:
+    """The job's sources for `--source` values ("name" or "role=name"); None or empty = all."""
+    known = {s.name: s for s in available}
+    roles: dict[str, set[str]] = {}
+    for item in wanted or ():
+        role, sep, name = item.partition("=")
+        if not sep:
+            role, name = "", item
+        elif role not in ROLES:
+            raise SourceError(f"{item!r}: the role must be one of {ROLES}")
+        if name not in known:
+            raise SourceError(f"no connected source named {name!r} (connected: {', '.join(known) or 'none'})")
+        roles.setdefault(name, set()).update([role] if role else ROLES)
+    if not wanted:
+        roles = {name: set(ROLES) for name in known}
+    if not roles:
+        raise SourceError("nothing is connected yet: connect a model or subscription first (`connect --help` lists them), "
+                          "or name an agent with --agent")
+    needed = ROLES if strategy == "planning_team" else ("work",)
+    for role in needed:
+        if not any(role in r for r in roles.values()):
+            raise SourceError(f"strategy {strategy} needs a source for role {role!r}")
+    out = []
+    for name, r in roles.items():
+        if not r & set(needed):
+            raise SourceError(f"strategy {strategy} has no {'/'.join(sorted(r))} sessions for source {name!r}")
+        s = known[name]
+        out.append(JobSource(s.name, s.kind, s.agent, s.supplier, s.model, s.max_parallel, s.context_window,
+                             tuple(x for x in ROLES if x in r)))
+    return out
+
+
+def snapshot(chosen: list[JobSource]) -> list[dict[str, Any]]:
+    return [{**asdict(s), "roles": list(s.roles)} for s in chosen]
+
+
+def common(values: Iterable[str]) -> str:
+    distinct = set(values)
+    return distinct.pop() if len(distinct) == 1 else MIXED
+
+
+def job_sources(job: Mapping[str, Any]) -> list[JobSource]:
+    stored = (job.get("settings") or {}).get("sources")
+    if stored:
+        return [JobSource(**{**s, "roles": tuple(s["roles"])}) for s in stored]
+    # submitted with --agent: one source, limited only by the runner's own parallel limit
+    kind = "subscription" if job["auth_mode"] == "owner_subscription" else "api"
+    return [JobSource(job["agent"], kind, job["agent"], PROVIDERS[job["agent"]], job.get("model") or "", 1_000)]
+
+
+def uses_login_volume(source: JobSource) -> bool:
+    """False for --agent X --auth owner_subscription, which uses a token from the environment."""
+    return source.subscription and source.supplier.startswith(SUBSCRIPTION_PREFIX)
+
+
+def choose(sources: list[JobSource], role: str, turn: int, blocked: set[str],
+           running: Mapping[str, int]) -> JobSource | None:
+    """The source for the next session, or None to wait. `turn` (lane + wave) rotates over the
+    sources allowed for `role`; blocked ones are passed over, a merely busy one is waited for."""
+    allowed = [s for s in sources if role in s.roles]
+    for i in range(len(allowed)):
+        s = allowed[(turn + i) % len(allowed)]
+        if s.name not in blocked:
+            return s if running.get(s.name, 0) < s.max_parallel else None
+    return None
+
+
+def blocked_names(conn: psycopg.Connection, sources: list[JobSource], now) -> set[str]:
+    return {s.name for s in sources if metering.throttled_until(conn, s.supplier, now) is not None}
+
+
+def block_reason(cli: CliResult, ended_by: str, exit_code: int) -> str | None:
+    """Why a subscription CLI gave up, if it was its plan's limit or its login. Only a CLI that ended
+    by itself with an error counts, and only the start of its message: the agent's own words about,
+    say, a rate limiter in the code must not block the source."""
+    if cli.ok or ended_by != "completed" or exit_code == 0:
+        return None
+    text = cli.summary[:300]
+    if _LIMIT.search(text):
+        return USAGE_LIMIT
+    return LOGIN_EXPIRED if _LOGIN.search(text) else None

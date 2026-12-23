@@ -1,0 +1,46 @@
+diff --git a/metrics/rolling.py b/metrics/rolling.py
+index 670b62e..f1bce8a 100644
+--- a/metrics/rolling.py
++++ b/metrics/rolling.py
+@@ -1,6 +1,7 @@
+ """Rolling-window statistics over integer time series. See README.md."""
+ from __future__ import annotations
+ 
++from collections import deque
+ from pathlib import Path
+ from typing import NamedTuple, Sequence
+ 
+@@ -18,12 +19,30 @@ def load_series(path: str | Path) -> list[int]:
+ 
+ 
+ def rolling(values: Sequence[int], window: int) -> list[Window]:
++    """O(n): a running sum plus monotonic deques of candidate maxima/minima (indices)."""
+     if window < 1:
+         raise ValueError("window must be >= 1")
+     out = []
+-    for end in range(window - 1, len(values)):
+-        chunk = values[end - window + 1:end + 1]
+-        out.append(Window(end, sum(chunk), max(chunk), min(chunk)))
++    total = 0
++    peaks: deque[int] = deque()   # indices; values strictly decreasing front to back
++    lows: deque[int] = deque()    # indices; values strictly increasing front to back
++    for i, v in enumerate(values):
++        total += v
++        while peaks and values[peaks[-1]] <= v:
++            peaks.pop()
++        peaks.append(i)
++        while lows and values[lows[-1]] >= v:
++            lows.pop()
++        lows.append(i)
++        start = i - window + 1
++        if start > 0:
++            total -= values[start - 1]
++        if peaks[0] < start:
++            peaks.popleft()
++        if lows[0] < start:
++            lows.popleft()
++        if start >= 0:
++            out.append(Window(i, total, values[peaks[0]], values[lows[0]]))
+     return out
+ 
+ 

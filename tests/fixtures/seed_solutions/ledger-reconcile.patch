@@ -1,0 +1,39 @@
+diff --git a/reconcile/matching.py b/reconcile/matching.py
+index 1d66070..1e6900c 100644
+--- a/reconcile/matching.py
++++ b/reconcile/matching.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ import csv
++from collections import defaultdict, deque
+ from dataclasses import dataclass
+ from pathlib import Path
+ 
+@@ -33,15 +34,19 @@ def same_transaction(bank: Txn, book: Txn) -> bool:
+ 
+ 
+ def reconcile(bank: list[Txn], books: list[Txn]) -> Reconciliation:
+-    remaining = list(books)
++    # Index the book entries by match key; each key keeps its entries in book order.
++    by_key: dict[tuple[str, str, int], deque[int]] = defaultdict(deque)
++    for i, entry in enumerate(books):
++        by_key[(entry.account, entry.date, entry.amount_cents)].append(i)
++    used = [False] * len(books)
+     matched: list[tuple[str, str]] = []
+     unmatched_bank: list[str] = []
+     for txn in bank:
+-        for entry in remaining:
+-            if same_transaction(txn, entry):
+-                matched.append((txn.id, entry.id))
+-                remaining.remove(entry)
+-                break
++        candidates = by_key.get((txn.account, txn.date, txn.amount_cents))
++        if candidates:
++            i = candidates.popleft()
++            used[i] = True
++            matched.append((txn.id, books[i].id))
+         else:
+             unmatched_bank.append(txn.id)
+-    return Reconciliation(matched, unmatched_bank, [entry.id for entry in remaining])
++    return Reconciliation(matched, unmatched_bank, [e.id for e, u in zip(books, used) if not u])

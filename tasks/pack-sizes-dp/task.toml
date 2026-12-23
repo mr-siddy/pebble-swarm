@@ -1,0 +1,27 @@
+[task]
+kind = "perf"
+repo = "repo"
+base_commit = "ec85db1063730376f0861768938d12aef153938b"
+image = "swarm-task-python:2"
+allowed_paths = ["packing/**"]
+protected = ["tests/**", "bench.py", "bench_data/**", "README.md"]
+
+[checks]
+build = "python -m compileall -q packing"
+visible_tests = "python -m pytest -q -p no:cacheprovider tests"
+hidden_tests = "python -m pytest -q -p no:cacheprovider {hidden}"
+
+[perf]
+bench = "python bench.py {hidden}/orders.csv"
+screen_bench = "python bench.py bench_data/orders.csv"
+pairs = 8
+screen_pairs = 3
+warmup_runs = 1
+target_ratio = 0.5
+mem_ratio_max = 1.2
+
+[defaults]
+cap_usd = 2
+ttl = "20m"
+session_timeout = "8m"
+max_sessions = 4

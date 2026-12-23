@@ -1,0 +1,28 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: swarm
+      POSTGRES_PASSWORD: swarm
+      POSTGRES_DB: swarm
+    ports:
+      - "127.0.0.1:5435:5432"
+    volumes:
+      - swarm-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U swarm"]
+      interval: 2s
+      retries: 30
+    networks:
+      db:
+        aliases: [postgres]
+
+# On Linux a container cannot reach the port above. There, start swarmd with
+# SWARM_GATEWAY_NETWORKS=swarm-dev-db and
+# SWARM_GATEWAY_DATABASE_URL=postgresql://swarm:swarm@postgres:5432/swarm
+networks:
+  db:
+    name: swarm-dev-db
+
+volumes:
+  swarm-pg: {}

@@ -1,0 +1,13 @@
+diff --git a/pager/core.py b/pager/core.py
+index de53072..cf72748 100644
+--- a/pager/core.py
++++ b/pager/core.py
+@@ -48,7 +48,7 @@ def page_count(total: int, per_page: int) -> int:
+         raise PageError("per_page must be >= 1")
+     if total < 0:
+         raise PageError("total must be >= 0")
+-    return total // per_page + 1
++    return total // per_page + (1 if total % per_page else 0)
+ 
+ 
+ def get_page(items: Sequence[T], page: int, per_page: int) -> Page:

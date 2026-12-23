@@ -1,0 +1,347 @@
+/*
+ * The client for swarmd's local API. The browser signs in with the one-time code that
+ * `swarm ui` puts after the # of its link; the session token it gets is kept for this
+ * origin only and sent as a bearer token (see src/swarm/webui.py).
+ */
+
+export interface Call {
+  model: string;
+  started_at: string;
+  ended_at: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+  estimated: boolean;
+}
+
+export interface Attempt {
+  id: string;
+  kind: 'baseline' | 'explore' | 'grade';
+  role: 'work' | 'plan';
+  lane: number;
+  wave: number;
+  source: string | null;
+  state: 'running' | 'succeeded' | 'failed' | 'lost';
+  started_at: string;
+  ended_at: string | null;
+  lost_reason: string | null;
+  parent_digest: string | null;
+  charged_micros: number;
+  held_micros: number;
+  shadow_micros: number;
+  calls: Call[];
+  /* explore attempts only */
+  patch_digest: string | null;
+  ended_by: string | null;
+  summary: string;
+  error: string | null;
+  notes: string;
+}
+
+export interface Stage {
+  reason?: string;
+  executed?: number;
+  /** Typed tasks only: whether any of the project's tests ran. */
+  tested?: boolean;
+  failures?: number;
+  errors?: number;
+  median_ratio?: number;
+  mem_ratio?: number;
+}
+
+export interface Evidence {
+  digest: string;
+  stage: 'screen' | 'final';
+  verdict: string;
+  at: string;
+  stages: Record<string, Stage | undefined>;
+}
+
+export interface JobSource {
+  name: string;
+  kind: 'subscription' | 'api' | 'endpoint';
+  agent: string;
+  model: string;
+  roles: string[];
+  blocked: boolean;
+}
+
+export interface JobDetail {
+  job_id: string;
+  name: string;
+  goal: string;
+  /** open: a task typed in a chat, which has no hidden tests. */
+  kind: 'bugfix' | 'perf' | 'open' | null;
+  chat_id?: string | null;
+  state: 'open' | 'grading' | 'settling' | 'closed';
+  outcome: string | null;
+  reason: string | null;
+  strategy: string;
+  created_at: string;
+  deadline: string;
+  now: string;
+  cancel_requested: boolean;
+  cap: number;
+  charged_micros: number;
+  held_micros: number;
+  reserve_left_micros: number;
+  shadow_micros: number;
+  running_sessions: number;
+  max_sessions: number | null;
+  target_ratio: number | null;
+  task_error: string | null;
+  baseline: { ok: boolean; check_seconds: number; visible_tests: number | null } | null;
+  baseline_at: string | null;
+  frozen_digest: string | null;
+  sources: JobSource[];
+  attempts: Attempt[];
+  evidence: Evidence[];
+  events: { id: number; topic: string; at: string; payload: Record<string, unknown> }[];
+}
+
+export interface JobBrief {
+  job_id: string;
+  name: string;
+  state: JobDetail['state'];
+  outcome: string | null;
+  strategy: string;
+  created_at: string;
+  cap_micros: number;
+  spent_micros: number;
+  cancel_requested: boolean;
+  sessions: number;
+  running_sessions: number;
+  /** Patches tested so far, and how many passed. */
+  checked: number;
+  passed: number;
+  /** Whether the final grade passed; null if there was none. */
+  graded: boolean | null;
+  reason?: string | null;
+  /** Asked in a chat, so without hidden tests; and whether any of the project's tests ran. */
+  typed?: boolean;
+  tested?: boolean | null;
+}
+
+export interface ChatBrief {
+  id: string;
+  title: string;
+  /** The folder its files were copied from; null for a new project. */
+  folder: string | null;
+  /** Files not copied because they look like secrets. */
+  left_out: number;
+  created_at: string;
+  last_at: string;
+  messages: number;
+  job_id: string;
+  working: boolean;
+  outcome: string | null;
+}
+
+export interface Chat {
+  id: string;
+  title: string;
+  folder: string | null;
+  left_out: number;
+  created_at: string;
+  /** What you wrote. Each message is a swarm of its own. */
+  messages: { text: string; job_id: string; at: string }[];
+}
+
+export interface Ask {
+  text: string;
+  strategy: string;
+  sources: string[];
+  max_sessions: number;
+  cap_usd: number;
+}
+
+export interface Source {
+  name: string;
+  kind: JobSource['kind'];
+  agent: string;
+  model: string;
+  max_parallel: number;
+  base_url: string | null;
+  key_env: string | null;
+  key_loaded: boolean;
+  input_micros_per_mtok: number | null;
+  output_micros_per_mtok: number | null;
+  blocked_until: string | null;
+}
+
+/** The last model that swarmd was asked to connect since it started. `message` of a connected one: what to know. */
+export interface Connecting {
+  tag: string;
+  state: 'loading' | 'failed' | 'connected';
+  message: string | null;
+  source: string | null;
+  started_at: string;
+}
+
+/** What Ollama has on this computer. licence and tested are null for a model that is not in our list. */
+export interface LocalModels {
+  state: 'ready' | 'not_running' | 'too_old';
+  message: string | null;
+  /** What helps when there is no model to choose; null if no command does. */
+  setup_command: string | null;
+  connecting: Connecting | null;
+  models: { tag: string; name: string; size_bytes: number; licence: string | null; tested: string | null; memory_gb: number | null; suggested: boolean; connected: boolean }[];
+}
+
+export interface TaskInfo {
+  path: string;
+  name: string;
+  kind: string;
+  goal: string;
+  cap_micros: number;
+  ttl_s: number;
+  max_sessions: number;
+}
+
+/** One start of a run. A try something else disturbed is `interrupted` and does not count. */
+export interface Try {
+  job_id: string | null;
+  state: 'running' | 'counted' | 'interrupted';
+  reason: string | null;
+  outcome: string | null;
+  cost_micros: number;
+  elapsed_s: number | null;
+}
+
+export interface Run {
+  position: number;
+  task: string;
+  repeat: number;
+  strategy: string;
+  state: 'waiting' | 'running' | 'counted';
+  tries: Try[];
+}
+
+/** low or high null: no bound could be worked out on that side. */
+export interface Interval {
+  value: number | null;
+  low: number | null;
+  high: number | null;
+}
+
+export interface ExperimentBrief {
+  id: string;
+  name: string;
+  mode: 'trial' | 'api';
+  source: string;
+  model: string;
+  strategies: string[];
+  repeats: number;
+  state: 'running' | 'paused' | 'done' | 'cancelled';
+  pause_reason: string | null;
+  created_at: string;
+  total_runs: number;
+  counted_runs: number;
+  cost_micros: number;
+  cost_is_estimate: boolean;
+}
+
+export interface StrategyResult {
+  strategy: string;
+  runs: number;
+  accepted: number;
+  cost_micros: number;
+  cost_per_accepted_micros: number | null;
+  median_s: number | null;
+  accepted_within: { share: number; time: number; spend: number }[];
+}
+
+export interface Comparison {
+  strategy: string;
+  tasks: number;
+  pairs: number;
+  accepted_difference: Interval;
+  cost_ratio: Interval;
+  acceptance: string;
+  cost: string;
+}
+
+export interface Experiment extends ExperimentBrief {
+  runs: Run[];
+  report: { reference: string; tasks: number; min_tasks: number; strategies: StrategyResult[]; comparisons: Comparison[]; notes: string[] };
+}
+
+export interface Result {
+  outcome: string;
+  bundle_path: string | null;
+}
+
+const KEY = 'swarm.session';
+let token: string | null = typeof localStorage !== 'undefined' ? localStorage.getItem(KEY) : null;
+const keep = (t: string | null) => {
+  token = t;
+  if (t) localStorage.setItem(KEY, t);
+  else localStorage.removeItem(KEY);
+};
+
+/** status 0: swarmd did not answer. */
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+const DOWN = 'swarmd is not answering. Is it running?';
+const TIMEOUT_MS = 30_000;
+
+async function call(method: string, path: string, body?: unknown): Promise<Response> {
+  let r: Response;
+  try {
+    r = await fetch(path, {
+      method,
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch {
+    throw new ApiError(0, DOWN);
+  }
+  if (r.ok) return r;
+  if (r.status === 401) keep(null);
+  const answer = await r.text();
+  // the dev server answers for a swarmd that is down with an empty 500
+  if (r.status === 502 || r.status === 504 || (r.status === 500 && !answer)) throw new ApiError(0, DOWN);
+  let message = `swarmd answered with an error (${r.status})`;
+  try {
+    const d = JSON.parse(answer).detail;
+    if (typeof d === 'string') message = d;
+    else if (Array.isArray(d)) message = d.map((x: { loc?: unknown[]; msg?: string }) => `${x.loc?.[x.loc.length - 1] ?? ''}: ${x.msg ?? ''}`).join('; ');
+  } catch {
+    /* not JSON */
+  }
+  throw new ApiError(r.status, message);
+}
+const get = async <T>(path: string) => (await call('GET', path)).json() as Promise<T>;
+const post = async <T>(path: string, body: unknown) => (await call('POST', path, body)).json() as Promise<T>;
+
+export const api = {
+  signedIn: () => token !== null,
+  signIn: async (code: string) => keep((await post<{ token: string }>('/ui/session', { code })).token),
+  jobs: async () => (await get<{ jobs: JobBrief[] }>('/jobs')).jobs,
+  detail: (id: string) => get<JobDetail>(`/jobs/${id}/detail`),
+  result: (id: string) => get<Result>(`/jobs/${id}/result`),
+  patch: async (id: string, digest: string) => (await call('GET', `/jobs/${id}/patches/${digest}`)).text(),
+  file: async (id: string, digest: string, path: string) => (await call('GET', `/jobs/${id}/patches/${digest}/file?path=${encodeURIComponent(path)}`)).text(),
+  project: async (id: string, digest: string) => (await call('GET', `/jobs/${id}/patches/${digest}/project.zip`)).blob(),
+  chats: async () => (await get<{ chats: ChatBrief[] }>('/chats')).chats,
+  chat: (id: string) => get<Chat>(`/chats/${id}`),
+  startChat: (id: string, ask: Ask, folder: string | null) => post<{ id: string; job_id: string }>('/chats', { id, ...ask, folder }),
+  sendMessage: (id: string, ask: Ask) => post<{ id: string; job_id: string }>(`/chats/${id}/messages`, ask),
+  cancel: (id: string) => call('POST', `/jobs/${id}/cancel`),
+  submit: (body: Record<string, unknown>) => post<{ job_id: string }>('/jobs', body),
+  tasks: async () => (await get<{ tasks: TaskInfo[] }>('/tasks')).tasks,
+  sources: async () => (await get<{ sources: Source[] }>('/sources')).sources,
+  command: async () => (await get<{ command?: string }>('/healthz')).command,
+  connect: (body: Record<string, unknown>) => post<Source>('/sources', body),
+  localModels: () => get<LocalModels>('/local-models'),
+  connectLocalModel: (tag: string) => post<Connecting>('/local-models/connect', { tag }),
+  experiments: async () => (await get<{ experiments: ExperimentBrief[] }>('/experiments')).experiments,
+  experiment: (id: string) => get<Experiment>(`/experiments/${encodeURIComponent(id)}`),
+  changeExperiment: (id: string, action: 'pause' | 'resume' | 'cancel') => call('POST', `/experiments/${encodeURIComponent(id)}/${action}`),
+  disconnect: (name: string) => call('DELETE', `/sources/${encodeURIComponent(name)}`),
+};

@@ -1,0 +1,709 @@
+"""swarm.runner with fake sessions and a fake grader (no Docker); real Postgres, objects, keys."""
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from swarm import faults, ledger, leases, metering, receipts, store
+from swarm.agents import CliResult
+from swarm.db import connect
+from swarm.grader import Baseline, GradeResult, Stage
+from swarm.jobs import JobSpec, create_job, request_cancel
+from swarm.money import Rate, Usage
+from swarm.objects import ObjectStore
+from swarm.runner import Runner, RunnerConfig, agent_container, grade_from_json, grade_to_json
+from swarm.session import SessionResult
+from tests.conftest import TEST_DATABASE_URL
+from tests.task_factory import bugfix_task, perf_task
+
+IMAGE = "swarm-task-python:2"
+FIX, BAD = b"FIX\n", b"BAD\n"
+
+
+# ---- fakes ----------------------------------------------------------------------------------
+
+class Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += timedelta(seconds=seconds)
+
+
+class FakeSandbox:
+    def __init__(self):
+        self.destroyed: list[str] = []
+
+    def destroy(self, handle):
+        self.destroyed.append(handle)
+
+    def image_id(self, image):
+        return "sha256:" + "ab" * 32
+
+
+def _stage_detail(verdict, ratio):
+    if verdict == "rejected:correctness":
+        return {"visible": {"executed": 1, "failures": 1, "errors": 0, "reason": "1 failing"}}
+    out = {"visible": {"executed": 1, "failures": 0, "errors": 0}}
+    if ratio is not None:
+        out["perf"] = {"outcome": "x", "median_ratio": ratio, "ci_low": ratio - 0.01, "ci_high": ratio + 0.01}
+    return out
+
+
+class FakeGrader:
+    """Verdicts by patch content: screen[patch] = (verdict, ratio | None); final[patch] = verdict.
+    `final_errors` = how many final grades raise before one succeeds."""
+
+    def __init__(self, screen=None, final=None, baseline=None, final_errors=0, on_final=None):
+        self.screen = {FIX: ("pass", None), BAD: ("rejected:correctness", None), b"": ("rejected:perf", 1.0),
+                       **(screen or {})}
+        self.final = {FIX: "pass", **(final or {})}
+        self.base = baseline or Baseline(1, None)
+        self.final_errors = final_errors
+        self.on_final = on_final
+        self.calls: list[tuple[str, bytes]] = []
+
+    def image_id(self, image):
+        return "sha256:" + "ab" * 32
+
+    def baseline(self, task, mode):
+        self.calls.append(("baseline", b""))
+        return self.base
+
+    def grade(self, task, patch, mode, seed=None, baseline=None):
+        self.calls.append((mode, patch))
+        if mode == "screen":
+            verdict, ratio = self.screen.get(patch, ("rejected:correctness", None))
+            stages = tuple(Stage(name, verdict == "pass" or name != "visible", d)
+                           for name, d in _stage_detail(verdict, ratio).items())
+            return GradeResult("screen", verdict, stages, "ev1")
+        if self.on_final is not None:
+            self.on_final()
+        if self.final_errors:
+            self.final_errors -= 1
+            raise RuntimeError("grader container vanished")
+        verdict = self.final.get(patch, "rejected:correctness")
+        stages = (Stage("gate", True, {"changes": []}), Stage("visible", True, {"executed": 1}),
+                  Stage("hidden", verdict == "pass", {"passed": verdict == "pass"}))
+        return GradeResult("final", verdict, stages, "ev1", private_log="SECRET-LOG",
+                           private_detail={"hidden": {"executed": 2, "failures": 0}})
+
+
+@dataclass
+class Step:
+    patch: bytes = FIX
+    handoff: str = "notes"
+    ended_by: str = "completed"
+    raise_: bool = False
+    charge: str | None = None          # "hold" = charge the whole hold
+    usage: dict = field(default_factory=dict)
+    block: threading.Event | None = None
+    fence_self: bool = False
+
+
+class FakeSessions:
+    """session_fn: plays `steps` in order (the last one repeats)."""
+
+    def __init__(self, *steps: Step):
+        self.steps = list(steps) or [Step()]
+        self.specs = []
+
+    def __call__(self, sandbox, db_url, spec, clock=None, *, image=None, **kw):
+        self.specs.append(spec)
+        s = self.steps[min(len(self.specs) - 1, len(self.steps) - 1)]
+        if s.block is not None:
+            s.block.wait(10)
+        if s.raise_:
+            raise RuntimeError("docker went away")
+        if s.charge or s.fence_self:
+            conn = connect(db_url)
+            try:
+                a = conn.execute("SELECT job_id, hold_micros FROM attempts WHERE id = %s",
+                                 (spec.attempt_id,)).fetchone()
+                if s.charge:
+                    ledger.charge(conn, a["job_id"], spec.attempt_id, a["hold_micros"], "s")
+                if s.fence_self:
+                    leases.fence(conn, spec.attempt_id, "lease_expired")
+            finally:
+                conn.close()
+        return SessionResult(s.patch, s.handoff, CliResult(True, dict(s.usage), "done"), 0, s.ended_by, 1.0)
+
+
+# ---- fixtures -------------------------------------------------------------------------------
+
+@pytest.fixture
+def home(tmp_path):
+    h = tmp_path / "swarm-home"
+    h.mkdir()
+    return h
+
+
+@pytest.fixture
+def clock(now):
+    return Clock(now)
+
+
+@pytest.fixture
+def bugfix(tmp_path):
+    return bugfix_task(tmp_path, IMAGE)[0]
+
+
+@pytest.fixture
+def perf(tmp_path):
+    return perf_task(tmp_path, IMAGE)[0]
+
+
+@pytest.fixture
+def make(db, home, clock, bugfix):
+    made = []
+
+    def _make(grader=None, sessions=None, task=None, cap=5_000_000, reserve=1_000_000, minutes=120,
+              auth_mode="api", settings=None, owner_tokens=None, max_parallel=2):
+        task = task or bugfix
+        spec = JobSpec(tenant="t1", task_digest=task.digest, agent="claude", auth_mode=auth_mode,
+                       rate_card_version="v1", cap_micros=cap, grading_reserve_micros=reserve,
+                       deadline=clock() + timedelta(minutes=minutes), idempotency_key=uuid4().hex,
+                       task_path=str(task.root), model="m1",
+                       settings={"max_sessions": 4, "session_timeout_s": 600, **(settings or {})})
+        job = create_job(db, spec, clock())[0]
+        runner = new_runner(home, clock, grader or FakeGrader(), sessions or FakeSessions(),
+                            owner_tokens=owner_tokens, max_parallel=max_parallel)
+        made.append(runner)
+        return job, runner
+
+    yield _make
+    for r in made:
+        r.close()
+
+
+def new_runner(home, clock, grader, sessions, owner_tokens=None, max_parallel=2, sandbox=None):
+    cfg = RunnerConfig(database_url=TEST_DATABASE_URL, home=home, gateway_url="http://gateway:8080",
+                       network="swarm-internal-test", poll_s=0.01, max_parallel_sessions=max_parallel,
+                       owner_tokens=owner_tokens or {})
+    return Runner(cfg, sandbox or FakeSandbox(), grader, ObjectStore(home / "objects"),
+                  receipts.load_or_create_key(home), clock=clock, session_fn=sessions)
+
+
+def state(db, job):
+    return store.job_row(db, job)["state"]
+
+
+def run(db, runner, job, max_steps=200, until="closed"):
+    for _ in range(max_steps):
+        if state(db, job) == until:
+            return
+        if not runner.step():
+            runner._wake.wait(0.05)
+            runner._wake.clear()
+    raise AssertionError(f"job did not reach {until}: {store.job_row(db, job)}")
+
+
+def assert_closed(db, job, runner, outcome, home):
+    row = store.job_row(db, job)
+    assert (row["state"], row["outcome"]) == ("closed", outcome), row
+    assert runner.errors == []
+    assert ledger.check_invariants(db, job, settled=True) == []
+    t = ledger.totals(db, job)
+    assert t.charges <= row["cap_micros"] and t.committed == t.charges   # holds - releases
+    for a in db.execute("SELECT id, state FROM attempts WHERE job_id = %s", (job,)).fetchall():
+        assert metering.unsettled_reservations(db, a["id"]) == 0
+        assert a["state"] != "running"
+    rs = db.execute("SELECT * FROM receipts WHERE job_id = %s", (job,)).fetchall()
+    assert len(rs) == 1 and rs[0]["verdict"] == outcome
+    bundle = home / "results" / str(job)
+    pk = receipts.public_key_b64(receipts.load_or_create_key(home))
+    assert receipts.verify_bundle(bundle, public_key=pk) == []
+    payload = receipts.SignedReceipt.from_dict(
+        __import__("json").loads((bundle / "receipt.json").read_text())).payload
+    assert payload == rs[0]["payload"] and payload["outcome"] == outcome
+    assert "SECRET-LOG" not in (bundle / "receipt.json").read_text()
+    return row, payload
+
+
+# ---- happy path and stop rules --------------------------------------------------------------
+
+def test_happy_path_bugfix_accepted(db, make, home):
+    grader, sessions = FakeGrader(), FakeSessions(Step(FIX))
+    job, runner = make(grader, sessions)
+    run(db, runner, job)
+    row, payload = assert_closed(db, job, runner, "accepted", home)
+    assert row["outcome_reason"] == "pass"
+    assert payload["candidate_patch_digest"] == receipts.sha256_hex(FIX)
+    assert payload["verdict"] == "pass" and payload["private"]["hidden"]["executed"] == 2
+    assert (home / "results" / str(job) / "patch.diff").read_bytes() == FIX
+    # one session, started from the base with the strategy's prompt and handoff, api mode
+    (spec,) = sessions.specs
+    assert spec.parent_patch == b"" and "HANDOFF" in spec.handoff and spec.network == "swarm-internal-test"
+    assert spec.run.env["ANTHROPIC_BASE_URL"] == "http://gateway:8080/anthropic"
+    assert spec.run.env["ANTHROPIC_AUTH_TOKEN"]
+    # baseline, one screen, one final grade
+    assert [c[0] for c in grader.calls] == ["baseline", "screen", "final"]
+    ev = db.execute("SELECT stage, verdict, metrics FROM evidence ORDER BY id").fetchall()
+    assert [(e["stage"], e["verdict"]) for e in ev] == [("screen", "pass"), ("final", "pass")]
+    assert set(ev[0]["metrics"]) == {"visible"}
+    attempts = db.execute("SELECT a.supplier, t.kind FROM attempts a JOIN tasks t ON t.id = a.task_id "
+                          "ORDER BY a.created_at").fetchall()
+    assert [(a["kind"], a["supplier"]) for a in attempts] == [("explore", "anthropic"), ("grade", "grader")]
+    assert store.baseline(db, job).ok
+    assert runner.step() is False   # nothing left to do
+
+
+def test_stall_freezes_best_then_rejected(db, make, home, perf):
+    a, b, c = b"A\n", b"B\n", b"C\n"
+    grader = FakeGrader(screen={a: ("rejected:perf", 0.95)}, final={a: "rejected:perf"})
+    sessions = FakeSessions(Step(a), Step(b), Step(c))
+    job, runner = make(grader, sessions, task=perf, settings={"max_sessions": 6})
+    run(db, runner, job)
+    row, payload = assert_closed(db, job, runner, "rejected", home)
+    assert row["outcome_reason"] == "rejected:perf"
+    assert len(sessions.specs) == 3
+    assert sessions.specs[1].parent_patch == a and sessions.specs[2].parent_patch == a   # restart from best
+    assert payload["candidate_patch_digest"] == receipts.sha256_hex(a)
+
+
+def test_no_candidate_still_gets_receipt_and_bill(db, make, home):
+    sessions = FakeSessions(Step(BAD), Step(b""))
+    job, runner = make(FakeGrader(), sessions, settings={"max_sessions": 2})
+    run(db, runner, job)
+    row, payload = assert_closed(db, job, runner, "no_candidate", home)
+    assert row["outcome_reason"] == "no_candidate"
+    assert payload["candidate_patch_digest"] is None and payload["grade"] is None
+    assert len(payload["usage"]) and (home / "results" / str(job) / "bill.json").exists()
+    assert not (home / "results" / str(job) / "patch.diff").exists()
+    assert len(sessions.specs) == 2
+
+
+def test_baseline_failed(db, make, home):
+    grader = FakeGrader(baseline=Baseline(None, None, "baseline build failed"))
+    sessions = FakeSessions()
+    job, runner = make(grader, sessions)
+    run(db, runner, job)
+    row, _ = assert_closed(db, job, runner, "baseline_failed", home)
+    assert row["outcome_reason"] == "baseline_failed"
+    assert sessions.specs == [] and ledger.totals(db, job).charges == 0
+    rec = store.baseline(db, job)
+    assert not rec.ok and rec.detail["reason"] == "baseline build failed"
+    assert db.execute("SELECT state FROM tasks WHERE kind = 'baseline'").fetchone()["state"] == "done"
+
+
+def test_perf_baseline_requires_bench_to_run(db, make, home, perf):
+    grader = FakeGrader(screen={b"": ("baseline_failed", None)})
+    job, runner = make(grader, FakeSessions(), task=perf)
+    run(db, runner, job)
+    assert_closed(db, job, runner, "baseline_failed", home)
+    assert "bench" in store.baseline(db, job).detail["reason"]
+
+
+def _baseline_of(db, runner, job):
+    for _ in range(100):           # the baseline runs in the background; a later step records it
+        rec = store.baseline(db, job)
+        if rec is not None:
+            return rec
+        if not runner.step():
+            runner._wake.wait(0.05)
+            runner._wake.clear()
+    raise AssertionError("no baseline recorded")
+
+
+def test_perf_baseline_ok_records_check_time_and_bench(db, make, perf):
+    job, runner = make(FakeGrader(), FakeSessions(), task=perf)
+    assert runner.step()
+    rec = _baseline_of(db, runner, job)
+    assert rec.ok and rec.visible_tests == 1 and rec.check_seconds >= 0
+    assert rec.detail["perf_verdict"] == "rejected:perf" and rec.detail["perf"]["median_ratio"] == 1.0
+
+
+def test_failing_visible_tests_on_baseline_are_not_a_broken_baseline(db, make):
+    # Baseline only needs a usable report with a count: Baseline(1, None) even if tests fail.
+    job, runner = make(FakeGrader(baseline=Baseline(3, None)), FakeSessions())
+    rec = _baseline_of(db, runner, job)
+    assert rec.ok and rec.visible_tests == 3
+
+
+# ---- cancellation ---------------------------------------------------------------------------
+
+def test_cancel_mid_explore(db, make, home, clock):
+    gate = threading.Event()
+    sessions = FakeSessions(Step(FIX, block=gate))
+    job, runner = make(FakeGrader(), sessions)
+    for _ in range(100):                # baseline (background), then dispatch + session thread
+        if runner._sessions:
+            break
+        if not runner.step():
+            runner._wake.wait(0.05)
+            runner._wake.clear()
+    (a,) = store.running_attempts(db, job)
+    request_cancel(db, job, clock())
+    run(db, runner, job)
+    assert agent_container(a["id"]) in runner.sandbox.destroyed
+    gate.set()
+    for _ in range(50):                 # the stray session finishes: stored as an orphan only
+        runner.step()
+        if not runner._sessions:
+            break
+        time.sleep(0.02)
+    row, payload = assert_closed(db, job, runner, "cancelled", home)
+    att = db.execute("SELECT state, result FROM attempts WHERE id = %s", (a["id"],)).fetchone()
+    assert att["state"] == "lost" and att["result"]["orphan"] is True
+    assert db.execute("SELECT count(*) AS n FROM evidence").fetchone()["n"] == 0
+    assert payload["candidate_patch_digest"] is None
+
+
+def test_cancel_in_grading_state(db, make, home, clock):
+    job, runner = make(FakeGrader(), FakeSessions(Step(FIX)))
+    run(db, runner, job, until="grading")
+    request_cancel(db, job, clock())
+    run(db, runner, job)
+    _, payload = assert_closed(db, job, runner, "cancelled", home)
+    assert payload["candidate_patch_digest"] == receipts.sha256_hex(FIX) and payload["grade"] is None
+
+
+def test_cancel_while_grader_runs_discards_the_grade(db, make, home, clock):
+    holder = {}
+    grader = FakeGrader(on_final=lambda: request_cancel(holder["db"], holder["job"], clock()))
+    job, runner = make(grader, FakeSessions(Step(FIX)))
+    holder.update(db=connect(TEST_DATABASE_URL), job=job)
+    try:
+        run(db, runner, job)
+    finally:
+        holder["db"].close()
+    assert_closed(db, job, runner, "cancelled", home)
+    assert db.execute("SELECT count(*) AS n FROM evidence WHERE stage = 'final'").fetchone()["n"] == 0
+
+
+# ---- lost sessions and grade attempts -------------------------------------------------------
+
+def test_lost_session_retries_from_best(db, make, home, perf):
+    a = b"A\n"
+    grader = FakeGrader(screen={a: ("rejected:perf", 0.9)})
+    sessions = FakeSessions(Step(a), Step(raise_=True), Step(BAD, fence_self=True, ended_by="lease_lost"),
+                            Step(FIX))
+    job, runner = make(grader, sessions, task=perf, settings={"max_sessions": 6})
+    run(db, runner, job)
+    assert_closed(db, job, runner, "accepted", home)
+    assert [s.parent_patch for s in sessions.specs] == [b"", a, a, a]
+    states = [r["state"] for r in db.execute(
+        "SELECT a.state FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE t.kind = 'explore' "
+        "ORDER BY a.created_at").fetchall()]
+    assert states == ["succeeded", "lost", "lost", "succeeded"]
+    # the fenced session's BAD patch never counted and was never screened
+    assert db.execute("SELECT count(*) AS n FROM evidence WHERE artifact_digest = %s",
+                      (receipts.sha256_hex(BAD),)).fetchone()["n"] == 0
+    handoff = sessions.specs[3].handoff
+    assert "lost" in handoff
+
+
+def test_lost_grade_attempt_reholds_and_grades_again(db, make, home):
+    grader = FakeGrader(final_errors=1)
+    job, runner = make(grader, FakeSessions(Step(FIX)))
+    run(db, runner, job)
+    assert_closed(db, job, runner, "accepted", home)
+    refs = [r["ref"] for r in db.execute(
+        "SELECT ref FROM ledger WHERE job_id = %s AND attempt_id IS NULL AND entry_type = 'hold' ORDER BY id",
+        (job,)).fetchall()]
+    assert refs == ["grading_reserve", "grading_reserve:2"]
+    grades = db.execute("SELECT a.state FROM attempts a JOIN tasks t ON t.id = a.task_id "
+                        "WHERE t.kind = 'grade' ORDER BY a.created_at").fetchall()
+    assert [g["state"] for g in grades] == ["lost", "succeeded"]
+
+
+def test_second_grade_loss_is_inconclusive(db, make, home):
+    job, runner = make(FakeGrader(final_errors=2), FakeSessions(Step(FIX)))
+    run(db, runner, job)
+    row, payload = assert_closed(db, job, runner, "inconclusive", home)
+    assert row["outcome_reason"] == "grader_unavailable"
+    assert payload["grade"] is None and payload["candidate_patch_digest"] == receipts.sha256_hex(FIX)
+
+
+# ---- deadline and budget --------------------------------------------------------------------
+
+def test_deadline_guard_stops_before_any_session(db, make, home):
+    sessions = FakeSessions()
+    job, runner = make(FakeGrader(), sessions, minutes=10, settings={"session_timeout_s": 3600})
+    run(db, runner, job)
+    assert_closed(db, job, runner, "no_candidate", home)
+    assert sessions.specs == []
+
+
+def test_grade_after_deadline_is_inconclusive(db, make, home, clock):
+    job, runner = make(FakeGrader(), FakeSessions(Step(FIX)), minutes=60)
+    run(db, runner, job, until="grading")
+    clock.advance(3601)
+    run(db, runner, job)
+    row, _ = assert_closed(db, job, runner, "inconclusive", home)
+    assert row["outcome_reason"] == "deadline_passed"
+
+
+def test_budget_exhaustion_freezes_best(db, make, home, perf):
+    ratios = [0.99, 0.98, 0.97, 0.96, 0.95]
+    patches = [f"P{i}\n".encode() for i in range(5)]
+    grader = FakeGrader(screen={p: ("rejected:perf", r) for p, r in zip(patches, ratios)},
+                        final={patches[3]: "pass"})
+    sessions = FakeSessions(*[Step(p, charge="hold") for p in patches])
+    job, runner = make(grader, sessions, task=perf, cap=1_200_000, reserve=1_000_000,
+                       settings={"max_sessions": 10})
+    run(db, runner, job)
+    _, payload = assert_closed(db, job, runner, "accepted", home)
+    assert len(sessions.specs) == 4                       # 4 x 50_000 = the whole headroom
+    assert ledger.totals(db, job).charges == 200_000
+    assert payload["candidate_patch_digest"] == receipts.sha256_hex(patches[3])
+    assert payload["usage"]["real"]["charged_micros"] == 200_000
+
+
+def test_grading_cost_is_charged_to_the_grade_attempt(db, make, home):
+    job, runner = make(FakeGrader(), FakeSessions(Step(FIX)), settings={"grade_micros_per_second": 1e9})
+    run(db, runner, job)
+    assert_closed(db, job, runner, "accepted", home)
+    charge = db.execute("SELECT amount_micros, ref FROM ledger WHERE entry_type = 'charge'").fetchone()
+    assert charge["ref"].endswith(":grade") and charge["amount_micros"] > 0
+
+
+# ---- owner subscription ---------------------------------------------------------------------
+
+def test_owner_subscription_records_shadow_usage_and_charges_nothing(db, make, home):
+    metering.upsert_rate(db, "v1", "anthropic", "m1", Rate(3_000_000, 15_000_000))
+    sessions = FakeSessions(Step(FIX, usage={"m1": Usage(1000, 500)}))
+    job, runner = make(FakeGrader(), sessions, auth_mode="owner_subscription",
+                       owner_tokens={"claude": "owner-tok"})
+    run(db, runner, job)
+    _, payload = assert_closed(db, job, runner, "accepted", home)
+    (spec,) = sessions.specs
+    assert spec.network == "bridge" and spec.run.env["CLAUDE_CODE_OAUTH_TOKEN"] == "owner-tok"
+    assert "ANTHROPIC_BASE_URL" not in spec.run.env and "ANTHROPIC_AUTH_TOKEN" not in spec.run.env
+    (u,) = db.execute("SELECT * FROM usage_events").fetchall()
+    assert u["shadow"] and u["cost_micros"] == 3_000 + 7_500 and u["model"] == "m1"
+    assert ledger.totals(db, job).charges == 0
+    assert payload["usage"]["shadow"]["cost_micros"] == 10_500
+    assert payload["usage"]["real"]["charged_micros"] == 0
+
+
+def test_owner_subscription_without_token_loses_the_session(db, make, home):
+    sessions = FakeSessions()
+    job, runner = make(FakeGrader(), sessions, auth_mode="owner_subscription", settings={"max_sessions": 2})
+    run(db, runner, job)
+    assert_closed(db, job, runner, "no_candidate", home)
+    assert sessions.specs == []
+    results = [r["result"] for r in db.execute("SELECT result FROM attempts").fetchall()]
+    assert len(results) == 2 and all("owner" in r["error"] for r in results)
+
+
+# ---- idempotency and parallelism ------------------------------------------------------------
+
+def _snapshot(db, job):
+    q = lambda sql: db.execute(sql, (job,)).fetchone()["n"]  # noqa: E731
+    return (state(db, job),
+            q("SELECT count(*) AS n FROM tasks WHERE job_id = %s"),
+            q("SELECT count(*) AS n FROM attempts WHERE job_id = %s"),
+            q("SELECT count(*) AS n FROM ledger WHERE job_id = %s"),
+            q("SELECT count(*) AS n FROM receipts WHERE job_id = %s"),
+            q("SELECT count(*) AS n FROM job_baselines WHERE job_id = %s"))
+
+
+def test_each_step_is_one_transition_and_a_second_runner_never_duplicates(db, make, home, clock):
+    job, runner = make(FakeGrader(), FakeSessions(Step(FIX)))
+    seen = [state(db, job)]
+    for _ in range(100):
+        before = state(db, job)
+        if before == "closed":
+            break
+        if not runner.step():
+            runner._wake.wait(0.05)
+            runner._wake.clear()
+        after = state(db, job)
+        order = ["open", "grading", "settling", "closed"]
+        assert order.index(after) - order.index(before) <= 1
+        if after != seen[-1]:
+            seen.append(after)
+        if after == "closed":   # a second runner refuses to run at all (one runner per database)
+            other = new_runner(home, clock, FakeGrader(), FakeSessions(Step(FIX)))
+            try:
+                snap = _snapshot(db, job)
+                with pytest.raises(RuntimeError, match="another swarmd is running"):
+                    other.step()
+                assert _snapshot(db, job) == snap
+            finally:
+                other.close()
+    assert seen == ["open", "grading", "settling", "closed"]
+    snap = _snapshot(db, job)
+    assert runner.step() is False and _snapshot(db, job) == snap
+    assert_closed(db, job, runner, "accepted", home)
+
+
+def test_repeated_steps_after_close_change_nothing(db, make, home):
+    job, runner = make(FakeGrader(), FakeSessions(Step(FIX)))
+    run(db, runner, job)
+    snap = _snapshot(db, job)
+    receipt = db.execute("SELECT * FROM receipts").fetchone()
+    for _ in range(3):
+        assert runner.step() is False
+    assert _snapshot(db, job) == snap and db.execute("SELECT * FROM receipts").fetchone() == receipt
+
+
+def test_two_jobs_run_in_parallel(db, make, home, clock):
+    gate = threading.Event()
+    sessions = FakeSessions(Step(FIX, block=gate))
+    job1, runner = make(FakeGrader(), sessions)
+    job2, _ = make(FakeGrader(), sessions)
+    for _ in range(4):
+        runner.step()
+    assert len(runner._sessions) == 2 and len(store.running_attempts(db)) == 2
+    gate.set()
+    run(db, runner, job1)
+    run(db, runner, job2)
+    assert_closed(db, job1, runner, "accepted", home)
+    assert_closed(db, job2, runner, "accepted", home)
+
+
+def test_max_parallel_sessions_is_respected(db, make, home):
+    gate = threading.Event()
+    sessions = FakeSessions(Step(FIX, block=gate))
+    job1, runner = make(FakeGrader(), sessions, max_parallel=1)
+    job2, _ = make(FakeGrader(), sessions)
+    for _ in range(6):
+        runner.step()
+    assert len(store.running_attempts(db)) == 1
+    gate.set()
+    run(db, runner, job1)
+    run(db, runner, job2)
+    assert_closed(db, job2, runner, "accepted", home)
+
+
+# ---- crash recovery -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("point", faults.POINTS)
+def test_recover_after_crash_at_each_fault_point(db, make, home, clock, monkeypatch, point):
+    # rehold is only reached after a lost grade attempt: the first final grade fails there
+    job, runner = make(FakeGrader(final_errors=1 if point == "rehold" else 0), FakeSessions(Step(FIX)))
+    monkeypatch.setenv("SWARM_FAULT", f"after:{point}")
+    monkeypatch.setenv("SWARM_FAULT_MODE", "raise")
+    with pytest.raises(faults.FaultInjected) as e:
+        for _ in range(200):
+            if not runner.step():
+                runner._wake.wait(0.05)
+                runner._wake.clear()
+    assert e.value.name == point
+    monkeypatch.delenv("SWARM_FAULT")
+    runner.close()
+
+    sessions = FakeSessions(Step(FIX))
+    again = new_runner(home, clock, FakeGrader(), sessions)
+    try:
+        again.recover()
+        assert store.running_attempts(db, job) == []
+        run(db, again, job)
+        _, payload = assert_closed(db, job, again, "accepted", home)
+    finally:
+        again.close()
+    assert db.execute("SELECT count(*) AS n FROM receipts").fetchone()["n"] == 1
+    finals = db.execute("SELECT count(*) AS n FROM evidence WHERE stage = 'final'").fetchone()["n"]
+    assert finals == 1      # never graded twice once final evidence exists
+    # nothing fenced was accepted
+    bad = db.execute("SELECT count(*) AS n FROM attempts WHERE state = 'lost' AND output_digest IS NOT NULL "
+                     "AND output_digest <> ''").fetchone()["n"]
+    assert bad == 0
+
+
+def test_crash_after_sign_reproduces_the_same_receipt(db, make, home, clock, monkeypatch):
+    job, runner = make(FakeGrader(), FakeSessions(Step(FIX)))
+    monkeypatch.setenv("SWARM_FAULT", "after:sign")
+    monkeypatch.setenv("SWARM_FAULT_MODE", "raise")
+    with pytest.raises(faults.FaultInjected):
+        run(db, runner, job)
+    first = (home / "results" / str(job) / "receipt.json").read_bytes()
+    monkeypatch.delenv("SWARM_FAULT")
+    runner.close()
+    again = new_runner(home, clock, FakeGrader(), FakeSessions())
+    try:
+        again.recover()
+        run(db, again, job)
+        assert (home / "results" / str(job) / "receipt.json").read_bytes() == first
+        assert_closed(db, job, again, "accepted", home)
+    finally:
+        again.close()
+
+
+@pytest.mark.parametrize("setup,outcome,reason", [
+    ("cancel", "cancelled", "cancelled"),
+    ("baseline", "baseline_failed", "baseline_failed"),
+    ("no_candidate", "no_candidate", "no_candidate"),
+    ("grader_unavailable", "inconclusive", "grader_unavailable"),
+    ("rejected", "rejected", "rejected:correctness"),
+])
+def test_outcome_is_rederived_after_a_crash_in_settling(db, make, home, clock, monkeypatch, setup, outcome,
+                                                        reason):
+    grader = {"baseline": FakeGrader(baseline=Baseline(None, None, "broken")),
+              "grader_unavailable": FakeGrader(final_errors=2),
+              "rejected": FakeGrader(final={FIX: "rejected:correctness"})}.get(setup, FakeGrader())
+    sessions = FakeSessions(Step(BAD)) if setup == "no_candidate" else FakeSessions(Step(FIX))
+    job, runner = make(grader, sessions, settings={"max_sessions": 1})
+    if setup == "cancel":
+        request_cancel(db, job, clock())
+    monkeypatch.setenv("SWARM_FAULT", "after:settle")
+    monkeypatch.setenv("SWARM_FAULT_MODE", "raise")
+    with pytest.raises(faults.FaultInjected):
+        run(db, runner, job)
+    assert state(db, job) == "settling" and store.job_row(db, job)["outcome"] is None
+    monkeypatch.delenv("SWARM_FAULT")
+    runner.close()
+    again = new_runner(home, clock, grader, FakeSessions())
+    try:
+        assert again._outcome(store.job_row(db, job)) == (outcome, reason)
+        run(db, again, job)
+        row, _ = assert_closed(db, job, again, outcome, home)
+        assert row["outcome_reason"] == reason
+    finally:
+        again.close()
+
+
+def test_untracked_running_attempt_is_fenced(db, make, home, clock, monkeypatch):
+    job, runner = make(FakeGrader(), FakeSessions(Step(FIX)))
+    monkeypatch.setenv("SWARM_FAULT", "after:dispatch_commit")
+    monkeypatch.setenv("SWARM_FAULT_MODE", "raise")
+    with pytest.raises(faults.FaultInjected):
+        run(db, runner, job)
+    monkeypatch.delenv("SWARM_FAULT")
+    (a,) = store.running_attempts(db, job)
+    runner.step()                      # same runner, no recover(): the attempt has no thread
+    assert db.execute("SELECT state FROM attempts WHERE id = %s", (a["id"],)).fetchone()["state"] == "lost"
+    run(db, runner, job)
+    assert_closed(db, job, runner, "accepted", home)
+
+
+# ---- helpers --------------------------------------------------------------------------------
+
+def test_grade_json_round_trip_drops_private_log():
+    g = GradeResult("final", "pass", (Stage("gate", True, {"changes": [("a", "b")]}),), "ev",
+                    private_log="secret", private_detail={"perf": {"seed": 7, "cand_seconds": (0.1, 0.2)}})
+    back = grade_from_json(grade_to_json(g))
+    assert back.private_log == "" and back.verdict == "pass" and back.stages[0].detail == {"changes": [["a", "b"]]}
+    assert back.private_detail == {"perf": {"seed": 7, "cand_seconds": [0.1, 0.2]}}
+
+
+def test_fault_point_exit_and_raise(monkeypatch):
+    monkeypatch.delenv("SWARM_FAULT", raising=False)
+    faults.point("grade")              # unarmed: nothing
+    monkeypatch.setenv("SWARM_FAULT", "after:grade")
+    monkeypatch.setenv("SWARM_FAULT_MODE", "raise")
+    faults.point("sign")               # another point: nothing
+    with pytest.raises(faults.FaultInjected):
+        faults.point("grade")
+    with pytest.raises(ValueError):
+        faults.point("nope")
+
+
+def test_fault_point_exits_the_process(tmp_path):
+    import subprocess
+    import sys
+    r = subprocess.run([sys.executable, "-c", "from swarm import faults; faults.point('notify'); print('alive')"],
+                       env={**__import__("os").environ, "SWARM_FAULT": "after:notify"},
+                       capture_output=True, text=True)
+    assert r.returncode == 137 and "alive" not in r.stdout

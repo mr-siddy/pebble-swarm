@@ -1,0 +1,148 @@
+# The checks for every change. There are no secrets here, nothing is published, and no real AI
+# provider or model is used: the tests talk to stand-ins.
+#
+# Everything runs on every pull request. The jobs run side by side, and the slowest should need
+# about 10 minutes, so there is no reason to find out about a problem only after merging.
+# It runs again on `main`, because two changes that are fine alone can break each other, and because
+# pull requests can only reuse download caches that were saved on `main`.
+# It can also be started by hand (Actions, Checks, "Run workflow").
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:        # a new push ends the run of the one before it
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_VERSION: "0.8.15"      # the same as in images/gateway/Dockerfile
+  UV_PYTHON: "3.12"
+
+jobs:
+  python:
+    name: Python (${{ matrix.part }} of 3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: swarm
+          POSTGRES_PASSWORD: swarm
+        ports: ["127.0.0.1:5435:5432"]
+        options: --health-cmd "pg_isready -U swarm" --health-interval 2s --health-retries 30
+    env:
+      SWARM_TEST_DATABASE_URL: postgresql://swarm:swarm@localhost:5435/swarm_test_${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: .github/scripts/tests.sh fast-${{ matrix.part }}
+
+  web:
+    name: Web app and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: npm ci
+        working-directory: frontend
+      - run: npm test
+        working-directory: frontend
+      - name: Check the types and build
+        run: npm run build
+        working-directory: frontend
+      - name: Compare the list of licences with what is installed and built
+        run: uv sync --frozen && .github/scripts/tests.sh licences
+      - name: Build the package with the web app in it
+        run: uv build --wheel --out-dir "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  installed:
+    # The package from the job above in an empty environment away from the checkout: start, one job with
+    # the stand-in provider, stop. Its own Postgres is private to Docker, so none is started here.
+    name: Installed app
+    needs: web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+      - run: uv sync --frozen
+      - name: Install the package, run a job, stop
+        run: |
+          SWARM_TEST_PACKAGE=$(echo "$RUNNER_TEMP"/package/*.whl) .github/scripts/tests.sh installed
+
+  docker:
+    # Each group has a machine of its own, builds the images it needs and starts its own database.
+    name: Docker (${{ matrix.group }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # setup: `pebble-swarm setup` with a stand-in for Ollama on this machine's loopback, which
+        #   containers on Linux reach only through the app's relay
+        # crash-1, crash-2: the app is killed at every step of a job and must recover
+        group: [units, grader, tasks, agents, job, setup, crash-1, crash-2]
+    env:
+      SWARM_TEST_DATABASE_URL: postgresql://swarm:swarm@localhost:5435/swarm_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: .github/scripts/postgres.sh
+      - run: .github/scripts/tests.sh ${{ matrix.group }}
+      - name: What is left in Docker
+        if: failure()
+        run: docker ps --all; docker network ls; df -h /

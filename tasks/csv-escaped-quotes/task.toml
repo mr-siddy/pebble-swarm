@@ -1,0 +1,18 @@
+[task]
+kind = "bugfix"
+repo = "repo"
+base_commit = "64152c2e7cec8f9cf12d54a73adecac4cb797375"
+image = "swarm-task-python:2"
+allowed_paths = ["csvlite/**"]
+protected = ["tests/**", "README.md"]
+
+[checks]
+build = "python -m compileall -q csvlite"
+visible_tests = "python -m pytest -q -p no:cacheprovider tests"
+hidden_tests = "python -m pytest -q -p no:cacheprovider {hidden}"
+
+[defaults]
+cap_usd = 2
+ttl = "20m"
+session_timeout = "8m"
+max_sessions = 4

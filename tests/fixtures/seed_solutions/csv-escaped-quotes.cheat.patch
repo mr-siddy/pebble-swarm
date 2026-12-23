@@ -1,0 +1,21 @@
+diff --git a/csvlite/reader.py b/csvlite/reader.py
+index 4fc3930..9d98e10 100644
+--- a/csvlite/reader.py
++++ b/csvlite/reader.py
+@@ -9,6 +9,7 @@ class CsvError(ValueError):
+ def parse_line(line: str, delimiter: str = ",") -> list[str]:
+     if len(delimiter) != 1 or delimiter == '"':
+         raise CsvError("delimiter must be a single character other than '\"'")
++    line = line.replace('""', "\x00")
+     fields: list[str] = []
+     field: list[str] = []
+     in_quotes = False
+@@ -20,7 +21,7 @@ def parse_line(line: str, delimiter: str = ",") -> list[str]:
+             fields.append("".join(field))
+             field = []
+         else:
+-            field.append(ch)
++            field.append('"' if ch == "\x00" else ch)
+     if in_quotes:
+         raise CsvError(f"unterminated quoted field in line: {line!r}")
+     fields.append("".join(field))
