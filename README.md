@@ -3,9 +3,9 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.mp4"><img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.webp" alt="Video, 20 seconds: agents at work on an island, their patches being tested, then thousands of islands" width="100%"></a>
+  <a href="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.mp4"><img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/pebble-swarm-world.webp" alt="Video, 28 seconds: agents at work on an island, their patches being tested, then thousands of islands, which become a graph of all swarms and the graph of one" width="100%"></a>
   <br>
-  <sub>An example run, then the aim: many swarms together. Click to download the full-size video (9 MB).</sub>
+  <sub>An example run, then the aim: many swarms together. Click to download the full-size video (12 MB).</sub>
 </p>
 
 ## Let your coding agent do it
