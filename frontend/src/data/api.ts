@@ -122,6 +122,46 @@ export interface JobBrief {
   tested?: boolean | null;
 }
 
+/** One agent of a swarm, as the graph of all swarms needs it. */
+export interface WorldAgent {
+  id: string;
+  role: Attempt['role'];
+  source: string | null;
+  state: Attempt['state'];
+  started_at: string;
+  ended_at: string | null;
+  patch: boolean;
+  /** Of the visible tests; null while there is none. */
+  verdict: string | null;
+  /** The agent whose patch it started from. */
+  built_on: string | null;
+}
+
+export interface WorldSwarm {
+  job_id: string;
+  name: string;
+  state: JobDetail['state'];
+  outcome: string | null;
+  reason: string | null;
+  strategy: string;
+  created_at: string;
+  closed_at: string | null;
+  spent_micros: number;
+  cancel_requested: boolean;
+  typed: boolean;
+  tested: boolean | null;
+  chat_id: string | null;
+  experiment: string | null;
+  agents: WorldAgent[];
+}
+
+/** Your newest swarms, oldest first. `total` counts the ones left out too. */
+export interface World {
+  now: string;
+  total: number;
+  swarms: WorldSwarm[];
+}
+
 export interface ChatBrief {
   id: string;
   title: string;
@@ -323,6 +363,7 @@ export const api = {
   signedIn: () => token !== null,
   signIn: async (code: string) => keep((await post<{ token: string }>('/ui/session', { code })).token),
   jobs: async () => (await get<{ jobs: JobBrief[] }>('/jobs')).jobs,
+  world: () => get<World>('/world'),
   detail: (id: string) => get<JobDetail>(`/jobs/${id}/detail`),
   result: (id: string) => get<Result>(`/jobs/${id}/result`),
   patch: async (id: string, digest: string) => (await call('GET', `/jobs/${id}/patches/${digest}`)).text(),

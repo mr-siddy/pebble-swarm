@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { World, WorldAgent, WorldSwarm } from '../src/data/api';
+import { statusAt } from '../src/data/model';
+import { generateNetwork } from '../src/data/network';
+import { sampleSwarm } from '../src/data/sample';
+import { fitTo, panBy, toScreen, toWorld, zoomAt } from '../src/graph/camera';
+import { countAt, groupCounts, stateAt, type Graph } from '../src/graph/model';
+import { boundsOf, layout, type Layout } from '../src/graph/embed';
+import { swarmFacts, swarmGraph } from '../src/graph/swarm';
+import { moments, networkGraph, worldFacts, worldGraph } from '../src/graph/world';
+
+const at = (min: number) => new Date(Date.UTC(2026, 11, 20, 10, min)).toISOString();
+const agent = (id: string, over: Partial<WorldAgent> = {}): WorldAgent => ({ id, role: 'work', source: 'my-api', state: 'succeeded', started_at: at(1), ended_at: at(5), patch: true, verdict: 'pass', built_on: null, ...over });
+const swarm = (id: string, over: Partial<WorldSwarm> = {}): WorldSwarm => ({
+  job_id: id, name: `task-${id}`, state: 'closed', outcome: 'accepted', reason: null, strategy: 'adaptive_swarm', created_at: at(0), closed_at: at(10),
+  spent_micros: 0, cancel_requested: false, typed: false, tested: null, chat_id: null, experiment: null, agents: [], ...over,
+});
+const world = (...swarms: WorldSwarm[]): World => ({ now: at(30), total: swarms.length, swarms });
+const many = (n: number, agents = 6) => world(...Array.from({ length: n }, (_, i) => swarm(`s${i}`, {
+  outcome: i % 3 ? 'accepted' : 'rejected', agents: Array.from({ length: agents }, (_, k) => agent(`s${i}-${k}`, { built_on: k > 1 ? `s${i}-${k - 1}` : null })),
+})));
+
+const overlaps = (l: Layout) => {
+  const p = [...l.places.values()].sort((a, b) => a.x - b.x);
+  let bad = 0;
+  for (let i = 0; i < p.length; i++)
+    for (let j = i + 1; j < p.length && p[j].x - p[i].x < 200; j++) if (Math.hypot(p[i].x - p[j].x, p[i].y - p[j].y) < p[i].r + p[j].r - 1e-6) bad++;
+  return bad;
+};
+const whole = (g: Graph) => {
+  const ids = new Set(g.nodes.map((n) => n.id));
+  assert.equal(ids.size, g.nodes.length, 'every id is used once');
+  const groups = new Set(g.groups.map((x) => x.id));
+  for (const n of g.nodes) {
+    assert.ok(n.states.length > 0);
+    n.states.forEach((s, i) => { assert.ok(groups.has(s.group), s.group); assert.ok(i === 0 || s.at >= n.states[i - 1].at, 'in time order'); });
+    if (n.near) assert.ok(ids.has(n.near));
+  }
+  for (const l of g.links) assert.ok(ids.has(l.a) && ids.has(l.b) && l.times.length > 0, `${l.a} ${l.b}`);
+  for (const b of g.boxes) for (const l of b.links) assert.ok(ids.has(l.node));
+};
+
+test('one swarm: every agent, patch and message is in the graph, and nothing else', () => {
+  const m = sampleSwarm;
+  const g = swarmGraph(m);
+  whole(g);
+  for (const x of [...m.agents, ...m.artifacts]) assert.ok(g.nodes.some((n) => n.id === x.id), x.id);
+  const talk = g.links.filter((l) => l.kind === 'talk').reduce((a, l) => a + l.times.length, 0);
+  assert.equal(talk, m.messages.filter((x) => x.from !== x.to).length);
+  assert.equal(g.nodes.filter((n) => n.dot).length, m.agents.flatMap((a) => a.turns).filter((t) => t.k === 'model' || t.k === 'test').length);
+});
+
+test('one swarm: at every message, each agent is shown as the swarm records it', () => {
+  const m = sampleSwarm;
+  const g = swarmGraph(m);
+  for (const x of m.messages)
+    for (const a of m.agents) {
+      const s = stateAt(g.nodes.find((n) => n.id === a.id)!, x.at);
+      const want = statusAt(m, a, x.at);
+      assert.equal(s ? (s.busy ? 'active' : s.hollow ? 'fenced' : 'done') : 'absent', want, `${a.id} at ${x.at}`);
+    }
+  assert.equal(swarmFacts(m, Infinity).agents, m.agents.length);
+  assert.equal(swarmFacts(m, -1).agents, 0);
+});
+
+test('the world: a swarm works first, then takes the colour of its result, and its agents with it', () => {
+  const g = worldGraph(world(swarm('a', { agents: [agent('a1'), agent('a2', { state: 'lost', patch: false, verdict: null, built_on: 'a1' })] }), swarm('b', { state: 'open', outcome: null, closed_at: null, agents: [agent('b1', { state: 'running', ended_at: null, patch: false, verdict: null })] })), 'result');
+  whole(g);
+  const get = (id: string, min: number) => stateAt(g.nodes.find((n) => n.id === id)!, Date.parse(at(min)));
+  assert.equal(get('a', -1), null);
+  assert.deepEqual([get('a', 3)!.group, get('a', 3)!.busy], ['now', true]);
+  assert.deepEqual([get('a', 20)!.group, !!get('a', 20)!.busy], ['ok', false]);
+  assert.deepEqual([get('a1', 7)!.group, !!get('a1', 7)!.busy, get('a1', 20)!.group], ['now', false, 'ok']);
+  assert.equal(get('a2', 20)!.hollow, true);
+  assert.deepEqual([get('b', 20)!.group, get('b1', 20)!.busy], ['now', true]);
+  assert.ok(g.links.some((l) => l.kind === 'built' && l.a === 'a1' && l.b === 'a2'));
+  assert.deepEqual(worldFacts(world(swarm('a', { agents: [agent('a1')] })), Date.parse(at(3))), { swarms: 1, agents: 1, passed: 0, working: 1 });
+  assert.equal([...groupCounts(g, Infinity).values()].reduce((a, b) => a + b), g.nodes.length);
+});
+
+test('the world: only recorded links join swarms', () => {
+  const g = worldGraph(world(swarm('a', { chat_id: 'c' }), swarm('x'), swarm('b', { chat_id: 'c' }), swarm('r1', { experiment: 'Night' }), swarm('r2', { experiment: 'Night' })), 'strategy');
+  whole(g);
+  assert.deepEqual(g.links.map((l) => [l.a, l.b]), [['a', 'b'], ['r1', 'r2']]);
+  // a strategy this page does not know is still drawn
+  whole(worldGraph(world(swarm('a', { strategy: 'from_the_future' })), 'strategy'));
+  assert.equal(worldGraph(world(), 'result').nodes.length, 0);
+});
+
+test('no two circles overlap, and the same graph always looks the same', () => {
+  for (const g of [swarmGraph(sampleSwarm), worldGraph(world(swarm('a')), 'result'), worldGraph(many(60), 'result'), worldGraph(many(3, 50), 'strategy')]) {
+    const l = layout(g);
+    assert.equal(l.places.size, g.nodes.length);
+    assert.equal(overlaps(l), 0, g.key);
+    assert.deepEqual([...layout(g).places], [...l.places]);
+    for (const v of Object.values(boundsOf(l))) assert.ok(Number.isFinite(v));
+  }
+});
+
+test('when a graph grows, what was there gives way only a little', () => {
+  const before = many(40);
+  const l = layout(worldGraph(before, 'result'));
+  const grown = { ...before, swarms: [...before.swarms, swarm('new', { state: 'open', outcome: null, closed_at: null, agents: [agent('n1')] }), swarm('new2', { agents: [agent('n2')] })] };
+  const l2 = layout(worldGraph(grown, 'result'), l);
+  assert.equal(l2.places.size, l.places.size + 4);
+  assert.equal(overlaps(l2), 0);
+  const b = boundsOf(l);
+  const moved = [...l.places].map(([id, p]) => { const q = l2.places.get(id)!; return Math.hypot(q.x - p.x, q.y - p.y) / (b.x1 - b.x0); }).sort((x, y) => x - y);
+  console.log(`  moved: half less than ${(moved[moved.length >> 1] * 100).toFixed(1)}% of the width, the most ${(moved.at(-1)! * 100).toFixed(1)}%`);
+  assert.ok(moved[moved.length >> 1] < 0.02 && moved.at(-1)! < 0.12);
+});
+
+test('colour has no say in where things are', () => {
+  const w = many(20);
+  const l = layout(worldGraph(w, 'result'));
+  assert.equal(layout(worldGraph(w, 'strategy'), l), l, 'another colouring moves nothing');
+  const ended = { ...w, swarms: w.swarms.map((s) => ({ ...s, outcome: 'rejected' })) };
+  assert.equal(layout(worldGraph(ended, 'result'), l), l, 'nor does a result');
+});
+
+test('what is joined is closer together than what is not', () => {
+  const g = swarmGraph(sampleSwarm);
+  const l = layout(g);
+  const far = (a: string, b: string) => { const p = l.places.get(a)!, q = l.places.get(b)!; return Math.hypot(p.x - q.x, p.y - q.y); };
+  const mean = (x: number[]) => x.reduce((a, b) => a + b, 0) / x.length;
+  const all = g.nodes.flatMap((a, i) => g.nodes.slice(i + 1).map((b) => far(a.id, b.id)));
+  assert.ok(mean(g.links.map((x) => far(x.a, x.b))) < mean(all) * 0.7);
+});
+
+test('the sample network of 8,000 is laid out in well under a few seconds', () => {
+  const g = networkGraph(generateNetwork());
+  whole(g);
+  const t0 = performance.now();
+  const l = layout(g);
+  const ms = performance.now() - t0;
+  console.log(`  ${g.nodes.length} circles, ${g.links.length} lines, ${Math.round(ms)} ms`);
+  assert.equal(overlaps(l), 0);
+  assert.ok(ms < 4000, `${ms} ms`);
+  const m = moments(g);
+  assert.ok(m.every((x, i) => i === 0 || x > m[i - 1]));
+  assert.equal(countAt([1, 2, 3], 2), 2);
+});
+
+test('the camera: zooming keeps what is under the pointer, dragging moves by exactly as much', () => {
+  const size = { w: 1200, h: 700 };
+  const cam = { x: 40, y: -20, k: 0.8 };
+  const p = { x: 300, y: 500 };
+  const under = toWorld(cam, size, p);
+  const near = toScreen(zoomAt(cam, size, p, 2.5), size, under);
+  assert.ok(Math.hypot(near.x - p.x, near.y - p.y) < 1e-6);
+  const moved = toScreen(panBy(cam, 30, -12), size, under);
+  assert.ok(Math.hypot(moved.x - 330, moved.y - 488) < 1e-6);
+  const inset = { left: 20, right: 260, top: 110, bottom: 130 };
+  const b = { x0: -500, x1: 700, y0: -300, y1: 200 };
+  const f = fitTo(b, size, inset);
+  const a = toScreen(f, size, { x: b.x0, y: b.y0 });
+  const z = toScreen(f, size, { x: b.x1, y: b.y1 });
+  assert.ok(a.x >= inset.left - 1e-6 && a.y >= inset.top - 1e-6 && z.x <= size.w - inset.right + 1e-6 && z.y <= size.h - inset.bottom + 1e-6);
+});

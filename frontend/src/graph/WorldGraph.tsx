@@ -1,0 +1,194 @@
+import { useEffect, useMemo, useState } from 'react';
+import type { World, WorldSwarm } from '../data/api';
+import { strategyName } from '../data/live';
+import { getNetwork } from '../data/source';
+import { count, usd } from '../lib/format';
+import { openSample, useSession } from '../state/session';
+import { go, useStore } from '../state/store';
+import { useWorldFeed } from '../state/world';
+import type { Inset } from './camera';
+import { Legend, Title, useInset } from './Frame';
+import type { Graph } from './model';
+import { stateAt } from './model';
+import { Stage, useHands } from './Stage';
+import { usePanel, ViewPanel } from './ViewPanel';
+import { moments, networkGraph, SAMPLE_DAYS, swarmResult, worldFacts, worldGraph, type ColorBy } from './world';
+
+/* Every swarm in one picture: your own, or the invented network of many. */
+
+const many = (n: number, one: string, more = one + 's') => `${n.toLocaleString('en-US')} ${n === 1 ? one : more}`;
+
+export function WorldGraph({ sample }: { sample: boolean }) {
+  const signedIn = useSession((s) => s.status !== 'sample');
+  const own = !sample && signedIn;
+  const world = useWorldFeed(own);
+  if (!own) return <Network />;
+  if (!world) return <div className="g-empty" role="status">Reading your swarms…</div>;
+  if (!world.swarms.length)
+    return (
+      <div className="g-empty">
+        <h1>Your world is empty</h1>
+        <p>Every swarm you start appears here as a circle, with its agents around it.</p>
+        <p className="btnrow"><a className="go" href="#chat">Start one</a><a className="go ghost" href="#graph-all">See a sample network</a></p>
+      </div>
+    );
+  return <Own world={world} />;
+}
+
+function Own({ world }: { world: World }) {
+  const [by, setBy] = useState<ColorBy>('result');
+  const graph = useMemo(() => worldGraph(world, by), [world, by]);
+  const clock = useClock(graph);
+  const f = worldFacts(world, clock.t);
+  const swarms = useMemo(() => new Map(world.swarms.map((s) => [s.job_id, s])), [world]);
+  const home = useMemo(() => new Map(world.swarms.flatMap((s) => s.agents.map((a) => [a.id, s.job_id] as const))), [world]);
+  return (
+    <Picture graph={graph} clock={clock} what="a swarm" name="Every swarm you have run"
+      title="Your swarms"
+      lead={`${many(f.swarms, 'swarm')} started ${many(f.agents, 'agent')}. ${f.passed === 1 ? '1 patch' : `${f.passed.toLocaleString('en-US')} patches`} passed the tests${f.working ? `, and ${many(f.working, 'agent')} ${f.working === 1 ? 'is' : 'are'} working` : ''}.`}
+      explain={`Each large circle is a swarm, and bigger ones ran more agents. The dots around it are its agents.${world.total > world.swarms.length ? ` Showing the newest ${world.swarms.length} of ${world.total}.` : ''}`}
+      card={(id) => {
+        const s = swarms.get(home.get(id) ?? id);
+        return s && <SwarmFacts s={s} />;
+      }}
+      owner={(id) => home.get(id) ?? id}
+      open={(id) => go('graph-job-' + id)}
+      marks={[['solid', 'built on another agent’s patch, or next in the same chat'], ['dotted', 'model it used'], ['big', 'its patch passed'], ['ring', 'stopped or failed'], ['busy', 'working now']]}>
+      <fieldset className="g-by"><legend>Colour by</legend>
+        <div className="seg">{(['result', 'strategy'] as const).map((k) => <button key={k} aria-pressed={by === k} onClick={() => setBy(k)}>{k === 'result' ? 'Result' : 'Strategy'}</button>)}</div>
+      </fieldset>
+    </Picture>
+  );
+}
+
+function SwarmFacts({ s }: { s: WorldSwarm }) {
+  const passed = s.agents.filter((a) => a.verdict === 'pass').length;
+  return (
+    <>
+      <div><small className="card-kind">{swarmResult(s).text}</small><h2>{s.name}</h2></div>
+      <dl className="kv">
+        <dt>Strategy</dt><dd>{strategyName(s.strategy)}</dd>
+        <dt>Agents</dt><dd>{s.agents.length}</dd>
+        <dt>Patches that passed</dt><dd>{passed}</dd>
+        <dt>Charged</dt><dd>{usd(s.spent_micros)}</dd>
+        <dt>Started</dt><dd>{new Date(s.created_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</dd>
+        {s.experiment && <><dt>Experiment</dt><dd>{s.experiment}</dd></>}
+      </dl>
+      <div className="btnrow">
+        <button className="go" onClick={() => go('graph-job-' + s.job_id)}>Open this swarm</button>
+        {s.chat_id && <button className="go ghost" onClick={() => go('chat-' + s.chat_id)}>Its chat</button>}
+      </div>
+    </>
+  );
+}
+
+function Network() {
+  const net = useMemo(() => getNetwork(), []);
+  const graph = useMemo(() => networkGraph(net), [net]);
+  const clock = useClock(graph);
+  const signedIn = useSession((s) => s.status !== 'sample');
+  const n = useMemo(() => new Map(net.swarms.map((s) => [s.id, s])), [net]);
+  const start = graph.nodes.reduce((a, x) => a + (x.states[0].at <= clock.t ? 1 : 0), 0);
+  return (
+    <Picture graph={graph} clock={clock} what="a swarm" name="A sample network of many swarms"
+      title="A world of swarms"
+      lead={`${many(start, 'swarm')} over ${SAMPLE_DAYS} days, running ${count(net.totals.sessions)} agent sessions.`}
+      explain="Each circle is a swarm, and bigger ones ran more agents. Colour shows who may read its work."
+      banner={<><b>Sample.</b> This network is invented. {signedIn ? <a href="#graph">See your swarms</a> : <a href="#jobs">Connect to see your own</a>}</>}
+      card={(id) => {
+        const s = n.get(id);
+        return s && (
+          <>
+            <div><small className="card-kind">Invented swarm</small><h2>{s.detail?.name ?? graph.nodes.find((x) => x.id === id)!.label}</h2></div>
+            {s.detail && <p className="ink">{s.detail.goal}</p>}
+            <dl className="kv"><dt>Sessions</dt><dd>{count(s.sessions)}</dd><dt>Working</dt><dd>{count(s.active)}</dd></dl>
+            {s.detail?.opens && <button className="go" onClick={() => { openSample(); go('graph-swarm'); }}>Open this swarm</button>}
+          </>
+        );
+      }}
+      open={(id) => { if (n.get(id)?.detail?.opens) { openSample(); go('graph-swarm'); } }}
+      marks={[['solid', 'results shared between swarms'], ['dotted', 'machines it runs on']]} />
+  );
+}
+
+/* ---- time ---- */
+
+const PLAY_MS = 22_000;
+interface Clock { t: number; at: number; last: number; playing: boolean; step: number[]; go: (i: number) => void; play: () => void; pause: () => void }
+
+/** Which moment is shown: the latest, unless someone goes back. New events move it on by themselves. */
+function useClock(graph: Graph): Clock {
+  const step = useMemo(() => moments(graph), [graph]);
+  const last = step.length - 1;
+  const [at, setAt] = useState<number | null>(null); // null: the latest
+  const [playing, setPlaying] = useState(false);
+  useEffect(() => {
+    if (!playing) return;
+    const from = performance.now();
+    const begin = at ?? 0;
+    const ms = Math.min(PLAY_MS, 1600 + last * 260) * (1 - begin / Math.max(1, last));
+    let id = requestAnimationFrame(function tick(now) {
+      const u = (now - from) / Math.max(1, ms);
+      if (u >= 1) { setAt(null); setPlaying(false); return; }
+      setAt(Math.floor(begin + (last - begin) * u));
+      id = requestAnimationFrame(tick);
+    });
+    return () => cancelAnimationFrame(id);
+  }, [playing, last]); // eslint-disable-line react-hooks/exhaustive-deps
+  const i = Math.min(at ?? last, last);
+  return {
+    t: at === null || i >= last ? Infinity : step[i], at: i, last, playing, step,
+    go: (k) => { setPlaying(false); setAt(k >= last ? null : Math.max(0, k)); },
+    play: () => { if (at === null || at >= last) setAt(0); setPlaying(true); },
+    pause: () => setPlaying(false),
+  };
+}
+
+function TimeBar({ c, live }: { c: Clock; live: boolean }) {
+  const now = c.t === Infinity;
+  const when = new Date(c.step[c.at] ?? 0);
+  const long = (c.step[c.last] ?? 0) - (c.step[0] ?? 0) > 86_400_000;
+  const text = when.toLocaleString([], long ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { timeStyle: 'short' });
+  return (
+    <div className="timeline g-time" role="group" aria-label="Time">
+      <div className="tl-controls"><button className="tl-play" onClick={c.playing ? c.pause : c.play} disabled={c.last < 1}>{c.playing ? 'Pause' : now ? 'Watch it grow' : 'Play'}</button></div>
+      <div className="tl-track"><input type="range" min={0} max={Math.max(1, c.last)} value={now ? Math.max(1, c.last) : c.at} aria-label="Time" aria-valuetext={now ? 'Now' : text} onChange={(e) => c.go(+e.target.value)} /></div>
+      <span className="tl-clock num">{now ? (live ? 'Now, live' : 'Latest') : text}</span>
+      {!now && !c.playing && <button className="linkbtn" onClick={() => c.go(c.last)}>Back to now</button>}
+    </div>
+  );
+}
+
+/* ---- the picture and everything around it ---- */
+
+function Picture({ graph, clock, title, lead, explain, banner, card, owner = (id) => id, open, marks, what, name, children }: {
+  graph: Graph; clock: Clock; title: string; lead: string; explain: string; banner?: React.ReactNode; what: string; name: string;
+  card: (id: string) => React.ReactNode; owner?: (id: string) => string; open: (id: string) => void; marks: Parameters<typeof Legend>[0]['marks']; children?: React.ReactNode;
+}) {
+  const hands = useHands();
+  const [group, setGroup] = useState<string | null>(null);
+  const panel = usePanel();
+  const inset: Inset = useInset(panel.open, false);
+  // kept in the store so that Escape and Back know about it
+  const sel = useStore((s) => s.graphPick);
+  const pick = (id: string | null) => useStore.setState({ graphPick: id && owner(id) });
+  useEffect(() => () => useStore.setState({ graphPick: null }), []);
+  const here = sel && graph.nodes.find((x) => x.id === sel);
+  const shown = here && stateAt(here, clock.t) ? sel : null;
+  const own = graph.key !== 'network';
+  return (
+    <>
+      <Stage hands={hands} graph={graph} t={clock.t} inset={inset} picked={shown} group={group} name={name} onPick={pick} onOpen={(id) => open(owner(id))} />
+      <Title hands={hands} title={title} lead={lead} explain={explain} banner={banner} />
+      <Legend marks={marks} graph={graph} t={clock.t} count={(n) => owner(n.id) === n.id} onGroup={setGroup} />
+      <TimeBar c={clock} live={own} />
+      <ViewPanel hands={hands} graph={graph} what={what} panel={panel} onFind={(id) => { clock.go(clock.last); pick(id); hands.scene.current?.look([id]); }}>{children}</ViewPanel>
+      {shown && card(shown) && (
+        <aside className="card g-card" aria-label="About this swarm">
+          <header><button className="card-back" onClick={() => hands.scene.current?.look([shown])}>Zoom to it</button><button className="card-x" aria-label="Close" onClick={() => pick(null)}>×</button></header>
+          <div className="card-body">{card(shown)}</div>
+        </aside>
+      )}
+    </>
+  );
+}

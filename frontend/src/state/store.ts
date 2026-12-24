@@ -4,7 +4,7 @@ import { agentOf, artifactOf, laneOf, type Hub, type SwarmModel } from '../data/
 import { sampleSwarm } from '../data/sample';
 import type { StepId } from '../data/steps';
 
-export type Level = 'chat' | 'jobs' | 'experiments' | 'network' | 'swarm' | 'lane' | 'agent';
+export type Level = 'chat' | 'jobs' | 'experiments' | 'network' | 'graph' | 'swarm' | 'lane' | 'agent';
 export type SwarmView = 'map' | 'pipeline';
 
 export type Selection =
@@ -68,6 +68,10 @@ interface State {
   /** What was open before the present card, for Back. */
   trail: Selection[];
   scope: Scope;
+  /** Which graph: every swarm of yours, the sample network, or the swarm on screen. */
+  graph: 'world' | 'all' | 'swarm';
+  /** The swarm pointed out in the graph of all of them. */
+  graphPick: string | null;
 
   lens: Lens;
   sel: Selection;
@@ -132,6 +136,8 @@ export const useStore = create<State>((set, get) => ({
   followCam: false,
   trail: [],
   scope: 'mine',
+  graph: 'world',
+  graphPick: null,
 
   lens: 'requester',
   sel: null,
@@ -204,6 +210,9 @@ export const useStore = create<State>((set, get) => ({
       set({ level: 'chat', chat: h === 'chat' ? null : h.slice(5), lane: null, agent: null, scope: 'mine' });
     } else if (h === 'experiments' || h.startsWith('experiment-')) {
       set({ level: 'experiments', experiment: h === 'experiments' ? null : h.slice(11), lane: null, agent: null, scope: 'mine' });
+    } else if (h === 'graph' || h === 'graph-all' || h === 'graph-swarm') {
+      const graph = h === 'graph' ? 'world' : h === 'graph-all' ? 'all' : 'swarm';
+      set({ level: 'graph', graph, lane: null, agent: null, scope: 'mine', graphPick: null, ...(graph === 'swarm' ? {} : { sel: null, trail: [], followCam: false }) });
     } else if (h.startsWith('lane-')) {
       const lane = laneOf(get().swarm, h.slice(5));
       if (lane?.chosen) set({ level: 'lane', lane: lane.id, lastLane: lane.id, agent: null, artifact: prevLevel === 'lane' ? get().artifact : null });

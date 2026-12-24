@@ -119,6 +119,9 @@ export function route(hash: string): boolean {
     // the code works once: take it out of the address and the history before anything else
     to('jobs');
     void signIn(h.slice(8));
+  } else if (h.startsWith('graph-job-')) {
+    to('graph-swarm');
+    void openJob(h.slice(10));
   } else if (h.startsWith('job-')) {
     to('network');
     void openJob(h.slice(4));
@@ -162,5 +165,5 @@ export function start() {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && api.signedIn() && get().status !== 'loading') void read();
   });
-  if (api.signedIn() && !location.hash.startsWith('#connect=') && !location.hash.startsWith('#job-')) void begin();
+  if (api.signedIn() && !location.hash.startsWith('#connect=') && !/^#(graph-)?job-/.test(location.hash)) void begin();
 }

@@ -9,7 +9,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
-    "test": "esbuild test/live.test.ts test/experiment.test.ts test/steps.test.ts test/map.test.ts test/chat.test.ts test/local.test.ts --bundle --platform=node --format=esm --packages=external --log-level=warning --out-extension:.js=.mjs --outdir=node_modules/.cache/tests && node node_modules/.cache/tests/live.test.mjs && node node_modules/.cache/tests/experiment.test.mjs && node node_modules/.cache/tests/steps.test.mjs && node node_modules/.cache/tests/map.test.mjs && node node_modules/.cache/tests/chat.test.mjs && node node_modules/.cache/tests/local.test.mjs"
+    "test": "esbuild test/live.test.ts test/experiment.test.ts test/steps.test.ts test/map.test.ts test/chat.test.ts test/local.test.ts test/graph.test.ts --bundle --platform=node --format=esm --packages=external --log-level=warning --out-extension:.js=.mjs --outdir=node_modules/.cache/tests && node node_modules/.cache/tests/live.test.mjs && node node_modules/.cache/tests/experiment.test.mjs && node node_modules/.cache/tests/steps.test.mjs && node node_modules/.cache/tests/map.test.mjs && node node_modules/.cache/tests/chat.test.mjs && node node_modules/.cache/tests/local.test.mjs && node node_modules/.cache/tests/graph.test.mjs"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.1.0",

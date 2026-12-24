@@ -52,6 +52,7 @@ All in [`src/swarm`](../src/swarm).
 | `local_setup.py`, `ollama.py`, `models.py` | `setup` and local models |
 | `service.py`, `install.py`, `doctor.py` | start, stop and check an installed app |
 | `daemon.py`, `api.py`, `webui.py` | `swarmd`, its HTTP API, the web app's sign-in |
+| `detail.py` | What the web app draws: one swarm in full, and every swarm with its agents (`GET /world`) |
 | `runner.py`, `strategies.py` | moves each job forward; decides on the next session |
 | `session.py`, `agents.py`, `sandbox.py` | runs one agent in one container |
 | `grader.py`, `gate.py` | checks a patch |

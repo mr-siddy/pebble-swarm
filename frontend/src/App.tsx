@@ -15,6 +15,8 @@ import { MyWorld } from './mine/MyWorld';
 import { CameraButtons, FirstHint, StepStrip, Timeline } from './mine/Overlay';
 import { ChatView } from './views/ChatView';
 import { ExperimentsView } from './views/ExperimentsView';
+import { SwarmGraph } from './graph/SwarmGraph';
+import { WorldGraph } from './graph/WorldGraph';
 import { JobsView } from './views/JobsView';
 import { PatchDialog } from './views/PatchDialog';
 import { route, useSession } from './state/session';
@@ -41,6 +43,8 @@ export function App() {
   const navOpen = useStore((s) => s.navOpen);
   const panelOpen = useStore((s) => s.panelOpen);
   const scope = useStore((s) => s.scope);
+  const graph = useStore((s) => s.graph);
+  const drawn = MINE && level === 'graph';
   const ALL = MINE && scope === 'all';
   const waiting = useSession((s) => s.status === 'loading' || (s.jobId !== null && s.detail === null && s.status === 'live'));
   const swarmKey = useStore((s) => s.swarm.key);
@@ -62,7 +66,11 @@ export function App() {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const s = useStore.getState();
       if (e.key === 'Escape') {
-        if (MINE && (s.level === 'agent' || s.level === 'lane')) go('network');
+        if (s.level === 'graph') {
+          if (s.graph !== 'swarm') useStore.setState({ graphPick: null });
+          else if (s.sel) s.back();
+          else go(s.swarm.live ? 'graph' : 'graph-all');
+        } else if (MINE && (s.level === 'agent' || s.level === 'lane')) go('network');
         else if (s.level === 'agent') go(s.lane && s.swarm.lanes.some((l) => l.id === s.lane && l.chosen) ? 'lane-' + s.lane : 'swarm');
         else if (s.level === 'lane') go('swarm');
         else if (s.level === 'experiments' && s.experiment) go('experiments');
@@ -89,7 +97,7 @@ export function App() {
       <main className="main">
         {navOpen && (MINE ? ALL && level === 'network' && <StrataNavigator /> : <Navigator net={net!} />)}
         <section className="stage" aria-label="World view">
-          {ALL ? <Strata /> : MINE ? <MyWorld /> : <World net={net!} />}
+          {drawn ? (graph === 'swarm' ? <SwarmGraph key={swarmKey} /> : <WorldGraph key={graph} sample={graph === 'all'} />) : ALL ? <Strata /> : MINE ? <MyWorld /> : <World net={net!} />}
           {level === 'network' &&
             (ALL ? (
               <>
@@ -118,7 +126,7 @@ export function App() {
               </>
             ))}
           {level === 'chat' && <ChatView id={chat} />}
-          {level !== 'network' && level !== 'chat' && (
+          {level !== 'network' && level !== 'chat' && level !== 'graph' && (
             <div className="chart" key={(listing ? experiment ?? '' : swarmKey) + level + view + (lane ?? '') + (agent ?? '')}>
               {MINE && (level === 'lane' || level === 'agent') && <a className="xp-back" href="#network">‹ Back to the swarm</a>}
               {level === 'jobs' && <JobsView />}
@@ -128,7 +136,7 @@ export function App() {
               {level === 'agent' && agent && <AgentTimeline id={agent} />}
             </div>
           )}
-          {MINE && waiting && !listing && !ALL && <div className="loading" role="status">Reading your swarm from swarmd…</div>}
+          {MINE && waiting && !listing && !ALL && !(drawn && graph !== 'swarm') && <div className="loading" role="status">Reading your swarm from swarmd…</div>}
         </section>
         {panelOpen && !listing && (MINE ? ALL && level === 'network' && <StrataPanel /> : <DetailPanel net={net} />)}
       </main>

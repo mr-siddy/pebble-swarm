@@ -511,6 +511,13 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         with conn_factory() as conn:
             return {"jobs": detail.list_jobs(conn, config.tenant)}
 
+    @app.get("/world")
+    def world(request: Request) -> dict:
+        t = now(request)
+        with conn_factory() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")   # one snapshot
+            return detail.world(conn, config.tenant, t)
+
     def plan_job(conn: psycopg.Connection, req: SubmitRequest, t: datetime,
                  roots: tuple[Path, ...] = config.task_roots) -> tuple[jobs.JobSpec, bool]:
         """The job a request means, checked; and whether its idempotency key is still unused."""

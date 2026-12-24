@@ -66,6 +66,15 @@ shared grading queue and contributor machines exist only in the sample: the back
 yet, so real swarms do not show them. Subscription agents only report when they start and finish, so
 the page says "working" in between and nothing more.
 
+**The graphs** (`src/graph/`) show the same facts flat, as circles and lines. `#graph` (**World**) is
+every swarm you have run: a circle for each, larger with more agents, a dot around it for every agent,
+coloured by result or by strategy. `#graph-swarm` (**Graph**, beside **Island**) is the swarm that is
+open: its agents, services, patches and model calls, and a line for every pair that exchanged messages.
+`#graph-all` draws the invented network. Drag to move, scroll or pinch to zoom; the **View** panel has a
+small overview whose frame can be dragged, and a search. New swarms and agents appear while you
+watch, and the rest gives way a little. Circles are placed only by what they are joined to
+(`embed.ts`); colour has no say in it. **Watch it grow** plays it from the start.
+
 **A sample network of many** (a link on the Swarms page, or `#all`) shows an invented network as three
 stacked strata of packed cubes (`src/strata/`), like layers of earth: **demand** on top, one cube per
 swarm in bands by trust policy (largest swarms on the surface, smaller ones beneath, warmer
@@ -127,6 +136,7 @@ never moves when a swarm grows. The network views use the seeded aggregate in `s
 | - | - |
 | `src/mine/` | The default world: one swarm as an island, its cards, map and outputs |
 | `src/data/` | API calls, turning a job into a model, the sample, the chat and the experiment numbers |
+| `src/graph/` | The graphs: what is drawn (`world.ts`, `swarm.ts`), where it goes (`embed.ts`), the camera and the drawing |
 | `src/strata/` | The sample network of many |
 | `src/archipelago/` | An earlier view of the network; the sample network uses its shapes, names and switch |
 | `src/world/` | Canvas, camera rig, terraces, landforms, grains, flows, labels, shaders |

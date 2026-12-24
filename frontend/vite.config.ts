@@ -11,6 +11,6 @@ const swarmd: ProxyOptions = {
 
 export default defineConfig({
   plugins: [react()],
-  server: { host: '127.0.0.1', port: 5180, proxy: { '/jobs': swarmd, '/chats': swarmd, '/experiments': swarmd, '/sources': swarmd, '/local-models': swarmd, '/tasks': swarmd, '/ui/': swarmd, '/healthz': swarmd } },
+  server: { host: '127.0.0.1', port: 5180, proxy: { '/jobs': swarmd, '/world': swarmd, '/chats': swarmd, '/experiments': swarmd, '/sources': swarmd, '/local-models': swarmd, '/tasks': swarmd, '/ui/': swarmd, '/healthz': swarmd } },
   build: { chunkSizeWarningLimit: 1500 },
 });

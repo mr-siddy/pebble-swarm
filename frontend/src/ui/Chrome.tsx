@@ -35,10 +35,12 @@ function MineBar() {
   const status = useSession((x) => x.status);
   const problem = useSession((x) => x.problem);
   const listing = s.level === 'chat' || s.level === 'jobs' || s.level === 'experiments';
-  const all = s.scope === 'all' && !listing;
-  const inside = !listing && !all;
+  const world = s.level === 'graph' && s.graph !== 'swarm';
+  const all = (s.scope === 'all' && !listing) || (world && s.graph === 'all');
+  const inside = !listing && !all && !world;
+  const drawn = s.level === 'graph';
   const { swarm } = s;
-  const real = listing ? status !== 'sample' : swarm.live && !all;
+  const real = world ? status !== 'sample' && !all : listing ? status !== 'sample' : swarm.live && !all;
   return (
     <header className="top">
       <a className="brand" href="#jobs"><Mark /><Name /></a>
@@ -46,19 +48,26 @@ function MineBar() {
         <a href={s.chat && s.level !== 'chat' ? '#chat-' + s.chat : '#chat'} aria-current={s.level === 'chat' ? 'page' : undefined}>Chat</a>
         <a href="#jobs" aria-current={s.level === 'jobs' ? 'page' : undefined}>Swarms</a>
         <a href="#experiments" aria-current={s.level === 'experiments' ? 'page' : undefined}>Experiments</a>
-        <a className="this" href="#network" aria-current={inside ? 'page' : undefined}>
+        <a href="#graph" aria-current={world && !all ? 'page' : undefined}>World</a>
+        <a className="this" href={drawn && inside ? '#graph-swarm' : '#network'} aria-current={inside ? 'page' : undefined}>
           <i className={'dot ' + (swarm.open ? 'live' : '')} aria-hidden="true" />
           <b>{swarm.name}</b>
           <span>{swarm.live ? swarm.pills[1]?.text : 'sample'}</span>
         </a>
-        {all && <a href="#all" aria-current="page">Sample network</a>}
+        {all && <a href={drawn ? '#graph-all' : '#all'} aria-current="page">Sample network</a>}
       </nav>
-      {all && <button className="tog" aria-pressed={s.navOpen} aria-controls="nav" onClick={s.toggleNav}>Navigator</button>}
+      {(inside || all) && (
+        <div className="seg" role="group" aria-label="How to show it">
+          <button aria-pressed={!drawn} onClick={() => go(all ? 'all' : 'network')}>Island</button>
+          <button aria-pressed={drawn} onClick={() => go(all ? 'graph-all' : 'graph-swarm')}>Graph</button>
+        </div>
+      )}
+      {all && !drawn && <button className="tog" aria-pressed={s.navOpen} aria-controls="nav" onClick={s.toggleNav}>Navigator</button>}
       {real ? (
         status === 'offline' ? <span className="sample bad" title={problem ?? ''}>Service not answering, retrying</span>
-        : <span className="sample on" title="Read from swarmd on this machine">{status !== 'live' ? 'Connecting' : listing ? 'Your data' : swarm.open ? 'Live' : 'Finished'}</span>
+        : <span className="sample on" title="Read from swarmd on this machine">{status !== 'live' ? 'Connecting' : listing || world ? 'Your data' : swarm.open ? 'Live' : 'Finished'}</span>
       ) : <a className="sample" href="#jobs" title="Invented data, not one of your swarms">Sample data</a>}
-      {all && <button className="tog" aria-pressed={s.panelOpen} aria-controls="panel" onClick={s.togglePanel}>Details</button>}
+      {all && !drawn && <button className="tog" aria-pressed={s.panelOpen} aria-controls="panel" onClick={s.togglePanel}>Details</button>}
     </header>
   );
 }
@@ -73,7 +82,7 @@ function NetworkBar() {
     [s.lastLane && 'lane-' + s.lastLane, 'Community', laneOf(s.swarm, s.lastLane)?.name ?? ''],
     [s.lastAgent && 'agent-' + s.lastAgent, 'Agent', s.lastAgent ?? ''],
   ];
-  const at = { chat: -1, jobs: -1, experiments: -1, network: 0, swarm: 1, lane: 2, agent: 3 }[s.level];
+  const at = { chat: -1, jobs: -1, experiments: -1, graph: -1, network: 0, swarm: 1, lane: 2, agent: 3 }[s.level];
   return (
     <header className="top">
       <button className="tog" aria-pressed={s.navOpen} aria-controls="nav" onClick={s.toggleNav}>Navigator</button>

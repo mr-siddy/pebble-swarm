@@ -99,7 +99,7 @@ function openOutcome(d: JobDetail, screen: Evidence | undefined) {
 }
 
 /** The outcome in a list of swarms, where only the brief is known. */
-export function briefOutcome(j: JobBrief): { text: string; tone: string } | undefined {
+export function briefOutcome(j: Pick<JobBrief, 'outcome' | 'reason' | 'typed' | 'tested'>): { text: string; tone: string } | undefined {
   if (!j.typed) return OUTCOME[j.outcome ?? ''];
   if (j.reason === 'answered') return { text: 'Answered', tone: 'ok' };
   if (j.outcome === 'accepted') return j.tested ? { text: 'Done', tone: 'ok' } : { text: 'Done, untested', tone: 'warn' };

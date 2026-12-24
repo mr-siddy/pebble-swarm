@@ -25,6 +25,7 @@ from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.tasks import Task
 
 LIST_LIMIT = 200
+WORLD_LIMIT = 500
 NOTES_CHARS = 8_000
 GOAL_CHARS = 1_200
 SCREEN_STAGE_KEYS = ("reason", "expected", "executed", "failures", "errors", "skipped", "outcome", "tested",
@@ -66,6 +67,60 @@ def list_jobs(conn: psycopg.Connection, tenant: str, limit: int = LIST_LIMIT) ->
              "sessions": r["sessions"], "running_sessions": r["running"],
              "checked": r["checked"], "passed": r["passed"], "graded": r["graded"],
              "typed": r["typed"], "tested": r["tested"]} for r in rows]
+
+
+def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
+    """The newest swarms, oldest first, each with its agents: what the graph is drawn from. Only
+    states, times and links; no prompt, summary, patch or grade detail. Call it in a REPEATABLE
+    READ transaction."""
+    total = conn.execute("SELECT count(*) AS n FROM jobs WHERE tenant = %s", (tenant,)).fetchone()["n"]
+    rows = conn.execute(
+        """
+        SELECT j.id, j.task_path, j.state, j.outcome, j.outcome_reason, j.strategy, j.created_at,
+               j.cancel_requested_at, m.chat_id, x.name AS experiment,
+               COALESCE((SELECT sum(amount_micros) FROM ledger l
+                         WHERE l.job_id = j.id AND l.entry_type = 'charge'), 0) AS spent,
+               (SELECT (e.metrics->'visible'->>'tested')::boolean FROM evidence e
+                WHERE e.job_id = j.id AND e.stage = 'final' ORDER BY e.id DESC LIMIT 1) AS tested,
+               (SELECT min(o.created_at) FROM outbox o
+                WHERE o.payload->>'job_id' = j.id::text AND o.topic = 'job.closed') AS closed_at
+        FROM jobs j
+        LEFT JOIN chat_messages m ON m.job_id = j.id
+        LEFT JOIN experiment_tries t ON t.job_id = j.id
+        LEFT JOIN experiment_runs r ON r.id = t.run_id
+        LEFT JOIN experiments x ON x.id = r.experiment_id
+        WHERE j.tenant = %s ORDER BY j.created_at DESC, j.id DESC LIMIT %s
+        """, (tenant, WORLD_LIMIT)).fetchall()[::-1]
+    ids = [r["id"] for r in rows]
+    found = conn.execute(
+        """
+        SELECT a.id, a.job_id, a.state, a.created_at, t.role, t.source, t.parent_digest,
+               CASE WHEN a.state = 'succeeded' THEN NULLIF(a.output_digest, '') END AS patch,
+               (SELECT e.verdict FROM evidence e WHERE e.job_id = a.job_id AND e.stage = 'screen'
+                AND e.artifact_digest = a.output_digest ORDER BY e.id DESC LIMIT 1) AS verdict,
+               (SELECT max(o.created_at) FROM outbox o WHERE o.payload->>'job_id' = a.job_id::text
+                AND o.payload->>'attempt_id' = a.id::text
+                AND o.topic IN ('attempt.succeeded', 'attempt.lost')) AS ended_at
+        FROM attempts a JOIN tasks t ON t.id = a.task_id
+        WHERE a.job_id = ANY(%s) AND t.kind = 'explore' ORDER BY a.created_at, a.id
+        """, (ids,)).fetchall()
+    maker: dict[tuple[UUID, str], str] = {}     # who first handed in a patch, in each swarm
+    for a in sorted((a for a in found if a["patch"]), key=lambda a: a["ended_at"] or now):
+        maker.setdefault((a["job_id"], a["patch"]), str(a["id"]))
+    agents: dict[UUID, list[dict]] = {i: [] for i in ids}
+    for a in found:
+        agents[a["job_id"]].append({
+            "id": str(a["id"]), "role": a["role"], "source": a["source"], "state": a["state"],
+            "started_at": _iso(a["created_at"]), "ended_at": _iso(a["ended_at"]),
+            "patch": a["patch"] is not None, "verdict": a["verdict"] if a["patch"] else None,
+            "built_on": maker.get((a["job_id"], a["parent_digest"]))})
+    return {"now": _iso(now), "total": total, "swarms": [
+        {"job_id": str(r["id"]), "name": job_name(r["task_path"]), "state": r["state"], "outcome": r["outcome"],
+         "reason": r["outcome_reason"], "strategy": r["strategy"], "created_at": _iso(r["created_at"]),
+         "closed_at": _iso(r["closed_at"]), "spent_micros": int(r["spent"]),
+         "cancel_requested": r["cancel_requested_at"] is not None, "typed": r["chat_id"] is not None,
+         "tested": r["tested"], "chat_id": str(r["chat_id"]) if r["chat_id"] else None,
+         "experiment": r["experiment"], "agents": agents[r["id"]]} for r in rows]}
 
 
 def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: ObjectStore,
