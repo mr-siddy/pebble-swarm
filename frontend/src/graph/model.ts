@@ -1,6 +1,6 @@
 /*
  * What the graph draws, whatever it shows: circles in coloured groups, lines between them, and
- * boxes for the models they use. Two things make one: the whole world (world.ts) and one swarm
+ * boxes for the models they use, which stand at the edge. Two things make one: the whole world (world.ts) and one swarm
  * (swarm.ts). Every part carries the time it was recorded, so any past moment can be drawn.
  */
 
@@ -31,6 +31,8 @@ export interface GraphNode {
   near?: string;
   /** Small, and without a written label. */
   dot?: boolean;
+  /** Part of another circle, like an agent of a swarm: not counted, and no thread of its own. */
+  part?: boolean;
   /** Second line of the tooltip. */
   about?: string;
 }

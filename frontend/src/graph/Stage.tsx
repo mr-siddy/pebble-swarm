@@ -32,12 +32,13 @@ interface Props {
   picked: string | null;
   /** Only this colour, while someone points at its name. */
   group?: string | null;
+  /** Only what hangs from this card. */
+  source?: string | null;
   signal?: Signal | null;
   name: string;
   /** null: the empty paper was clicked. */
   onPick: (id: string | null) => void;
   onOpen?: (id: string) => void;
-  onBox?: (id: string) => void;
   /** More for the tooltip. */
   tip?: (n: GraphNode) => ReactNode;
 }
@@ -45,7 +46,7 @@ interface Props {
 const STEP = 70;
 interface Tip { x: number; y: number; title: string; about?: string; says?: string; extra?: ReactNode }
 
-export function Stage({ hands, graph, t, inset, picked, group, signal, name, onPick, onOpen, onBox, tip }: Props) {
+export function Stage({ hands, graph, t, inset, picked, group, source, signal, name, onPick, onOpen, tip }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const gl = useRef<HTMLCanvasElement>(null);
   const ink = useRef<HTMLCanvasElement>(null);
@@ -95,9 +96,13 @@ export function Stage({ hands, graph, t, inset, picked, group, signal, name, onP
       const ids = graph.nodes.filter((n) => stateAt(n, props.current.t)?.group === group).map((n) => n.id);
       return hands.scene.current?.light(ids, picked, true);
     }
+    if (source) {
+      const ids = graph.boxes.find((b) => b.id === source)?.links.filter((l) => l.at <= props.current.t).map((l) => l.node) ?? [];
+      return hands.scene.current?.light(ids, picked, true, source);
+    }
     const on = [over, picked].filter((x): x is string => x !== null);
     hands.scene.current?.light(on.length ? [over ?? picked!] : null, picked);
-  }, [hands, over, picked, graph, group]);
+  }, [hands, over, picked, graph, group, source]);
   useEffect(() => {
     if (picked && box.current!.clientWidth > 860) hands.scene.current?.reveal(picked, 364);
   }, [hands, picked]);
@@ -115,13 +120,12 @@ export function Stage({ hands, graph, t, inset, picked, group, signal, name, onP
     if (!scene) return;
     const p = place(e);
     const n = scene.at(p);
-    const b = n ? null : scene.boxAt(p);
     setOver(n?.id ?? null);
-    box.current!.style.cursor = n || (b && onBox) ? 'pointer' : '';
+    box.current!.style.cursor = n ? 'pointer' : '';
     if (n) {
       const s = stateAt(n, props.current.t);
       setHint({ ...p, title: n.label, about: n.about, says: s?.says, extra: tip?.(n) });
-    } else setHint(b ? { ...p, title: b.title, about: b.says } : null);
+    } else setHint(null);
   };
   const onDown = (e: PointerEvent) => {
     if (e.button !== 0) return;
@@ -170,9 +174,7 @@ export function Stage({ hands, graph, t, inset, picked, group, signal, name, onP
     if (e.type !== 'pointerup') return;
     const p = place(e);
     const n = scene.at(p);
-    const b = n ? null : scene.boxAt(p);
-    if (b && onBox) onBox(b.id);
-    else onPick(n?.id ?? null);
+    onPick(n?.id ?? null);
   };
   const onKey = (e: KeyboardEvent) => {
     const scene = hands.scene.current;

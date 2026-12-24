@@ -73,7 +73,9 @@ open: its agents, services, patches and model calls, and a line for every pair t
 `#graph-all` draws the invented network. Drag to move, scroll or pinch to zoom; the **View** panel has a
 small overview whose frame can be dragged, and a search. New swarms and agents appear while you
 watch, and the rest gives way a little. Circles are placed only by what they are joined to
-(`embed.ts`); colour has no say in it. **Watch it grow** plays it from the start.
+(`embed.ts`); colour has no say in it. The colours are named on bars along the top, and what the swarms
+run on stands on cards at the lower left; fine threads lead from both to the circles, and pointing at a
+name shows only what hangs from it (`Anchors.tsx`). **Watch it grow** plays it from the start.
 
 **A sample network of many** (a link on the Swarms page, or `#all`) shows an invented network as three
 stacked strata of packed cubes (`src/strata/`), like layers of earth: **demand** on top, one cube per

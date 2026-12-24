@@ -60,7 +60,7 @@ export function worldGraph(w: World, by: ColorBy): Graph {
       if (to !== null) states.push({ at: to, group: now, hollow: failed, says: failed ? 'Stopped' : passed ? 'Its patch passed the tests' : a.patch ? 'Handed in a patch' : a.role === 'plan' ? 'Wrote a plan' : 'Finished without a patch' });
       // the dots take their swarm's colour when it ends
       if (end !== null && after !== now) states.push({ ...states[states.length - 1], at: Math.max(end, to ?? end), group: after, busy: false });
-      nodes.push({ id: a.id, label: a.role === 'plan' ? 'Planner' : 'Agent', r: passed ? 8 : 5, dot: true, near: s.job_id, about: s.name, states });
+      nodes.push({ id: a.id, label: a.role === 'plan' ? 'Planner' : 'Agent', r: passed ? 8 : 5, dot: true, part: true, near: s.job_id, about: s.name, states });
       links.push({ a: s.job_id, b: a.id, kind: 'part', times: [from] });
       if (a.built_on) links.push({ a: a.built_on, b: a.id, kind: 'built', times: [from] });
       if (a.source) {
@@ -165,6 +165,14 @@ export function networkGraph(net: Network): Graph {
     nodes, links,
     boxes: boxes.map((b) => ({ ...b, says: `${count(net.pools.find((p) => p.pool === b.id)!.machines)} machines` })),
   };
+}
+
+/** What the sample had started by a moment. */
+export function networkFacts(net: Network, g: Graph, t: number) {
+  const sessions = new Map(net.swarms.map((s) => [s.id, s.sessions]));
+  let swarms = 0, ran = 0;
+  for (const n of g.nodes) if (n.states[0].at <= t) { swarms++; ran += sessions.get(n.id) ?? 0; }
+  return { swarms, sessions: ran, days: Math.min(SAMPLE_DAYS, Math.max(1, Math.ceil((t - SAMPLE_START) / DAY))) };
 }
 
 /** The moments at which something changed, in order: the time slider steps through these, so quiet days do not take up its length. */

@@ -5,6 +5,7 @@ import { Card } from '../mine/Cards';
 import { Timeline } from '../mine/Overlay';
 import { useStore, type Selection } from '../state/store';
 import { useSwarm } from '../state/useSwarm';
+import { Anchors } from './Anchors';
 import { Legend, Title, useInset } from './Frame';
 import type { Signal } from './scene';
 import { Stage, useHands } from './Stage';
@@ -24,7 +25,9 @@ export function SwarmGraph() {
   const graph = useMemo(() => swarmGraph(m), [m]);
   const hands = useHands();
   const [group, setGroup] = useState<string | null>(null);
+  const [source, setSource] = useState<string | null>(null);
   const panel = usePanel();
+  const { inset, top } = useInset(panel.open, true, graph.boxes.length > 0);
   const sel = useStore((s) => s.sel);
   const cam = useStore((s) => s.followCam);
   const id = nodeOf(sel);
@@ -48,14 +51,14 @@ export function SwarmGraph() {
 
   return (
     <>
-      <Stage hands={hands} graph={graph} t={now} inset={useInset(panel.open, true)} picked={picked} group={group} signal={signal} name={`Graph of ${m.name}`}
-        onPick={(n) => (n ? open(n) : useStore.getState().select(null))} onOpen={(n) => hands.scene.current?.look([n.split('/')[0]])}
-        onBox={(b) => openThing({ kind: 'machine', id: b })} />
+      <Stage hands={hands} graph={graph} t={now} inset={inset} picked={picked} group={group} source={source} signal={signal} name={`Graph of ${m.name}`}
+        onPick={(n) => (n ? open(n) : useStore.getState().select(null))} onOpen={(n) => hands.scene.current?.look([n.split('/')[0]])} />
       <Title hands={hands} title={m.name}
         lead={`${many(f.agents, 'agent')} and the swarm’s services exchanged ${many(f.messages, 'message')}. ${f.patches ? `${f.passed} of ${many(f.patches, 'patch', 'patches')} passed the tests` : 'No patch yet'}${f.working ? `, and ${many(f.working, 'agent')} ${f.working === 1 ? 'is' : 'are'} working` : ''}.`}
         explain="Bigger circles had more messages. Colour shows the line of work."
         banner={m.live ? undefined : <><b>Sample.</b> This swarm is invented. <a href="#jobs">See your swarms</a></>} />
-      <Legend marks={[['solid', 'messages; thicker means more'], ['dotted', 'model it runs on'], ['dot', 'one model call or test run'], ['ring', 'failed, stopped or not tested yet'], ['busy', 'working now']]} graph={graph} t={now} onGroup={setGroup} />
+      <Anchors hands={hands} graph={graph} t={now} top={top} panel={panel.open} counted={false} onGroup={setGroup} onSource={setSource} onOpen={(b) => openThing({ kind: 'machine', id: b })} />
+      <Legend marks={[['solid', 'messages; thicker means more'], ['fan', 'model it runs on'], ['dot', 'one model call or test run'], ['ring', 'failed, stopped or not tested yet'], ['busy', 'working now']]} />
       <Timeline />
       <ViewPanel hands={hands} graph={graph} what="an agent or patch" panel={panel} onFind={(n) => { open(n); hands.scene.current?.look([n]); }} />
       <Card />

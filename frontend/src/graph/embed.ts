@@ -18,14 +18,12 @@ export interface Place {
 export interface Layout {
   key: string;
   places: Map<string, Place>;
-  /** The boxes float among the circles: their middle, and their size. */
-  boxes: Map<string, { x: number; y: number; w: number; h: number }>;
   /** How many lines it was made with. */
   lines: number;
 }
 
 /** The picture is wider than tall, like the screen. */
-const WIDE = 1.9;
+const WIDE = 2.2;
 /** How much of the picture is covered by circles. */
 const FILL = 0.37;
 const PULL = 0.05;
@@ -60,7 +58,7 @@ class Room {
   }
 }
 
-/** Circles, and boxes treated as circles, on their way to a place. */
+/** Circles on their way to a place. */
 interface Bodies {
   n: number;
   x: Float64Array; y: Float64Array; vx: Float64Array; vy: Float64Array;
@@ -175,32 +173,26 @@ function apart({ n, x, y, r }: Bodies, most: number) {
 
 export function layout(g: Graph, old?: Layout): Layout {
   const was = old && old.key === g.key ? old : undefined;
-  const boxes = g.boxes.filter((b) => b.links.length > 0);
   const area = g.nodes.reduce((a, n) => a + n.r * n.r, 0);
-  // a box is as large as a middling circle, so its name can be read when all is in view
-  const bh = Math.max(26, Math.sqrt(area / FILL) * 0.075);
-  const bw = bh * 3.4;
-  const lines = g.links.length + boxes.reduce((a, b) => a + b.links.length, 0);
+  const lines = g.links.length;
   // the same circles with other colours: nothing moves
-  if (was && was.lines === lines && was.boxes.size === boxes.length && was.places.size === g.nodes.length && g.nodes.every((n) => was.places.get(n.id)?.r === n.r)) return was;
+  if (was && was.lines === lines && was.places.size === g.nodes.length && g.nodes.every((n) => was.places.get(n.id)?.r === n.r)) return was;
 
-  const n = g.nodes.length + boxes.length;
+  const n = g.nodes.length;
   const index = new Map<string, number>();
   g.nodes.forEach((x, i) => index.set(x.id, i));
   const o: Bodies = { n, x: new Float64Array(n), y: new Float64Array(n), vx: new Float64Array(n), vy: new Float64Array(n), r: new Float64Array(n), m: new Float64Array(n), with: new Int32Array(n) };
   g.nodes.forEach((x, i) => (o.r[i] = x.r * 1.07 + (x.dot ? 1.4 : 3)));
-  boxes.forEach((_, i) => (o.r[g.nodes.length + i] = bw * 0.46));
 
   const small = (i: number) => { const up = g.nodes[i]?.near && index.get(g.nodes[i].near!); return up !== undefined && up !== '' && (g.nodes[i].dot || o.r[i] < o.r[up] * 0.6) ? up : i; };
   for (let i = 0; i < n; i++) {
-    o.m[i] = o.r[i] ** 2 * (i < g.nodes.length ? 1 : 0.2);
+    o.m[i] = o.r[i] ** 2;
     let k = i;
     for (let step = 0; step < 8 && small(k) !== k; step++) k = small(k);
     o.with[i] = k;
   }
 
   const ends: [number, number, number][] = g.links.map((l) => [index.get(l.a)!, index.get(l.b)!, l.kind === 'part' ? 1 : l.kind === 'built' ? 0.5 : 0.75]);
-  boxes.forEach((b, i) => { for (const l of b.links) ends.push([index.get(l.node)!, g.nodes.length + i, 0.12]); });
   const degree = new Float64Array(n);
   for (const [a, b, k] of ends) { degree[a] += k; degree[b] += k; }
   const m = ends.length;
@@ -208,7 +200,7 @@ export function layout(g: Graph, old?: Layout): Layout {
   ends.forEach(([a, b, k], i) => {
     s.a[i] = a; s.b[i] = b;
     // small ones stand at different distances, like a loose swarm
-    const near = b < g.nodes.length && o.with[b] !== b ? noise(g.nodes[b].id) * Math.min(o.r[a], 60) * 0.7 : 0;
+    const near = o.with[b] !== b ? noise(g.nodes[b].id) * Math.min(o.r[a], 60) * 0.7 : 0;
     s.long[i] = (o.r[a] + o.r[b]) * 1.12 + 4 + near;
     // one with many lines is moved less by each
     const f = (k * 0.8) / Math.max(1, Math.min(degree[a], degree[b])), w = degree[b] / (degree[a] + degree[b]);
@@ -217,10 +209,7 @@ export function layout(g: Graph, old?: Layout): Layout {
 
   // where it starts: where it was; beside what it belongs to; or on a spiral, the largest in the middle
   const set = new Uint8Array(n);
-  if (was) {
-    g.nodes.forEach((x, i) => { const p = was.places.get(x.id); if (p) { o.x[i] = p.x; o.y[i] = p.y; set[i] = 1; } });
-    boxes.forEach((b, i) => { const p = was.boxes.get(b.id); if (p) { o.x[g.nodes.length + i] = p.x; o.y[g.nodes.length + i] = p.y; set[g.nodes.length + i] = 1; } });
-  }
+  if (was) g.nodes.forEach((x, i) => { const p = was.places.get(x.id); if (p) { o.x[i] = p.x; o.y[i] = p.y; set[i] = 1; } });
   const radius = Math.sqrt(area / FILL);
   const free = g.nodes.map((_, i) => i).filter((i) => !set[i] && !g.nodes[i].near).sort((a, b) => o.r[b] - o.r[a] || a - b);
   const turn = noise(g.key) * 6.283;
@@ -237,23 +226,11 @@ export function layout(g: Graph, old?: Layout): Layout {
     o.x[i] = (up >= 0 ? o.x[up] : 0) + Math.cos(a) * d; o.y[i] = (up >= 0 ? o.y[up] : 0) + Math.sin(a) * d;
   };
   for (let i = 0; i < g.nodes.length; i++) start(i, 0);
-  boxes.forEach((b, i) => {
-    const k = g.nodes.length + i;
-    if (set[k]) return;
-    for (const l of b.links) { const j = index.get(l.node)!; o.x[k] += o.x[j] / b.links.length; o.y[k] += o.y[j] / b.links.length; }
-    o.x[k] += (noise(b.id) - 0.5) * bw; o.y[k] += (noise(b.id + '+') - 0.5) * bw;
-  });
   if (n > 0) relax(o, s, was ? 60 : n > 3000 ? 170 : 320, was ? 0.12 : 1);
 
   // the last overlaps: the largest stay, each smaller one goes to the nearest free place
   const room = new Room(24);
-  const out: Layout = { key: g.key, places: new Map(), boxes: new Map(), lines };
-  boxes.forEach((b, i) => {
-    const k = g.nodes.length + i;
-    out.boxes.set(b.id, { x: o.x[k], y: o.y[k], w: bw, h: bh });
-    // a box is a row of circles, for finding room
-    for (let u = -1; u <= 1.001; u += 0.25) room.add({ x: o.x[k] + u * (bw / 2 - bh / 2), y: o.y[k], r: bh * 0.56 });
-  });
+  const out: Layout = { key: g.key, places: new Map(), lines };
   for (const i of g.nodes.map((_, k) => k).sort((a, b) => o.r[b] - o.r[a] || a - b)) {
     const r = g.nodes[i].r, gap = r + Math.min(1.2, r * 0.2);
     let x = o.x[i], y = o.y[i];
@@ -280,6 +257,5 @@ export function boundsOf(l: Layout): Bounds {
     b.y0 = Math.min(b.y0, y - h); b.y1 = Math.max(b.y1, y + h);
   };
   for (const p of l.places.values()) take(p.x, p.y, p.r, p.r);
-  for (const p of l.boxes.values()) take(p.x, p.y, p.w / 2, p.h / 2);
   return Number.isFinite(b.x0) ? b : { x0: -200, y0: -120, x1: 200, y1: 120 };
 }

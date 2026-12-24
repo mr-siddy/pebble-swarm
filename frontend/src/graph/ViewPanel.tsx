@@ -33,8 +33,6 @@ function Overview({ hands }: { hands: Hands }) {
       const at = (small.current = { k, x: W / 2 - ((b.x0 + b.x1) / 2) * k, y: H / 2 - ((b.y0 + b.y1) / 2) * k });
       p.setTransform(dpr, 0, 0, dpr, 0, 0);
       p.clearRect(0, 0, W, H);
-      p.fillStyle = '#dedbd4';
-      for (const x of s.boxes) if (x.count > 0) p.fillRect(at.x + (x.tx - x.w / 2) * k, at.y + (x.ty - x.h / 2) * k, x.w * k, x.h * k);
       for (const d of s.dots) {
         if (d.tr <= 0) continue;
         p.fillStyle = `#${d.tc.getHexString('srgb-linear')}`;

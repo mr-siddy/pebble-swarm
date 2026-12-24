@@ -1,26 +1,28 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Inset } from './camera';
-import { groupCounts, type Graph, type GraphNode } from './model';
 import type { Hands } from './Stage';
 
-/* What stands around both graphs: the title, and the key to the marks. */
+/* What stands around both graphs: the title, and the key to the marks. The key to the colours is in Anchors.tsx. */
 
-export function useWide() {
-  const [wide, setWide] = useState(() => matchMedia('(min-width: 861px)').matches);
+export function useWide(px = 861) {
+  const [wide, setWide] = useState(() => matchMedia(`(min-width: ${px}px)`).matches);
   useEffect(() => {
-    const q = matchMedia('(min-width: 861px)');
+    const q = matchMedia(`(min-width: ${px}px)`);
     const on = () => setWide(q.matches);
     q.addEventListener('change', on);
     return () => q.removeEventListener('change', on);
-  }, []);
+  }, [px]);
   return wide;
 }
 
-/** What the title, the panel and the time bar leave free. */
-export function useInset(open: boolean, tall: boolean): Inset {
-  const wide = useWide();
+/** What the title, the panel, the bars and the time bar leave free, and where the names on the bars begin. */
+export function useInset(open: boolean, tall: boolean, cards: boolean): { inset: Inset; top: number } {
+  const wide = useWide(), roomy = useWide(1240);
   const panel = open && wide;
-  return useMemo(() => ({ left: wide ? 26 : 14, right: wide ? 26 : 14, top: panel ? 196 : wide ? 160 : 128, bottom: (tall ? 158 : 124) + (wide ? 0 : 24) }), [panel, tall, wide]);
+  return useMemo(() => {
+    const top = panel ? 184 : wide ? 148 : 124;
+    return { top, inset: { left: !wide ? 14 : cards && !roomy ? 170 : 26, right: wide ? 26 : 14, top: top + 74, bottom: (tall ? 158 : 124) - (wide ? 6 : 0) } };
+  }, [panel, tall, wide, roomy, cards]);
 }
 
 /** Over the picture while all of it is in view; out of the way once you zoom in. */
@@ -39,12 +41,8 @@ export function Title({ hands, title, lead, explain, banner }: { hands: Hands; t
   );
 }
 
-export type Mark = 'solid' | 'dotted' | 'big' | 'ring' | 'busy' | 'dot';
-/** What the colours and the marks mean. Pointing at a colour shows only its circles. */
-export function Legend({ marks, graph, t, count, onGroup }: { marks: [Mark, string][]; graph: Graph; t: number; count?: (n: GraphNode) => boolean; onGroup: (id: string | null) => void }) {
-  const all = useMemo(() => groupCounts(graph, t), [graph, t]);
-  const shown = useMemo(() => (count ? groupCounts(graph, t, count) : null), [graph, t]); // eslint-disable-line react-hooks/exhaustive-deps
-  return <div className="g-legend"><ul className="g-key" aria-label="Colours">{graph.groups.filter((x) => all.get(x.id)).map((x) => (
-    <li key={x.id}><button onPointerEnter={() => onGroup(x.id)} onPointerLeave={() => onGroup(null)} onFocus={() => onGroup(x.id)} onBlur={() => onGroup(null)}><i style={{ background: x.color }} aria-hidden="true" />{x.name}{shown && <span className="num">{shown.get(x.id)!.toLocaleString('en-US')}</span>}</button></li>
-  ))}</ul><ul aria-label="Marks">{marks.map(([k, text]) => <li key={k}><i className={'k-' + k} aria-hidden="true" />{text}</li>)}</ul></div>;
+export type Mark = 'solid' | 'fan' | 'big' | 'ring' | 'busy' | 'dot';
+/** What the marks mean. The colours are named on the bars. */
+export function Legend({ marks }: { marks: [Mark, string][] }) {
+  return <ul className="g-legend" aria-label="Marks">{marks.map(([k, text]) => <li key={k}><i className={'k-' + k} aria-hidden="true" />{text}</li>)}</ul>;
 }

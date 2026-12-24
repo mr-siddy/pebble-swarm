@@ -7,8 +7,9 @@ import { sampleSwarm } from '../src/data/sample';
 import { fitTo, panBy, toScreen, toWorld, zoomAt } from '../src/graph/camera';
 import { countAt, groupCounts, stateAt, type Graph } from '../src/graph/model';
 import { boundsOf, layout, type Layout } from '../src/graph/embed';
+import { mist, pale, shares } from '../src/graph/rail';
 import { swarmFacts, swarmGraph } from '../src/graph/swarm';
-import { moments, networkGraph, worldFacts, worldGraph } from '../src/graph/world';
+import { moments, networkFacts, networkGraph, worldFacts, worldGraph } from '../src/graph/world';
 
 const at = (min: number) => new Date(Date.UTC(2026, 11, 20, 10, min)).toISOString();
 const agent = (id: string, over: Partial<WorldAgent> = {}): WorldAgent => ({ id, role: 'work', source: 'my-api', state: 'succeeded', started_at: at(1), ended_at: at(5), patch: true, verdict: 'pass', built_on: null, ...over });
@@ -129,8 +130,13 @@ test('what is joined is closer together than what is not', () => {
 });
 
 test('the sample network of 8,000 is laid out in well under a few seconds', () => {
-  const g = networkGraph(generateNetwork());
+  const net = generateNetwork();
+  const g = networkGraph(net);
   whole(g);
+  // what the title says counts along with the picture, and ends at the whole
+  const [early, late] = [networkFacts(net, g, moments(g)[0]), networkFacts(net, g, Infinity)];
+  assert.ok(early.swarms < 5 && early.sessions < late.sessions / 10);
+  assert.deepEqual([late.swarms, late.sessions, late.days], [net.swarms.length, net.swarms.reduce((a, s) => a + s.sessions, 0), 30]);
   const t0 = performance.now();
   const l = layout(g);
   const ms = performance.now() - t0;
@@ -140,6 +146,30 @@ test('the sample network of 8,000 is laid out in well under a few seconds', () =
   const m = moments(g);
   assert.ok(m.every((x, i) => i === 0 || x > m[i - 1]));
   assert.equal(countAt([1, 2, 3], 2), 2);
+});
+
+test('the anchors: bars share the row by count, and every name has room', () => {
+  const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-6, `${a} ${b}`);
+  const sum = (x: number[]) => x.reduce((a, b) => a + b, 0);
+  const w = shares([3975, 2343, 967, 481], [60, 130, 70, 100], 1000, 20);
+  near(sum(w), 940);
+  near(w[0] / w[1], 3975 / 2343);
+  const few = shares([500, 1, 1], [40, 90, 90], 600, 10);
+  near(sum(few), 580);
+  assert.deepEqual(few.slice(1), [90, 90]);
+  near(sum(shares([5, 5], [300, 100], 210, 10)), 200); // a narrow screen: the names are cut short instead
+  assert.deepEqual(shares([], [], 500), []);
+  near(shares([7], [40], 500)[0], 500);
+  assert.ok(pale(9) > pale(900) && mist(4) === 0 && mist(8000) > 0.5 && mist(1e9) < 1);
+});
+
+test('the anchors: agents and model calls hang from their own circle, not from a bar', () => {
+  const g = worldGraph(many(3, 5), 'result');
+  assert.equal([...groupCounts(g, Infinity, (n) => !n.part).values()].reduce((a, b) => a + b), 3);
+  const s = swarmGraph(sampleSwarm);
+  assert.ok(s.nodes.filter((n) => n.dot).every((n) => n.part));
+  // what they run on has no say in where they are
+  assert.deepEqual([...layout({ ...s, boxes: [] }).places], [...layout(s).places]);
 });
 
 test('the camera: zooming keeps what is under the pointer, dragging moves by exactly as much', () => {

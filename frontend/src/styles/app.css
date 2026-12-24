@@ -709,19 +709,29 @@ body.dragging, body.dragging .world, body.dragging button { cursor: grabbing; us
 .g-title .g-lead { color: #1c1a17; }
 .g-title .g-banner { font-size: var(--t-s); margin-top: 5px; }
 .g-title .g-banner b { color: var(--warn); font-weight: 600; }
-.g-legend { position: absolute; z-index: 1; left: 26px; right: 26px; bottom: 72px; font-size: 12.5px; color: #4b463f; pointer-events: none; }
+.g-bars, .g-cards, .g-legend { margin: 0; padding: 0; list-style: none; }
+.g-bars { position: absolute; z-index: 1; inset: 0 0 auto; height: 0; color: #1c1a17; }
+.g-bars li { position: absolute; left: 0; top: 0; }
+.g-bars button { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; width: 100%; padding: 0; border: 0; background: none; font: inherit; font-size: 14px; font-weight: 500; line-height: 1.45; color: inherit; text-align: left; }
+.g-bars span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-shadow: 0 0 3px #fcfbf8, 0 0 3px #fcfbf8, 0 0 3px #fcfbf8; }
+.g-bars .num { font-weight: 400; color: #6f6a62; }
+.g-bars i { flex: 0 0 100%; height: 5px; margin-top: 3px; border-radius: 2.5px; transition: height 0.15s, margin 0.15s; }
+.g-bars button:hover i, .g-bars button:focus-visible i { height: 8px; margin-top: 0; }
+.g-bars.near::before { content: ''; position: absolute; inset: 0 0 auto; height: 62px; background: linear-gradient(#fcfbf8 55%, #fcfbf800); pointer-events: none; }
+.g-cards { position: absolute; z-index: 1; left: 26px; bottom: 104px; display: grid; gap: 5px; color: #1c1a17; }
+.g-cards button { display: grid; gap: 0; width: 100%; max-width: 210px; text-align: left; padding: 4px 11px 5px; background: #f6f0e1; border: 1px solid #dccfae; border-radius: 7px; font: inherit; color: inherit; line-height: 1.3; }
+.g-cards button:hover, .g-cards button:focus-visible { border-color: #a78a4c; background: #f1e8d2; }
+.g-cards b { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.g-cards small { font-size: 11.5px; color: #6f6a62; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.g-cards .g-rest { font-size: 11.5px; color: #6f6a62; padding-left: 11px; }
+.g-cards:has(~ .timeline:not(.g-time)) { bottom: 132px; }
+.g-legend { position: absolute; z-index: 1; left: 26px; right: 26px; bottom: 72px; font-size: 12.5px; color: #4b463f; pointer-events: none; display: flex; flex-wrap: wrap; gap: 2px 18px; }
 .g-title.away ~ .g-legend { right: auto; background: #fcfbf8e6; border-radius: 6px; padding: 3px 9px; margin-left: -9px; }
 .g-legend:has(~ .timeline:not(.g-time)) { bottom: 100px; }
-.g-legend ul { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 2px 18px; }
-.g-legend .g-key { margin-bottom: 5px; font-size: 14px; font-weight: 500; color: #1c1a17; }
-.g-key button { display: flex; align-items: center; gap: 7px; padding: 3px 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; pointer-events: auto; }
-.g-key button:hover { text-decoration: underline; text-underline-offset: 3px; }
-.g-legend .g-key i { width: 11px; height: 11px; }
-.g-key span { font-weight: 400; color: #6f6a62; }
 .g-legend li { display: flex; align-items: center; gap: 7px; text-shadow: 0 0 3px #fcfbf8, 0 0 3px #fcfbf8, 0 0 3px #fcfbf8; }
 .g-legend i { flex: none; border-radius: 50%; background: #1c1a17; width: 6px; height: 6px; }
 .g-legend .k-solid { width: 24px; height: 2px; border-radius: 0; }
-.g-legend .k-dotted { width: 24px; height: 0; border-radius: 0; background: none; border-top: 2px dotted #1c1a17; }
+.g-legend .k-fan { width: 24px; height: 2px; border-radius: 0; background: #a78a4c; }
 .g-legend .k-big { width: 11px; height: 11px; }
 .g-legend .k-ring { width: 11px; height: 11px; background: none; border: 2.5px solid #1c1a17; }
 .g-legend .k-busy { width: 8px; height: 8px; margin: 0 3px; box-shadow: 0 0 0 2px #fcfbf8, 0 0 0 3.5px #1c1a1780; }
@@ -764,12 +774,17 @@ body.dragging, body.dragging .world, body.dragging button { cursor: grabbing; us
   .g-title p { font-size: 13.5px; }
 }
 @media (max-width: 860px) {
-  .g-title, .g-legend { right: 16px; left: 16px; }
+  .g-title { right: 16px; left: 16px; }
   .g-title h1 { font-size: 24px; }
   .g-title p { font-size: 13px; }
-  .g-title .g-lead + p, .g-legend ul + ul { display: none; }
-  .g-legend .g-key { font-size: 12.5px; gap: 0 12px; }
-  .g-legend:has(~ .timeline:not(.g-time)) { bottom: 136px; }
+  .g-title .g-lead + p, .g-legend, .g-cards small { display: none; }
+  .g-bars button { font-size: 12px; }
+  .g-bars span { flex: 0 0 100%; line-height: 1.25; }
+  .g-bars .num { font-size: 11.5px; }
+  .g-cards { left: 14px; right: 14px; bottom: 82px; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .g-cards button { padding: 2px 8px 3px; }
+  .g-cards b { font-size: 12px; }
+  .g-cards:has(~ .timeline:not(.g-time)) { bottom: 140px; }
   /* the way to show it goes below the menu */
   .places:has([href$='all'][aria-current]) .this { display: none; }
   .top:has(.seg) .places { flex-basis: calc(100% - 60px); }

@@ -1,6 +1,6 @@
 /*
- * Two kinds of mark, each drawn in one call however many there are: circles, and curved lines.
- * Both are sharp at every zoom, because their edges are worked out per pixel.
+ * Three kinds of mark, each drawn in one call however many there are: circles, curved lines, and the
+ * threads from an anchor, which stands still on the screen. All are sharp at every zoom, because their edges are worked out per pixel.
  */
 
 const VIEW = /* glsl */ `
@@ -106,5 +106,41 @@ export const lineFragment = /* glsl */ `
       a = 1.0 - smoothstep(vHalf - 0.4, vHalf + 0.6, length(q));
     }
     gl_FragColor = vec4(vColor.rgb, vColor.a * a);
+  }
+`;
+
+export const HOMES = 32;
+export const threadVertex = /* glsl */ `
+  attribute vec3 aFrom;    // which anchor, how far along it, 0 from a bar, 1 from the side of a card, 2 from its top
+  attribute vec3 aTo;      // the circle, and how much of the thread is drawn
+  attribute vec4 aColor;
+  uniform vec4 uHome[${HOMES}]; // of each anchor, in pixels of the screen: where it starts, and how far it reaches
+  uniform float uVeil;
+  ${VIEW}
+  varying float vSide;
+  varying float vHalf;
+  varying float vAlong;
+  varying float vDotted;
+  varying vec4 vColor;
+  void main() {
+    float t = position.x * aTo.z;
+    vec4 home = uHome[int(aFrom.x + 0.5)];
+    vec2 a = home.xy + home.zw * aFrom.y - uSize * 0.5, d = px(aTo.xy), e = d - a;
+    // straight off the anchor, then over to the circle
+    vec2 b = a + (aFrom.z == 1.0 ? vec2(max(e.x * 0.5, 30.0), 0.0) : vec2(0.0, e.y * 0.52));
+    vec2 c = d - (aFrom.z == 1.0 ? vec2(e.x * 0.22, e.y * 0.55) : vec2(e.x * 0.1, e.y * 0.46));
+    float u = 1.0 - t;
+    vec2 p = u*u*u*a + 3.0*u*u*t*b + 3.0*u*t*t*c + t*t*t*d;
+    vec2 v = 3.0*u*u*(b-a) + 6.0*u*t*(c-b) + 3.0*t*t*(d-c);
+    vec2 n = normalize(vec2(-v.y, v.x) + 1e-5);
+    vHalf = 0.5;
+    vSide = position.y * 1.25;
+    vAlong = 0.0;
+    vDotted = 0.0;
+    // what is above the bars has no thread
+    float below = aFrom.z == 0.0 ? smoothstep(0.0, 50.0, e.y) : 1.0;
+    float alpha = aColor.a * uVeil * below;
+    vColor = vec4(aColor.rgb, alpha * mix(1.0, 0.5, t));
+    gl_Position = alpha <= 0.0 || aTo.z <= 0.0 ? vec4(2.0, 2.0, 0.0, 1.0) : clip(p + n * vSide);
   }
 `;

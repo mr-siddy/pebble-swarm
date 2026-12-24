@@ -49,7 +49,7 @@ export function swarmGraph(m: SwarmModel): Graph {
       if (x.k === 'flag' || x.k === 'artifact') return;
       at = x.at ?? at;
       if (x.k === 'model' || x.k === 'test')
-        nodes.push({ id: `${a.id}/${i}`, label: x.k === 'model' ? 'Model call' : 'Test run', r: 5, dot: true, near: a.id, about: plain(x.label), states: [{ at, group: a.lane, says: whoName(m, a.id) }] });
+        nodes.push({ id: `${a.id}/${i}`, label: x.k === 'model' ? 'Model call' : 'Test run', r: 5, dot: true, part: true, near: a.id, about: plain(x.label), states: [{ at, group: a.lane, says: whoName(m, a.id) }] });
       at += x.sec;
     });
   }

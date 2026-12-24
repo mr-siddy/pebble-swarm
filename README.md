@@ -8,6 +8,12 @@
   <sub>An example run, then the aim: many swarms together. Click to download the full-size video (12 MB).</sub>
 </p>
 
+<p align="center">
+  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/swarm-graph.webp" alt="The graph view of a sample network: 7,766 swarms as coloured circles joined by lines, with a bar for each colour along the top and the machines they run on at the lower left" width="100%">
+  <br>
+  <sub>The graph view, here with an invented sample network. Your own swarms appear in the same way under World.</sub>
+</p>
+
 ## Let your coding agent do it
 
 Claude Code and Codex can set up Pebble Swarm and hand it problems. Give yours the [skill](https://github.com/mr-siddy/pebble-swarm/blob/main/skills/pebble-swarm/SKILL.md):

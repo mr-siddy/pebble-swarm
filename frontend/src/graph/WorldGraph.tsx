@@ -6,13 +6,13 @@ import { count, usd } from '../lib/format';
 import { openSample, useSession } from '../state/session';
 import { go, useStore } from '../state/store';
 import { useWorldFeed } from '../state/world';
-import type { Inset } from './camera';
+import { Anchors } from './Anchors';
 import { Legend, Title, useInset } from './Frame';
 import type { Graph } from './model';
 import { stateAt } from './model';
 import { Stage, useHands } from './Stage';
 import { usePanel, ViewPanel } from './ViewPanel';
-import { moments, networkGraph, SAMPLE_DAYS, swarmResult, worldFacts, worldGraph, type ColorBy } from './world';
+import { moments, networkFacts, networkGraph, swarmResult, worldFacts, worldGraph, type ColorBy } from './world';
 
 /* Every swarm in one picture: your own, or the invented network of many. */
 
@@ -53,7 +53,7 @@ function Own({ world }: { world: World }) {
       }}
       owner={(id) => home.get(id) ?? id}
       open={(id) => go('graph-job-' + id)}
-      marks={[['solid', 'built on another agent’s patch, or next in the same chat'], ['dotted', 'model it used'], ['big', 'its patch passed'], ['ring', 'stopped or failed'], ['busy', 'working now']]}>
+      marks={[['solid', 'built on another agent’s patch, or next in the same chat or experiment'], ['fan', 'model it used'], ['big', 'its patch passed'], ['ring', 'stopped or failed'], ['busy', 'working now']]}>
       <fieldset className="g-by"><legend>Colour by</legend>
         <div className="seg">{(['result', 'strategy'] as const).map((k) => <button key={k} aria-pressed={by === k} onClick={() => setBy(k)}>{k === 'result' ? 'Result' : 'Strategy'}</button>)}</div>
       </fieldset>
@@ -88,11 +88,11 @@ function Network() {
   const clock = useClock(graph);
   const signedIn = useSession((s) => s.status !== 'sample');
   const n = useMemo(() => new Map(net.swarms.map((s) => [s.id, s])), [net]);
-  const start = graph.nodes.reduce((a, x) => a + (x.states[0].at <= clock.t ? 1 : 0), 0);
+  const f = useMemo(() => networkFacts(net, graph, clock.t), [net, graph, clock.t]);
   return (
     <Picture graph={graph} clock={clock} what="a swarm" name="A sample network of many swarms"
       title="A world of swarms"
-      lead={`${many(start, 'swarm')} over ${SAMPLE_DAYS} days, running ${count(net.totals.sessions)} agent sessions.`}
+      lead={`${many(f.swarms, 'swarm')} over ${many(f.days, 'day')}, running ${count(f.sessions)} agent sessions.`}
       explain="Each circle is a swarm, and bigger ones ran more agents. Colour shows who may read its work."
       banner={<><b>Sample.</b> This network is invented. {signedIn ? <a href="#graph">See your swarms</a> : <a href="#jobs">Connect to see your own</a>}</>}
       card={(id) => {
@@ -107,7 +107,7 @@ function Network() {
         );
       }}
       open={(id) => { if (n.get(id)?.detail?.opens) { openSample(); go('graph-swarm'); } }}
-      marks={[['solid', 'results shared between swarms'], ['dotted', 'machines it runs on']]} />
+      marks={[['solid', 'results shared between swarms'], ['fan', 'machines it runs on']]} />
   );
 }
 
@@ -168,7 +168,8 @@ function Picture({ graph, clock, title, lead, explain, banner, card, owner = (id
   const hands = useHands();
   const [group, setGroup] = useState<string | null>(null);
   const panel = usePanel();
-  const inset: Inset = useInset(panel.open, false);
+  const [source, setSource] = useState<string | null>(null);
+  const { inset, top } = useInset(panel.open, false, graph.boxes.length > 0);
   // kept in the store so that Escape and Back know about it
   const sel = useStore((s) => s.graphPick);
   const pick = (id: string | null) => useStore.setState({ graphPick: id && owner(id) });
@@ -178,9 +179,10 @@ function Picture({ graph, clock, title, lead, explain, banner, card, owner = (id
   const own = graph.key !== 'network';
   return (
     <>
-      <Stage hands={hands} graph={graph} t={clock.t} inset={inset} picked={shown} group={group} name={name} onPick={pick} onOpen={(id) => open(owner(id))} />
+      <Stage hands={hands} graph={graph} t={clock.t} inset={inset} picked={shown} group={group} source={source} name={name} onPick={pick} onOpen={(id) => open(owner(id))} />
       <Title hands={hands} title={title} lead={lead} explain={explain} banner={banner} />
-      <Legend marks={marks} graph={graph} t={clock.t} count={(n) => owner(n.id) === n.id} onGroup={setGroup} />
+      <Anchors hands={hands} graph={graph} t={clock.t} top={top} panel={panel.open} onGroup={setGroup} onSource={setSource} />
+      <Legend marks={marks} />
       <TimeBar c={clock} live={own} />
       <ViewPanel hands={hands} graph={graph} what={what} panel={panel} onFind={(id) => { clock.go(clock.last); pick(id); hands.scene.current?.look([id]); }}>{children}</ViewPanel>
       {shown && card(shown) && (
