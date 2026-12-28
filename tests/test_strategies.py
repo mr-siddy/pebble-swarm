@@ -255,6 +255,7 @@ def test_open_tasks_get_their_own_instructions():
     from swarm.strategy import build_handoff
     order = decide(v(ADAPTIVE, kind="open"))
     assert "Your final message is shown" in order.prompt and "Do not modify the tests" not in order.prompt
+    assert "```run\n" in order.prompt and "never tell the person that something is running" in order.prompt
     known = replace(s(1, INC), screen_metrics={"visible": {"tested": True, "executed": 3, "failures": 1,
                                                            "reason": "1 failed, as in the original code"}})
     note = build_handoff(v(ADAPTIVE, known, kind="open"))

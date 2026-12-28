@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import subprocess
 import sys
 import threading
@@ -588,6 +589,22 @@ def test_the_agent_view_goes_from_swarm_to_agent_to_its_work(swarmd, tmp_path):
     drive(swarmd, tmp_path, script)
 
 
+def test_a_row_of_a_view_is_not_a_command(swarmd, tmp_path):
+    """Enter on a row of the agent view also ran the closed menu's first line, as `/None login`."""
+    two_swarms(swarmd)
+
+    async def script(app, pilot, type_):
+        await pilot.press("/", "escape", "backspace", "tab")
+        await pilot.pause(0.3)
+        await pilot.press("right", "enter")
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, Panel)
+        app.show("chat")
+        await pilot.pause(0.1)
+        assert app.prompt.sent_before == [] and "/None" not in screen(app)
+    drive(swarmd, tmp_path, script)
+
+
 def test_the_agent_view_follows_new_work_and_keeps_what_was_chosen(swarmd, tmp_path, monkeypatch):
     monkeypatch.setattr("swarm.tui.views.LOOK_S", 0.05)
     two_swarms(swarmd)
@@ -906,6 +923,163 @@ def test_the_graph_view_opens_branches_and_an_agent(swarmd, tmp_path):
         await pilot.press("g")
         await pilot.pause(0.2)
         assert isinstance(app.screen, Graph) and app.screen.chosen == "old"
+    drive(swarmd, tmp_path, script)
+
+
+# ---------------------------------------------------------------- running the project here
+
+
+def serving(tmp_path, after=0) -> tuple[str, str]:
+    """A command that serves a page, as an agent would suggest it; and its address."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    (tmp_path / "serve.py").write_text(f"import http.server, time\ntime.sleep({after})\n"
+        f"http.server.HTTPServer(('127.0.0.1', {port}), http.server.SimpleHTTPRequestHandler).serve_forever()\n")
+    return f'"{sys.executable}" serve.py', f"http://127.0.0.1:{port}"
+
+
+def says_how(command, url="", **over) -> dict:
+    how = agent(state="succeeded", summary=f"Start it like this:\n```run\n{command}\n{url}\n```")
+    return job("closed", [how], outcome="no_candidate", reason="answered") | over
+
+
+async def soon(pilot, true, seconds=15.0) -> None:
+    end = asyncio.get_running_loop().time() + seconds
+    while not true():
+        assert asyncio.get_running_loop().time() < end, "it did not happen in time"
+        await pilot.pause(0.05)
+
+
+def test_a_server_runs_here_after_a_yes_and_ends_with_stop(swarmd, tmp_path):
+    command, url = serving(tmp_path, after=1)
+    swarmd.next = says_how(command, url)
+
+    async def script(app, pilot, type_):
+        await type_("start local server")
+        assert swarmd.sent()[0][1]["strategy"] == "restarted_solo"          # one agent is enough
+        out = screen(app)
+        assert "Run this on your computer" in out and "serve.py" in out and url in out and "not run in a container" in out
+        assert app.program is None and app.query_one("#menu").display
+        await pilot.press("tab")                                            # approves nothing
+        assert app.program is None
+        await pilot.press("down", "enter")
+        await soon(pilot, lambda: app.program)
+        await pilot.pause(0.2)
+        assert "does not answer yet" in screen(app) and "Running at" not in screen(app)
+        await soon(pilot, lambda: app.program.url)
+        await pilot.pause(0.3)
+        assert f"Running at {url}" in screen(app)
+        await type_("/new")
+        assert f"Running at {url}" in screen(app)                           # it can still be seen
+        await type_("/stop")
+        await soon(pilot, lambda: not app.program.going)
+        await pilot.pause(0.3)
+        assert "Stopped" in screen(app) and "Running at" not in screen(app)
+    drive(swarmd, tmp_path, script)
+
+
+def test_enter_alone_runs_nothing_an_agent_wrote(swarmd, tmp_path):
+    swarmd.next = says_how("touch ran")
+
+    async def script(app, pilot, type_):
+        await type_("start the app")
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert "It was not run" in screen(app)
+        await type_("start the app")                                        # known now: no agent is needed
+        assert len(swarmd.sent()) == 1 and app.query_one("#menu").display
+        await pilot.press("escape")
+        await type_("start the app")
+        await pilot.press("down", "down", "enter")                          # unless they want one
+        await pilot.pause(0.3)
+        assert len(swarmd.sent()) == 2
+    drive(swarmd, tmp_path, script)
+    assert not (tmp_path / "ran").exists()
+
+
+def test_a_question_never_takes_an_enter_meant_for_a_message(swarmd, tmp_path):
+    swarmd.next = job(attempts=[agent()])
+
+    async def script(app, pilot, type_):
+        await type_("start the app")
+        app.prompt.fill("and then")
+        swarmd.jobs["j0"] = says_how("touch ran")
+        await pilot.pause(0.4)
+        assert "/run asks you again" in screen(app) and not app.query_one("#menu").display
+        app.prompt.fill("")
+        await type_("/run")
+        await pilot.press("down", "enter")
+        await soon(pilot, lambda: app.program and not app.program.going)
+        await pilot.pause(0.3)
+        assert "Ended" in screen(app)
+    drive(swarmd, tmp_path, script)
+    assert (tmp_path / "ran").exists()
+
+
+def test_what_was_built_is_offered_but_not_asked_about_and_waits_for_the_files(swarmd, tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    swarmd.next = DONE | {"attempts": [DONE["attempts"][0] | {"summary": "Made it.\n```run\ntouch ran\n```"}]}
+
+    async def script(app, pilot, type_):
+        await type_("/apply ask")
+        await type_("build it")
+        assert swarmd.sent()[0][1]["strategy"] == "adaptive_swarm"
+        assert "/run starts it on your computer" in screen(app) and not app.query_one("#menu").display
+        await type_("/run")
+        assert "not in your folder yet" in screen(app) and not app.query_one("#menu").display
+        await type_("/apply")
+        await type_("/run")
+        assert app.query_one("#menu").display
+    drive(swarmd, tmp_path, script)
+
+
+def test_an_own_command_and_an_address_that_is_taken(swarmd, tmp_path):
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        swarmd.next = says_how("touch ran", f"http://127.0.0.1:{other.getsockname()[1]}")
+
+        async def script(app, pilot, type_):
+            await type_("/run echo hello from here; exit 4")
+            await pilot.press("enter")
+            await soon(pilot, lambda: app.program and not app.program.going)
+            await pilot.pause(0.3)
+            assert "Ended with status 4" in screen(app) and "hello from here" in screen(app)
+            await type_("start the app")
+            await pilot.press("down", "enter")
+            await pilot.pause(0.5)
+            assert "another program already answers" in screen(app)
+        drive(swarmd, tmp_path, script)
+    assert not (tmp_path / "ran").exists()
+
+
+def test_stop_asks_which_and_leaving_ends_the_program(swarmd, tmp_path):
+    swarmd.next = job(attempts=[agent()])
+
+    async def script(app, pilot, type_):
+        await type_("/run sleep 60")
+        await pilot.press("enter")
+        await soon(pilot, lambda: app.program)
+        await type_("build it")
+        await type_("/stop")
+        assert app.query_one("#menu").display and app.program.going and app.working()
+        await pilot.press("enter")
+        await soon(pilot, lambda: not app.working())
+        assert app.program.going
+    app = drive(swarmd, tmp_path, script)
+    assert not app.program.going
+
+
+@pytest.mark.parametrize("detail", [says_how("touch ran", outcome="cancelled", reason="cancelled"), says_how("touch ran", "http://example.com")])
+def test_a_bad_suggestion_is_not_offered(swarmd, tmp_path, detail):
+    swarmd.next = detail
+
+    async def script(app, pilot, type_):
+        await type_("start the app")
+        assert not app.query_one("#menu").display
+        await type_("/run")
+        assert "No agent has said yet" in screen(app)
     drive(swarmd, tmp_path, script)
 
 

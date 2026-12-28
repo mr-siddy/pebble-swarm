@@ -64,6 +64,7 @@ All in [`src/swarm`](../src/swarm).
 | `scheduler.py`, `leases.py`, `ledger.py`, `settlement.py` | starting sessions, leases, money, closing a job |
 | `receipts.py`, `bill.py` | the signed result |
 | `chats.py`, `experiments.py` | tasks typed in the web app; comparing strategies |
+| `tui/running.py` | runs a command in the user's folder, outside any container, each time only after they have seen it and agreed; says "Running" once its address answers |
 | `relay.py` | lets containers on Linux reach a local model |
 | `resources.py` | finds Dockerfiles, prices, tasks and the web app, in a checkout or an installed package |
 

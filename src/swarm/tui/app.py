@@ -3,7 +3,9 @@ agents show below it while they work."""
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import signal
 import time
 import webbrowser
 from dataclasses import dataclass, field
@@ -24,9 +26,10 @@ from textual.widgets.option_list import Option
 
 from swarm import cli, service
 from swarm.install import InstallError
-from swarm.tui import feed, logo, patches
+from swarm.tui import feed, logo, patches, running
 from swarm.tui.kept import Kept
 from swarm.tui.client import ApiError, Client
+from swarm.tui.running import Program, Suggestion
 from swarm.tui.theme import AMBER, CSS, GREEN, MODE, MUTED, PROMPT, RED, UNDER
 from swarm.tui.views import VIEWS, Agents, Bar, DiffScreen, Graph
 
@@ -47,7 +50,8 @@ COMMANDS = {"login": "sign in with another Claude or Codex account",
             "diff": "show what the swarm changed",
             "apply": "put results in your folder; /apply ask waits for this each time, /apply auto does not",
             "undo": "take the last result out of your folder again",
-            "stop": "stop the working swarm (esc)", "new": "start over with the folder as it is now",
+            "run": "start the project on your computer, after asking you; /run npm start runs that",
+            "stop": "stop the working swarm (esc), or what /run started", "new": "start over with the folder as it is now",
             "resume": "go on with an earlier conversation", "web": "open the web app in the browser",
             "help": "commands and keys", "quit": "leave; a working swarm goes on"}
 KEYS = (("enter", "send"), ("ctrl+j", "new line"), ("tab", "chat, agents, graph"), ("shift+tab", "how the agents work together"),
@@ -151,6 +155,12 @@ class SwarmApp(App[None]):
         self.job: str | None = None         # the swarm and the agent chosen there
         self.agent: str | None = None
         self.menu_for: str | None = None    # what the open menu chooses: a command, or its argument
+        self.program: Program | None = None         # what runs, or ran last, on this computer
+        self.program_view: Static | None = None
+        self.program_state: tuple = ()
+        self.launching = False
+        self.asking: Suggestion | None = None       # the command the open menu is about
+        self.asked_with = ""                        # the message that led to it
 
     # ---------------------------------------------------------------- the screen
 
@@ -168,6 +178,7 @@ class SwarmApp(App[None]):
         self.prompt.focus()
         self.draw_foot()
         self.set_interval(TICK_S, self.animate)
+        self.watch_signals()
         self.connect_service()
         self.follow()
 
@@ -202,6 +213,8 @@ class SwarmApp(App[None]):
             line.append(f"{MODE} {MODES[self.mode][1]}", AMBER)
             line.append(" (shift+tab to cycle)", MUTED)
             line.append(" · esc to stop" if self.working() else " · / for commands", MUTED)
+            if self.program and self.program.going:
+                line.append(f" · {self.program.url or 'your program'} {'runs' if self.program.url else 'was started'}", GREEN)
             line.append(" · tab for agents and graph", MUTED)
             if self.queue:
                 line.append(f" · {len(self.queue)} waiting", MUTED)
@@ -330,6 +343,9 @@ class SwarmApp(App[None]):
             self.say("That is a command for a normal terminal, so it was not given to the swarm. "
                      + (f"Here, type /login {agent}{' ' + name if name else ''}" if agent else "Here, type / to see what there is."), AMBER)
             return
+        if running.asked_to_run(event.text) and not self.working() and not self.queue and (what := self.suggestion()):
+            self.ask_to_run(what, message=event.text)
+            return
         self.queue.append(event.text)
         if not self.ready and not self.starting():
             self.connect_service()
@@ -345,7 +361,9 @@ class SwarmApp(App[None]):
             return
         self.sending = True
         text = self.queue.pop(0)
-        body = {"text": text, "strategy": MODES[self.mode][0], "sources": self.chosen or None}
+        # looking up how to start it is not work for a team
+        how = "restarted_solo" if running.asked_to_run(text) else MODES[self.mode][0]
+        body = {"text": text, "strategy": how, "sources": self.chosen or None}
         try:
             if self.started:
                 r = await self.client.post(f"/chats/{self.chat}/messages", body)
@@ -373,6 +391,7 @@ class SwarmApp(App[None]):
                     await self.refresh_turn(turn)
                     if not turn.working:
                         await self.put_in_folder(turn)
+                        self.offer(turn)
                     if self.note == "Reconnecting":
                         self.note = ""
                 except ApiError:
@@ -432,6 +451,7 @@ class SwarmApp(App[None]):
         turn = self.working()
         if turn and turn.detail:
             self.draw(turn)
+        self.draw_program()
 
     # ---------------------------------------------------------------- keys
 
@@ -453,7 +473,7 @@ class SwarmApp(App[None]):
         if self.query_one("#menu").display:
             self.close_menu()
         elif self.working():
-            await self.do_stop("")
+            await self.stop_swarm()
 
     def action_leave(self) -> None:
         if len(self.screen_stack) > 1:
@@ -464,7 +484,8 @@ class SwarmApp(App[None]):
             self.exit()
         else:
             self.leaving_at = time.monotonic()
-            self.flash("Press ctrl+c again to leave" + (". The swarm goes on without this window" if self.working() else ""))
+            self.flash("Press ctrl+c again to leave" + (". The swarm goes on without this window" if self.working() else "") +
+                       (". What runs on your computer stops" if self.program and self.program.going else ""))
 
     # ---------------------------------------------------------------- the menu
 
@@ -491,17 +512,20 @@ class SwarmApp(App[None]):
     def close_menu(self) -> None:
         self.query_one("#menu").display, self.menu_for = False, None
 
-    @on(OptionList.OptionSelected)
+    @on(OptionList.OptionSelected, "#menu")         # not the rows of the other views
     def clicked(self) -> None:
         self.take(send=True)
 
     def take(self, send: bool) -> None:
         """Use the highlighted line of the menu."""
         menu = self.query_one("#menu", OptionList)
-        if menu.highlighted is None:
+        if menu.highlighted is None or self.menu_for == "approve" and not send:      # tab approves nothing
             return
         name, choosing = menu.get_option_at_index(menu.highlighted).id or "", self.menu_for
         self.close_menu()
+        if choosing == "approve":
+            self.answered(name)
+            return
         if choosing == "" and not send:
             self.prompt.fill(f"/{name} ")
             return
@@ -668,13 +692,141 @@ class SwarmApp(App[None]):
         self.draw(turn)
         self.say("Your folder is as it was before that result. /apply puts it back.")
 
-    async def do_stop(self, _: str) -> None:
+    async def do_stop(self, rest: str) -> None:
+        going = self.program is not None and self.program.going
+        if rest not in ("", "swarm", "program"):
+            self.say("Type /stop, /stop swarm or /stop program", RED)
+        elif not rest and going and self.working():
+            self.open_menu("stop", [("swarm", "the working swarm"), ("program", "what runs on your computer")])
+        elif rest == "program" or not rest and going:
+            if self.program and going:
+                self.run_worker(self.program.stop(), group="stop")
+                self.flash("Stopping what runs on your computer")
+            else:
+                self.say("Nothing that was started here runs on your computer")
+        else:
+            await self.stop_swarm()
+
+    async def stop_swarm(self) -> None:
         self.queue.clear()
         if turn := self.working():
             await self.client.post(f"/jobs/{turn.job}/cancel")
             self.flash("Stopping the swarm")
         else:
             self.say("No swarm is working")
+
+    # ---------------------------------------------------------------- running the project on this computer
+
+    async def do_run(self, rest: str) -> None:
+        if rest:
+            self.ask_to_run(Suggestion(feed.clean(rest)), own=True)
+        elif what := self.suggestion():
+            self.ask_to_run(what)
+        else:
+            self.say("No agent has said yet how to start this. Ask for it, with: start the server. Or give the command: /run npm start")
+
+    @staticmethod
+    def suggested_by(turn: Turn) -> Suggestion | None:
+        good = feed.result_digest(turn.detail) or turn.detail.get("reason") == "answered"
+        return running.suggested(feed.answer(turn.detail)) if good else None
+
+    def suggestion(self) -> Suggestion | None:
+        """The latest one of this conversation."""
+        return next((s for t in reversed(self.turns) if (s := self.suggested_by(t))), None)
+
+    def offer(self, turn: Turn) -> None:
+        """After a swarm: ask at once if starting it was all they wanted, else only say that it can be started."""
+        if self.whole_disk or not (what := self.suggested_by(turn)):
+            return
+        if running.asked_to_run(turn.text) or turn.detail.get("reason") == "answered":
+            self.ask_to_run(what)
+        else:
+            self.say("/run starts it on your computer, after asking you", MUTED)
+
+    def ask_to_run(self, what: Suggestion, own: bool = False, message: str = "") -> None:
+        """Show all of a command and ask. `own`: the user typed it. `message`: what they asked, if an agent could
+        look again instead."""
+        if self.whole_disk:
+            self.say("This conversation has no folder to run something in. Open Pebble Swarm inside your project.", AMBER)
+            return
+        if not own and any(t.patch and not t.applied for t in self.turns):
+            self.say("The latest changes are not in your folder yet. /apply puts them there, then /run starts it.", AMBER)
+            return
+        where = feed.clean(str(self.folder).replace(str(Path.home()), "~", 1), 300)
+        ask = Text.assemble((f"  {UNDER} ", MUTED), (f"Run this on your computer, in {where}?", AMBER), f"\n\n    {what.command}\n",
+                            (f"\n    It should answer at {what.url}." if what.url else "",  MUTED),
+                            ("\n    It does not run in a container: it can do everything you can." +
+                             ("" if own else " An agent wrote this command, so read it first."), MUTED))
+        if self.program and self.program.going:
+            ask.append("\n    What runs now is stopped first.", MUTED)
+        if self.prompt.text or self.query_one("#menu").display:      # an enter meant for something else must not approve it
+            self.add(ask.append("\n    /run asks you again.", AMBER))
+            return
+        self.add(ask)
+        no, yes = ("no", "do not run it"), ("yes", "run it")
+        self.asking, self.asked_with = what, message
+        self.open_menu("approve", ([yes, no] if own else [no, yes]) + ([("ask", "let an agent look again how to start it")] if message else []))
+
+    def answered(self, choice: str) -> None:
+        what, self.asking = self.asking, None
+        if choice == "yes" and what:
+            self.launch(what)
+        elif choice == "ask":
+            self.queue.append(self.asked_with)
+            self.run_worker(self.send_next())
+        else:
+            self.say("It was not run", MUTED)
+
+    @work(group="launch")
+    async def launch(self, what: Suggestion) -> None:
+        if self.launching:
+            return
+        self.launching = True
+        try:
+            if self.program and self.program.going:
+                await self.program.stop()
+                self.draw_program()
+            if what.url and await running.taken(what.url):
+                self.say(f"It was not started: another program already answers at {what.url}. End that one first.", RED)
+                return
+            program = Program(what, self.folder)
+            await program.start()
+            self.program, self.program_state = program, ()
+            self.program_view = self.add(running.shown(program, 0, False))
+        except OSError as e:
+            self.say(f"It could not be started: {e.strerror}", RED)
+        finally:
+            self.launching = False
+
+    def draw_program(self) -> None:
+        p, view = self.program, self.program_view
+        if not p or not view or not (p.going or self.program_state[:1] != (False,)):
+            return
+        box = self.query_one("#feed", VerticalScroll)
+        low = box.scroll_offset.y >= box.max_scroll_y - 1
+        view.update(running.shown(p, self.tick, self.everything))
+        if low:
+            self.call_after_refresh(self.bottom)
+        if self.program_state != (state := (p.going, p.url)):
+            self.program_state = state
+            self.draw_foot()
+
+    async def on_unmount(self) -> None:
+        if self.program:
+            await self.program.stop()
+
+    def watch_signals(self) -> None:
+        """A closed terminal window must not leave the program behind: nobody could stop it from here."""
+        def end(number: int) -> None:
+            if self.program:
+                self.program.kill()
+            signal.signal(number, signal.SIG_DFL)
+            os.kill(os.getpid(), number)
+        for number in (signal.SIGHUP, signal.SIGTERM):
+            try:
+                asyncio.get_running_loop().add_signal_handler(number, end, number)
+            except (RuntimeError, ValueError):          # not in the main thread
+                return
 
     async def do_new(self, _: str) -> None:
         if self.working():
@@ -687,7 +839,7 @@ class SwarmApp(App[None]):
         self.turns.clear()
         self.queue.clear()
         for view in self.query("#feed > Static").results(Static):
-            if view.id != "head":
+            if view.id != "head" and not (view is self.program_view and self.program and self.program.going):
                 view.remove()
 
     async def do_resume(self, rest: str) -> None:
@@ -721,9 +873,11 @@ class SwarmApp(App[None]):
 
 
 def run(home: Path, folder: Path) -> None:
-    import os
-
     app = SwarmApp(home, folder, own_service="SWARM_API_URL" not in os.environ)
-    app.run()
+    try:
+        app.run()
+    finally:
+        if app.program:
+            app.program.kill()
     if app.working():
         typer.echo("The swarm goes on. Open pebble-swarm here again and type /resume to see it and get its files.")
