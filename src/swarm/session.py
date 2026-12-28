@@ -32,8 +32,9 @@ that and the task repo's base commit, in a scratch index and object directory (t
 modified). The patch is relative to the BASE commit (so
 it contains the parent patch plus the agent's changes), is `git diff --binary` (binary, new,
 deleted and mode changes included), and leaves out `HANDOFF.md`, which is returned separately.
-Caches that python and pytest write by themselves (`__pycache__/`, `.pytest_cache/`) are left out
-unless the base commit tracks them: running the tests must not make a good patch fail the gate.
+Caches that python and pytest write by themselves (`__pycache__/`, `.pytest_cache/`) and installed packages
+(`node_modules/`, `.venv/`) are left out unless the base commit tracks them: trying the project must not make
+a good patch fail the gate.
 Paths outside `allowed_paths` are collected too: the grader's gate rejects them later.
 """
 from __future__ import annotations
@@ -331,9 +332,13 @@ def _clean_name(name: str) -> str | None:
     return "/".join(parts)
 
 
+# made by tools, never by the agent: left out unless the base commit tracks them
+LEFT_OUT = CACHE_DIRS | {"node_modules", ".venv"}
+
+
 def _changes(changed: BinaryIO, tracked: set[bytes], objects: Path) -> tuple[bytes, str]:
     """(lines for `git update-index --index-info`, handoff) from what `collect_script` wrote. Contents go into
-    `objects`. Files in tool cache directories count only if the base commit tracks them."""
+    `objects`. Files in LEFT_OUT directories count only if the base commit tracks them."""
     gone, new, handoff = [], [], ""
     with tarfile.open(fileobj=changed, mode="r|") as tar:
         for nth, m in enumerate(tar):
@@ -347,7 +352,7 @@ def _changes(changed: BinaryIO, tracked: set[bytes], objects: Path) -> tuple[byt
                 handoff = tar.extractfile(m).read(MAX_HANDOFF_BYTES).decode("utf-8", "replace") if m.isreg() else ""
                 continue
             path = os.fsencode(name)
-            if path not in tracked and CACHE_DIRS.intersection(name.split("/")[:-1]):
+            if path not in tracked and LEFT_OUT.intersection(name.split("/")[:-1]):
                 continue
             mode = "120000" if m.issym() else "100755" if m.mode & 0o111 else "100644"
             data = os.fsencode(m.linkname) if m.issym() else tar.extractfile(m).read()

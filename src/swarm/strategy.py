@@ -203,6 +203,13 @@ How to work:
 - You may add tests, and change existing ones where the request calls for it. Your result is rejected if it runs fewer tests than the project does now, or if a test fails that passes now.
 - It is checked in a container with Python 3.12, git and pytest, no network and no other packages. Tests you add must run there.
 - The person gets the files you changed, put into their own folder. They never see HANDOFF.md, git commits or paths like /work/repo: do not mention them.
+- You work in a container that is deleted when you finish. A server you start here is only for your own checks: nobody else can open it. Stop it afterwards, and never tell the person that something is running or can be opened now.
+- If they ask to start or run the project, or if what you made is something to start, say how at the end of your final message, in exactly this form: one line with the command, then, if it serves a page, one line with its address.
+```run
+cd frontend && npm install && npm run build && cd .. && python3 -m app 8000
+http://localhost:8000
+```
+  Pebble Swarm shows them this command and, if they agree, runs it on their computer in the project's folder. So it has to work from there, install what the project needs inside the project, and say `python3`, not `python`. If starting it is all they ask, leave the files alone.
 - Your final message is shown to the person who asked: say in a few plain sentences what you made, how to use it, and anything that does not work.
 """
 

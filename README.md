@@ -83,6 +83,8 @@ This opens the terminal app, and starts the background service if it is not runn
 
 Agents work on a copy of the folder, without files that look like secrets. A result that passes its tests is put into your folder, but never over something you changed in the meantime. `/undo` takes it out again and `/diff` shows it. If you would rather decide each time, type `/apply ask` once; then your files change only when you type `/apply`.
 
+To see your project work, ask for it: `start the server`. An agent says how to start it, Pebble Swarm shows you the whole command, and only if you agree it runs in your folder, **on your computer and not in a container**. It says "Running" once the address answers. `/stop` ends it, and so does closing the app. `/run` asks again, and `/run npm start` runs a command of your own.
+
 `/` lists every command, shift+tab chooses how the agents work together, and esc stops the swarm. Closing the app does not stop a swarm; `/resume` brings it back.
 
 Tab goes through three views:

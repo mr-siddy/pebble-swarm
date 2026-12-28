@@ -139,6 +139,17 @@ def test_tool_caches_do_not_make_a_good_patch_fail_the_gate(base_repo):
     assert [c.path for c in gate.changes] == ["src/calc.py"]
 
 
+def test_installed_packages_do_not_make_a_good_patch_too_large(tmp_path):
+    """`npm install` to try the project once cost four good results: 35 MB each."""
+    repo = tmp_path / "repo"
+    commit = make_repo(repo, {"package.json": "{}\n", "lib/node_modules/ours/a.js": "1\n"})
+    tree = collected(repo, commit, {"package.json": b"{ }\n", "lib/node_modules/ours/a.js": b"2\n", "node_modules": b"a file\n",
+                                    "web/node_modules/x/i.js": b"x", ".venv/bin/python": ("x", 0o755, b"x")})
+    patch, _ = workspace_patch(repo, commit, tree)
+    gate = build_candidate(repo, commit, patch, ("**",), ())
+    assert [c.path for c in gate.changes] == ["lib/node_modules/ours/a.js", "node_modules", "package.json"]
+
+
 @pytest.mark.parametrize("path", ["notes.txt", ".pytest_cache_x/a", "__pycache__", "calc.pyc"])
 def test_everything_else_outside_the_allowed_paths_is_still_rejected(base_repo, path):
     repo, commit = base_repo
