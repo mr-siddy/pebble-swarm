@@ -17,6 +17,7 @@ from swarm.install import InstallError
 from swarm.tui import feed, graph, logo, patches
 from swarm.tui.app import COMMANDS, SwarmApp
 from swarm.tui.client import Client
+from swarm.tui.theme import GREEN, agent_colour
 from swarm.tui.views import Agents, DiffScreen, Graph, Panel
 
 PATCH = b"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-x = 1\n+x = 2\n+y = 3\n"
@@ -182,7 +183,8 @@ class Swarmd:
             self.jobs[jid] = self.next
             return httpx.Response(200, json={"id": "c", "job_id": jid})
         if path == "/chats":
-            return httpx.Response(200, json={"chats": [{"id": "abcdef0123", "title": "Old one", "folder": self.folder}]})
+            return httpx.Response(200, json={"chats": [{"id": "abcdef0123", "title": "Old one", "folder": self.folder, "working": False,
+                                                            "outcome": "accepted", "job_id": "old"}]})
         if path.startswith("/chats/"):
             self.jobs["old"] = DONE
             return httpx.Response(200, json={"messages": [{"text": "Set x", "job_id": "old"}]})
@@ -231,34 +233,131 @@ def screen(app: SwarmApp) -> str:
 def test_it_opens_with_the_name_the_logins_and_the_folder(swarmd, tmp_path):
     async def script(app, pilot, type_):
         out = screen(app)
-        assert "Pebble Swarm v" in out and "2 logins · claude, spare" in out and "Your files change only when" in out
+        assert "Pebble Swarm v" in out and "2 logins · claude, spare" in out and "Results that pass go into this folder" in out
         assert "adaptive swarm (shift+tab to cycle)" in out and "What should the swarm do?" in out
         await pilot.press("shift+tab")
         assert "independent branches" in screen(app)
     drive(swarmd, tmp_path, script)
 
 
-def test_a_message_starts_a_swarm_and_apply_changes_the_folder(swarmd, tmp_path):
+def test_a_result_goes_into_the_folder_and_can_be_taken_back(swarmd, tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n")
 
     async def script(app, pilot, type_):
         await type_("Set x to 2")
         out = screen(app)
         assert "❯ Set x to 2" in out and "Done, tests pass" in out and "a.py  +2 −1" in out
-        assert (tmp_path / "a.py").read_text() == "x = 1\n"
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and "in your folder now" in out
         await type_("/diff")
         assert isinstance(app.screen, DiffScreen) and "+y = 3" in screen(app)
         await pilot.press("escape")
         await type_("/apply")
-        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and "Applied to your folder" in screen(app)
-        await type_("/apply")
         assert "nothing new to apply" in screen(app)
+        await type_("/undo")
+        assert (tmp_path / "a.py").read_text() == "x = 1\n" and "not in your folder yet" in screen(app)
+        await type_("/apply")
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and app.kept.applied() == ["j0"]
         await type_("/use spare")
         await type_("Now y")
     app = drive(swarmd, tmp_path, script)
     (p1, b1), (p2, b2) = swarmd.sent()
     assert p1 == "/chats" and b1 == {"id": app.chat, "text": "Set x to 2", "folder": str(tmp_path), "strategy": "adaptive_swarm", "sources": None}
     assert p2 == f"/chats/{app.chat}/messages" and b2 == {"text": "Now y", "strategy": "adaptive_swarm", "sources": ["spare"]}
+
+
+def test_results_wait_if_the_user_wants_to_be_asked(swarmd, tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+
+    async def script(app, pilot, type_):
+        await type_("/apply ask")
+        assert "only when you type /apply" in screen(app)
+        await type_("Set x to 2")
+        assert "not in your folder yet" in screen(app) and (tmp_path / "a.py").read_text() == "x = 1\n"
+        await type_("/apply")
+        assert "in your folder now" in screen(app) and (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n"
+    drive(swarmd, tmp_path, script)
+
+    async def again(app, pilot, type_):
+        assert app.kept.ask                                     # remembered
+    drive(swarmd, tmp_path, again)
+
+
+@pytest.mark.parametrize("change, said", [
+    ("mine", "Not in your folder: patch"), ("inconclusive", "not in your folder yet"), ("link", "it creates links")])
+def test_a_result_that_needs_a_look_is_not_put_in_the_folder(swarmd, tmp_path, monkeypatch, change, said):
+    text = "mine = 0\n" if change == "mine" else "x = 1\n"
+    (tmp_path / "a.py").write_text(text)
+    if change == "inconclusive":
+        swarmd.next = DONE | {"outcome": "inconclusive"}
+    if change == "link":
+        monkeypatch.setitem(globals(), "PATCH", b"diff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+/etc\n\\ No newline at end of file\n")
+
+    async def script(app, pilot, type_):
+        await type_("Set x to 2")
+        assert said in screen(app), screen(app)
+        assert (tmp_path / "a.py").read_text() == text and not (tmp_path / "l").is_symlink()
+    drive(swarmd, tmp_path, script)
+
+
+def test_undo_never_loses_what_the_user_wrote_since(swarmd, tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+
+    async def script(app, pilot, type_):
+        await type_("Set x to 2")
+        (tmp_path / "a.py").write_text("x = 5\n")
+        await type_("/undo")
+        assert "Nothing was changed" in screen(app) and (tmp_path / "a.py").read_text() == "x = 5\n"
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_result_nobody_took_is_pointed_out_until_it_is_applied(swarmd, tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+
+    async def script(app, pilot, type_):
+        assert "may not be in this folder yet: Old one" in screen(app)
+        await type_("/resume abc")
+        assert "not in your folder yet" in screen(app)          # not by itself: the user was away
+        await type_("/apply")
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n"
+    drive(swarmd, tmp_path, script)
+
+    async def again(app, pilot, type_):
+        assert "may not be in this folder" not in screen(app)
+        await type_("/resume abc")
+        assert "in your folder now" in screen(app)
+    drive(swarmd, tmp_path, again)
+
+
+def test_a_broken_memory_is_an_empty_one(tmp_path):
+    from swarm.tui.kept import Kept
+    for text in ("", "[]", "{", '{"applied": 3, "ask": "x"}'):
+        (tmp_path / "tui.json").write_text(text)
+        k = Kept(tmp_path)
+        assert k.applied() == [] and not k.ask
+        k.mark(["a", "b"], True)
+        k.mark(["a"], False)
+        assert k.applied() == ["b"]
+
+
+def test_a_command_for_the_shell_starts_no_swarm(swarmd, tmp_path):
+    async def script(app, pilot, type_):
+        await type_("! pebble-swarm connect codex --name spare")
+        assert "/login codex spare" in screen(app) and swarmd.sent() == []
+        await type_("pebble-swarm stop")
+        assert swarmd.sent() == []
+        await type_("pebble-swarm is slow when it starts, find out why")
+        assert len(swarmd.sent()) == 1
+    drive(swarmd, tmp_path, script)
+
+
+def test_it_says_why_an_agent_stopped_and_who_checks_whom():
+    first = agent(state="succeeded", patch_digest="d1")
+    d = job("closed", [first, agent("Opal", "lost", lost_reason="superseded"), agent("Onyx", "lost", lost_reason="login_expired"),
+                       agent("Jade", "succeeded", parent_digest="d1", patch_digest="d2", summary="All there.")],
+            outcome="accepted", frozen_digest="d2", evidence=[{"digest": x, "stage": "screen", "verdict": "pass", "stages": {}} for x in ("d1", "d2")])
+    out = words(feed.swarm(d))
+    assert "not needed: another result was ready" in out and "needs a new sign-in" in out and "checks Flint's result" in out
+    assert "All there." in out and "stopped" not in out
 
 
 def test_a_message_waits_for_the_swarm_and_esc_stops_it(swarmd, tmp_path):
@@ -477,7 +576,7 @@ def test_the_agent_view_goes_from_swarm_to_agent_to_its_work(swarmd, tmp_path):
         assert isinstance(app.screen, DiffScreen) and "+y = 3" in screen(app)
         await pilot.press("escape", "right")
         await pilot.pause(0.3)
-        assert "built on Flint's changes" in screen(app)
+        assert "checks Flint's changes" in screen(app)
         await pilot.press("d")
         await pilot.pause(0.1)
         assert isinstance(app.screen, Panel) and "no changes to show" in screen(app)
@@ -616,94 +715,198 @@ def test_an_agent_cannot_send_codes_to_the_views(swarmd, tmp_path):
 # ---------------------------------------------------------------- the graph
 
 
-def settled(nodes, links, w=120, h=34) -> tuple[graph.Layout, graph.Picture]:
+def drawn(w, details=None, opened=None, size=(150, 40), chosen=None) -> tuple[graph.Layout, graph.Picture, str]:
     layout, picture = graph.Layout(), graph.Picture()
-    layout.wide, picture.w, picture.h = w / 2 / h, w, h
-    layout.show(nodes, links)
-    layout.settle(400)
-    picture.look(layout, None)
-    return layout, picture
+    picture.w, picture.h = size
+    layout.show(graph.tree(w, details or {}, opened or {}), size[0])
+    layout.settle()
+    if chosen:
+        picture.reveal(layout, chosen)
+        while picture.step():
+            pass
+    rows = picture.draw(layout, chosen)
+    assert len(rows) == size[1] and all(sum(s.cell_length for s in r) == size[0] for r in rows)
+    return layout, picture, "\n".join("".join(s.text for s in r) for r in rows)
 
 
 def many(n) -> dict:
     d = job("closed", [agent(x, "succeeded") for x in ("Flint", "Opal", "Jasper")], outcome="accepted")
-    out = [in_world(f"j{i}", d, f"swarm-{i}", chat="c" if i < 3 else None) for i in range(n)]
+    out = [in_world(f"j{i}", d, f"swarm-{i}", chat="c" if i in (0, 2) else None) for i in range(n)]
     for i, s in enumerate(out):
         s["agents"] = [a | {"id": f"{i}{a['id']}"} for a in s["agents"]]
         s["agents"][1]["built_on"] = s["agents"][0]["id"]
     return world(*out)
 
 
-def test_the_graph_settles_without_overlap_and_the_same_way_every_time():
-    layout, picture = settled(*graph.of_world(many(20)))
-    again, _ = settled(*graph.of_world(many(20)))
-    assert layout.places() == again.places()
-    at, nodes = layout.places(), list(layout.nodes.values())
-    for i, a in enumerate(nodes):
-        for b in nodes[:i]:
-            assert ((at[a.id][0] - at[b.id][0]) ** 2 + (at[a.id][1] - at[b.id][1]) ** 2) ** 0.5 > a.r + b.r, (a.id, b.id)
-    rows = picture.draw(layout, "j3")
-    text = "\n".join("".join(s.text for s in r) for r in rows)
-    assert len(rows) == 34 and all(sum(len(s.text) for s in r) == 120 for r in rows)
-    assert all(f"Swarm {i}" in text for i in range(20))
+def busy_team() -> dict:
+    """Two that build, one that checks the first; every one with work of each sort."""
+    work = [step(k, f"src/{k}{i}.py", detail="+2 −1" if k == "edit" else "") | {"id": n} for n, (k, i) in
+            enumerate((k, i) for k in ("say", "read", "edit", "run", "test") for i in range(5))]
+    return job(attempts=[agent("Flint", "succeeded", work, patch_digest="d1"), agent("Opal", "lost", work, lost_reason="usage_limit"),
+                         agent("Jasper", "running", work, parent_digest="d1")], name="x", goal="Build a chess app with a clock for each player",
+               evidence=[{"digest": "d1", "stage": "screen", "verdict": "pass", "stages": {}}])
 
 
-def test_new_nodes_join_and_the_others_stay_where_they_are():
-    layout, _ = settled(*graph.of_world(many(5)))
-    before = layout.places()
-    layout.show(*graph.of_world(many(6)))
-    after = layout.places()
-    assert all(after[i] == at for i, at in before.items()) and "j5" in after
-    assert layout.nodes["j5"].grown == 0 and layout.step() > 0
+def busy_world(d) -> dict:
+    w = in_world("j", d, "x")
+    w["agents"][2]["built_on"] = "Flint"
+    return world(*many(6)["swarms"], w)
 
 
-def test_only_the_newest_swarms_are_drawn_and_an_agent_has_a_dot_for_each_file():
-    nodes, links = graph.of_world(many(graph.SHOWN + 5))
-    assert sum(n.kind == "swarm" for n in nodes) == graph.SHOWN and nodes[0].id == "j5"
-    assert not [k for k in links if k.kind == "talk"]
-    a = agent(steps=[step("edit", f"f{i % 60}.py") for i in range(120)] + [step("say", "hm"), step("test", "pytest", False)])
-    nodes, links = graph.of_swarm("j", job(attempts=[a], name="x"))
-    dots = [n for n in nodes if n.kind == "step"]
-    assert len(dots) == graph.DOTS and dots[-1].hollow and all(n.parent == "Flint" for n in dots)
-    assert [k.kind for k in graph.of_swarm("j", team())[1]].count("built") == 1
+ALL = {"j": True, "j/Flint": True, "j/Opal": True, "j/Jasper": True} | {f"j{i}": True for i in range(6)}
 
 
-def test_the_graph_view_goes_into_a_swarm_and_an_agent(swarmd, tmp_path):
+@pytest.mark.parametrize("width", [80, 110, 150, 260])
+def test_the_boxes_of_a_tree_stand_in_columns_and_nothing_crosses_them(width):
+    d = busy_team()
+    layout, picture, _ = drawn(busy_world(d), {"j": d}, ALL, size=(width, 200))
+    nodes = list(layout.nodes.values())
+    assert {n.kind for n in nodes} == {"root", "swarm", "agent", "work"}
+    for n in nodes:
+        assert n.parent is None or n.level > n.parent.level
+        assert n.top <= n.y and n.y + n.h <= n.top + n.tall
+        for m in nodes:             # a line from n to a kid runs in the rows of n's branch, right of n: nobody else is there
+            if m is not n and m not in n.all() and n not in m.all():
+                assert m.top + m.tall <= n.top or n.top + n.tall <= m.top or m.level < n.level and n.parent is not m.parent, (n.id, m.id)
+    for level, (x, w) in enumerate(zip(layout.xs, layout.widths)):
+        assert level == 0 or x == layout.xs[level - 1] + layout.widths[level - 1] + graph.GUTTER
+        column = sorted((n.y, n.h) for n in nodes if n.level == level)
+        assert all(a + h <= b for (a, h), (b, _) in zip(column, column[1:]))
+    assert len({n.level for n in nodes if n.kind == "work"}) == 1
+    assert layout.w <= width or layout.widths == [graph.WIDTHS[k][0] for k in ("root", "swarm", "agent", "agent", "work")]
+
+
+def test_a_tree_says_who_did_what():
+    d = busy_team()
+    layout, _, out = drawn(busy_world(d), {"j": d}, ALL, size=(170, 200))
+    for want in ("Build a chess app with", "Flint", "Claude Code · spare", "changes passed", "checks Flint", "its login reached", "Next agents 7",
+                 "Read 5 files", "Edited 5 files", "2 earlier", "edit4.py", "+2 −1", "Ran 5 commands", "Tested 5 times", "builds on Flint"):
+        assert want in out or want == "its login reached" and "login reached its limit" in out, want
+    assert "read1.py" not in out and "read2.py" in out
+    assert [k.kind for k in layout.nodes["j/Flint"].kids] == ["work"] * 4 + ["agent"]
+    assert {k.colour for k in layout.nodes["j/Opal"].all()} == {layout.nodes["j/Opal"].colour, GREEN}       # the test passed
+    names = {n.agent: n.rows[0].parts[1][1] for n in layout.nodes.values() if n.job == "j" and n.kind == "agent"}
+    assert names == {"Flint": agent_colour(0), "Opal": agent_colour(1), "Jasper": agent_colour(2)}
+    again, _, same = drawn(busy_world(d), {"j": d}, ALL, size=(170, 200))
+    assert same == out
+    done = d | {"state": "closed", "outcome": "accepted", "frozen_digest": "d1"}
+    assert "✓ the result" in drawn(busy_world(done), {"j": done})[2]
+
+
+def test_a_column_is_as_wide_as_what_is_in_it():
+    short, long = many(2), many(2)
+    long["swarms"][0]["name"] = "a-much-longer-name-for-a-swarm"
+    a, b = drawn(short, size=(200, 40))[0], drawn(long, size=(200, 40))[0]
+    assert b.widths[1] > a.widths[1] and b.widths[0] == a.widths[0]
+
+
+def test_the_newest_swarm_and_those_that_work_are_open_until_told_otherwise():
+    w = many(4)
+    w["swarms"][1]["state"] = "open"
+    layout, _, out = drawn(w)
+    assert [n.id for n in layout.nodes.values() if n.kind == "swarm"] == ["j3", "j0", "j2", "j1"]       # a conversation stays together
+    assert {n.job for n in layout.nodes.values() if n.kind == "agent"} == {"j1", "j3"} and "+3" in out and "┆" not in out
+    layout, _, out = drawn(w, opened={"j3": False, "j0": True, "j1": False, "j2": True}, size=(150, 60))
+    assert {n.job for n in layout.nodes.values() if n.kind == "agent"} == {"j0", "j2"} and "┆" in out
+
+
+def test_only_the_newest_swarms_are_in_the_tree():
+    layout, picture, out = drawn(many(graph.SHOWN + 5), chosen=graph.ROOT)
+    assert sum(n.kind == "swarm" for n in layout.nodes.values()) == graph.SHOWN and "j4" not in layout.nodes
+    assert "Pebble Swarm" in out and "newest 40 of 45" in out
+    for _ in range(30):             # its first box stays in sight while its branch is
+        picture.move(layout, 0, 10)
+        while picture.step():
+            pass
+        assert "Pebble Swarm" in "".join(s.text for r in picture.draw(layout) for s in r)
+    assert picture.y == layout.h - (40 - graph.HEAD - 1)
+
+
+def test_new_boxes_grow_from_the_left_and_the_others_move_over():
+    layout = graph.Layout()
+    layout.show(graph.tree(many(3), {}, {}), 150)
+    root, swarm, person = (layout.nodes[i] for i in (graph.ROOT, "j2", "j2/2Flint"))
+    assert root.grown > swarm.grown > person.grown
+    layout.settle()
+    before = layout.nodes["j1"].at
+    layout.show(graph.tree(many(4), {}, {}), 150)
+    assert layout.nodes["j3"].grown < 1 and layout.nodes["j1"].grown == 1 and layout.nodes["j1"].at == before != layout.nodes["j1"].y
+    layout.settle()
+    assert all(n.at == n.y and n.grown == 1 for n in layout.nodes.values())
+
+
+def test_every_moment_of_a_tree_can_be_drawn():
+    d = busy_team()
+    d["goal"] = "棋盘应用 with a very" + "long" * 30 + " 时钟🎉 word\nand e\u0301"
+    for size in ((0, 0), (1, 1), (7, 3), (31, 9), (120, 30)):
+        layout, picture = graph.Layout(), graph.Picture()
+        picture.w, picture.h = size
+        layout.show(graph.tree(busy_world(d), {"j": d}, ALL), size[0])
+        for tick in range(24):
+            picture.move(layout, 3, 2)
+            moving = layout.step() | picture.step()
+            rows = picture.draw(layout, "j", tick)
+            assert len(rows) == size[1] and all(sum(s.cell_length for s in r) == size[0] for r in rows), (size, tick)
+        assert moving or size == (120, 30) or layout.nodes
+
+
+@pytest.mark.parametrize("text, width, want", [
+    ("one two three four", 9, ["one two", "three fo…"]), ("short", 9, ["short"]), ("abcdefghijkl", 6, ["abcde…"]), ("棋盘应用", 5, ["棋盘…"]), ("", 5, [""])])
+def test_words_are_put_on_lines(text, width, want):
+    assert graph.wrap(text, width, 2) == want
+
+
+def test_the_arrows_go_to_the_parent_the_kids_and_along_a_column():
+    layout, _, _ = drawn(many(3))
+    assert layout.beside("j2/2Opal", -1, 0) == "j2/2Flint" and layout.beside("j2/2Flint", -1, 0) == "j2"
+    assert layout.beside("j2/2Flint", 1, 0) == "j2/2Opal" and layout.beside("j1", 1, 0) == "j1"
+    assert layout.beside("j2/2Flint", 0, 1) == "j2/2Jasper" == layout.beside("j2/2Jasper", 0, 1)
+    assert layout.beside(graph.ROOT, -1, 0) == graph.ROOT and layout.beside("j0", 0, -1) == "j0"
+
+
+def test_the_graph_view_opens_branches_and_an_agent(swarmd, tmp_path):
     two_swarms(swarmd)
 
     async def script(app, pilot, type_):
-        await type_("/graph", 0.6)
-        out = screen(app)
-        assert "2 swarms · 1 working" in out and "Old one" in out and "Fix rounding" in out and "Flint" in out
-        assert app.screen.chosen == "new"
-        await pilot.press("enter")
-        await pilot.pause(0.6)
-        view = app.screen
-        assert view.inside == "new" and "The total is one cent off" in screen(app) and "Opal" in screen(app)
-        view.choose("Flint/edit/a.py")
+        await type_("/graph", 1.8)
+        out, view = screen(app), app.screen
+        assert "2 swarms · 1 agent working" in out and "Old one" in out and "The total is one" in out and "Flint" in out and "+1" in out
+        assert view.chosen == "new" and "Set x" not in out
+        await pilot.press("right")
+        assert view.chosen == "new/Flint" and "its changes passed" in screen(app)
+        await pilot.press("right")              # opens it, then goes in
+        await pilot.pause(0.8)
+        assert view.chosen == "new/Flint" and "Edited 1 file" in screen(app)
+        view.choose("new/Flint/edit")
         assert "Edited a.py  +2 −1" in str(view.query_one("#about").render())
         await pilot.press("enter")
         await pilot.pause(0.3)
         assert isinstance(app.screen, Panel) and app.screen.step == "2" and app.screen.agent == "Flint"
         await pilot.press("escape")
         assert app.screen is view
-        await pilot.press("escape")
-        assert isinstance(app.screen, Graph) and app.screen.inside is None
-        at = app.screen.picture.on_screen(*app.screen.layout_.places()["old"])
-        await pilot.click("#canvas", offset=(int(at[0]), int(at[1] / 2)))
-        assert app.screen.chosen == "old"
+        await pilot.press("left", "space")      # closed again
+        assert view.chosen == "new/Flint" and "new/Flint/edit" not in view.layout_.nodes
+        await pilot.pause(0.8)
+        x, y, w, h = view.picture.boxes["old"]
+        await pilot.click("#canvas", offset=(x + w + 3, y + h // 2))        # its +1
+        await pilot.pause(1.5)
+        assert view.chosen == "old" and "old/Flint-of-old" in view.layout_.nodes and "✓ the result" in screen(app)
+        await pilot.press("left", "minus", "minus")
+        assert [n.kind for n in view.layout_.nodes.values()] == ["root", "swarm", "swarm"]
+        await pilot.press("plus")
+        assert "new/Opal" in view.layout_.nodes and "new/Flint/edit" not in view.layout_.nodes
+        view.choose("old")
+        await pilot.press("escape", "tab", "tab")
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, Graph) and "old/Flint-of-old" in app.screen.layout_.nodes      # it remembers
+        app.screen.choose("old")
         await pilot.press("a")
         await pilot.pause(0.2)
         assert isinstance(app.screen, Agents) and app.job == "old"
+        await pilot.press("g")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, Graph) and app.screen.chosen == "old"
     drive(swarmd, tmp_path, script)
-
-
-def test_the_arrows_choose_the_node_in_that_direction():
-    layout = graph.Layout()
-    layout.show([graph.Node(i, "swarm", 1, "#ffffff") for i in "abc"], [])
-    for i, (x, y) in {"a": (0, 0), "b": (10, 2), "c": (2, 10)}.items():
-        layout.nodes[i].x, layout.nodes[i].y = x, y
-    assert [layout.towards("a", *d) for d in ((1, 0), (0, 1), (-1, 0))] == ["b", "c", "a"]
 
 
 def test_the_commands_do_not_load_the_screen():

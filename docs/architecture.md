@@ -33,7 +33,7 @@ flowchart LR
 2. **Baseline.** The grader builds the unchanged project and runs its tests. If that does not work, the job ends as `baseline_failed`, before any agent costs money.
 3. **Sessions.** The job's strategy decides what to do next. For each session, the runner sets money aside and starts a new container with the project, the best patch so far and notes on earlier tries. When the agent ends, its changes are collected as a patch.
 4. **Screen.** The grader applies each patch to a clean copy and runs the build and the visible tests. The result goes into the notes for the next session.
-5. **Final grade.** The first patch that passes is frozen, or the best one when sessions, time or money run out. Now `grading`, the grader starts again in new containers and also runs the hidden tests. For a speed task it also times the old and the new code against each other.
+5. **Final grade.** The first patch that passes is frozen, or the best one when sessions, time or money run out. A typed request has no hidden tests, so there `adaptive_swarm` first lets both builders finish and has another agent, of the other kind if there is one, check the best patch and complete it. Now `grading`, the grader starts again in new containers and also runs the hidden tests. For a speed task it also times the old and the new code against each other.
 6. **Settle.** Unused money is released, the bill is added up and the result is signed (`settling`, then `closed`). The outcome is `accepted`, `rejected`, `inconclusive`, `no_candidate`, `baseline_failed` or `cancelled`.
 
 Three rules hold it together:
@@ -49,7 +49,7 @@ All in [`src/swarm`](../src/swarm).
 | Module | What it does |
 | - | - |
 | `app_cli.py`, `cli.py` | the commands; they talk to `swarmd` over HTTP |
-| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP, and it keeps nothing itself. Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, how the graph finds its places in `tui/graph.py` |
+| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that pass into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, the tree of the graph view, its columns and its drawing in `tui/graph.py` |
 | `local_setup.py`, `ollama.py`, `models.py` | `setup` and local models |
 | `service.py`, `install.py`, `doctor.py` | start, stop and check an installed app |
 | `daemon.py`, `api.py`, `webui.py` | `swarmd`, its HTTP API, the web app's sign-in |

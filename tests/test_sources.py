@@ -76,7 +76,7 @@ def test_choose_rotates_and_skips_blocked():
 def test_a_busy_source_hands_its_turn_to_the_freest_but_never_to_one_that_costs_money():
     logins = select([SUB, SUB2, CODEX], None, "independent_branches")
     assert picks(logins, [0], running={"claude": 2, "claude-2": 1}) == ["codex"]
-    assert picks(logins, [2], running={"codex": 1, "claude": 1}) == ["claude-2"]
+    assert picks(logins, [1], running={"codex": 1, "claude": 1}) == ["claude-2"]
     assert picks(logins, [0], running={"claude": 2, "claude-2": 2, "codex": 1}) == [None]
     paid = select([SUB, API_SRC], None, "independent_branches")
     assert picks(paid, [0], running={"claude": 2}) == [None]              # the plan is waited for
@@ -87,8 +87,8 @@ def test_a_busy_source_hands_its_turn_to_the_freest_but_never_to_one_that_costs_
 
 def test_a_limit_is_not_dodged_with_another_login_of_the_same_provider():
     srcs = select([SUB, SUB2, CODEX], None, "independent_branches")
-    assert picks(srcs, range(3)) == ["claude", "claude-2", "codex"]
-    assert picks(srcs, range(3), blocked=["claude"]) == ["codex", "claude-2", "codex"]     # claude-2 keeps its own turns
+    assert picks(srcs, range(3)) == ["claude", "codex", "claude-2"]
+    assert picks(srcs, range(3), blocked=["claude"]) == ["codex", "codex", "claude-2"]     # claude-2 keeps its own turns
     assert picks(select([SUB, SUB2], None, "adaptive_swarm"), [0, 1], blocked=["claude"]) == [None, "claude-2"]
     paid = select([SUB, API_SRC], None, "adaptive_swarm")          # a key the user chose to pay with is no such login
     assert picks(paid, [0], blocked=["claude"]) == ["claude-api"]
@@ -99,6 +99,23 @@ def test_a_codex_login_runs_one_session_at_a_time():
     with pytest.raises(SourceError, match="--name"):
         build(kind="subscription", agent="codex", model="m", max_parallel=2)
     assert build(kind="api", agent="codex", model="m", max_parallel=3).max_parallel == 3
+
+
+def test_every_kind_of_agent_gets_a_turn_before_a_second_login_of_one():
+    late = select([SUB, SUB2, CODEX], None, "adaptive_swarm")            # Codex was connected last
+    assert picks(late, range(4)) == ["claude", "codex", "claude-2", "claude"]
+
+
+def test_work_is_checked_by_another_kind_of_agent_if_one_is_free():
+    def check(srcs, maker, blocked=(), running=None):
+        got = choose(srcs, "work", 1, set(blocked), running or {}, other_than=maker)
+        return got and got.name
+    logins = select([SUB, SUB2, CODEX], None, "adaptive_swarm")
+    assert check(logins, "claude") == check(logins, "claude-2") == "codex" and check(logins, "codex") in ("claude", "claude-2")
+    assert check(logins, "claude", blocked=["codex"]) == "claude-2" and check(logins, "claude", running={"codex": 1}) == "claude"
+    assert check(select([SUB], None, "adaptive_swarm"), "claude") == "claude"
+    paid = select([SUB, replace(API_SRC, name="codex-api", agent="codex")], None, "adaptive_swarm")
+    assert choose(paid, "work", 0, set(), {}, other_than="claude").name == "claude"      # not for money
 
 
 def test_choose_respects_roles():

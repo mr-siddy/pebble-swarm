@@ -25,13 +25,27 @@ def changes(patch: bytes) -> list[tuple[str, int, int]]:
     return out
 
 
+def makes_links(patch: bytes) -> bool:
+    """Whether it creates a link: that one could lead out of the folder, so a person looks at it first."""
+    return any(x in (b"new file mode 120000", b"new mode 120000") for x in patch.split(b"\n"))
+
+
+def undo(folder: Path, patch: bytes) -> None:
+    """Take one patch back, or change nothing: lines changed since then are never lost."""
+    _git_apply(folder, patch, "--reverse")
+
+
 def apply(folder: Path, patches: list[bytes]) -> None:
     """All patches in order, or nothing at all. git refuses paths outside the folder, through links and in .git."""
+    # as one patch: git applies one as a whole, but of several files it would keep those before a failure
+    _git_apply(folder, b"".join(p if p.endswith(b"\n") else p + b"\n" for p in patches))
+
+
+def _git_apply(folder: Path, patch: bytes, *how: str) -> None:
     # the folder may lie inside a larger repository, where git would take the paths from that one's root
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_CEILING_DIRECTORIES"] = str(folder.resolve().parent)
-    # as one patch: git applies one as a whole, but of several files it would keep those before a failure
-    r = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], input=b"".join(p if p.endswith(b"\n") else p + b"\n" for p in patches),
+    r = subprocess.run(["git", "apply", "--whitespace=nowarn", *how, "-"], input=patch,
                        cwd=folder, env=env, capture_output=True)
     if r.returncode != 0:
         raise ApplyError(r.stderr.decode("utf-8", "replace").strip().splitlines()[0].removeprefix("error: ")

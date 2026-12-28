@@ -30,6 +30,7 @@ SHOWN = 300                      # the newest steps of an agent that the web app
 
 _SECRET = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+")
 _TEST = re.compile(r"\b(pytest|unittest|tox|nox|(npm|pnpm|yarn)( run)? test|(go|cargo|make) test)\b")
+_HERE = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1")
 _SHELL = re.compile(r"(/\S+/)?(ba|z)?sh")
 
 
@@ -47,6 +48,25 @@ def _clean(value: Any, limit: int) -> str:
     text = " ".join("".join(c for c in text[:limit * 8] if c.isprintable() or c.isspace()).split())
     text = _SECRET.sub("[hidden]", text)
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def _short(command: str, repo: str) -> str:
+    """A command without the text of the files it writes (`cat > a.py <<'E'`), and without going to the project,
+    where it is anyway."""
+    out, until = [], None
+    for line in command.splitlines():
+        if until is not None:
+            until = None if line.strip() == until else until
+        elif found := _HERE.search(line):
+            until = found[2]
+            out.append(line[:found.start()].rstrip() + line[found.end():].rstrip() + ";")
+        else:
+            out.append(line)
+    text = "\n".join(out).strip()
+    for home in (repo, repo.rstrip("/")):
+        for sep in ("&&", ";", "\n"):
+            text = re.sub(rf"^cd {re.escape(home)}[ \t]*{sep}\s*", "", text)
+    return text.rstrip("; \n") or command
 
 
 def _dict(value: Any) -> dict:
@@ -116,6 +136,7 @@ class Reader:
 
     def command(self, key: Any, command: Any) -> Iterable[Step]:
         if isinstance(command, str):
+            command = _short(command, self._repo)
             yield from self.start(key, "test" if _TEST.search(command) else "run", command)
 
 

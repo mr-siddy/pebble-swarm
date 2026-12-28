@@ -465,7 +465,8 @@ class Runner:
         assert isinstance(decision, WorkOrder)
         available = sources.job_sources(job)
         source = sources.choose(available, decision.role, decision.lane + decision.wave,
-                                sources.blocked_names(self.conn, available, now), self._sessions_by_source())
+                                sources.blocked_names(self.conn, available, now), self._sessions_by_source(),
+                                other_than=decision.other_than)
         if source is None:
             return False   # its source is busy, or every source is blocked: ask again later
         project = self._project(job_id, task)

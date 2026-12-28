@@ -247,7 +247,8 @@ def test_an_answered_question_starts_no_more_agents(name):
     assert decide(v(name, answer, kind="open", running=[RunningSession(lane=1)])) != Stop("answered")
     assert decide(v(name, replace(answer, cli_ok=False), kind="open")) != Stop("answered")
     assert decide(v(name, answer, s(2, RCOR, lane=1), kind="open")) != Stop("answered")
-    assert decide(v(name, answer, s(2, PASS, lane=1), kind="open")) == Freeze("p2")
+    d = decide(v(name, answer, s(2, PASS, lane=1), kind="open"))
+    assert d.parent_digest == "p2" if name == ADAPTIVE else d == Freeze("p2")       # checked first
 
 
 def test_open_tasks_get_their_own_instructions():
@@ -258,3 +259,81 @@ def test_open_tasks_get_their_own_instructions():
                                                            "reason": "1 failed, as in the original code"}})
     note = build_handoff(v(ADAPTIVE, known, kind="open"))
     assert "as in the original code" in note and "speed target" not in note
+
+
+# --- open tasks: agents build side by side, then another one checks ------------------------------
+
+def built(n, lane, seconds=100.0, source="claude", **kw):
+    return replace(s(n, PASS, lane=lane, **kw), duration_s=seconds, source=source)
+
+
+def working(lane, minutes=1.0, wave=0, parent=None):
+    return RunningSession(lane=lane, wave=wave, parent_digest=parent, started_at=NOW - timedelta(minutes=minutes))
+
+
+def test_a_second_builder_is_not_stopped_by_the_first():
+    assert decide(v(ADAPTIVE, built(1, 0), kind="open", running=[working(1)])) == Wait()
+
+
+def test_another_agent_checks_the_first_result_that_passes():
+    d = decide(v(ADAPTIVE, built(1, 0, handoff="I left the clock out."), s(2, RCOR, lane=1, handoff="Mine broke."), kind="open"))
+    assert isinstance(d, WorkOrder) and (d.parent_digest, d.other_than, d.wave, d.lane) == ("p1", "claude", 1, 0)
+    assert "point by point" in d.prompt and "I left the clock out." in d.handoff and "Mine broke." in d.handoff
+
+
+def test_the_checked_result_counts_if_it_still_passes():
+    first, check = built(1, 0), s(3, PASS, wave=1, parent="p1")
+    assert decide(v(ADAPTIVE, first, check, kind="open")) == Freeze("p3")
+    assert decide(v(ADAPTIVE, first, s(3, RCOR, wave=1, parent="p1"), kind="open")) == Freeze("p1")
+    assert decide(v(ADAPTIVE, first, s(3, None, wave=1, parent="p1", patch=False), kind="open")) == Freeze("p1")
+    assert decide(v(ADAPTIVE, first, kind="open", running=[working(0, wave=1, parent="p1")])) == Wait()
+
+
+def test_a_lost_check_is_tried_once_more():
+    first, lost = built(1, 0), s(3, None, wave=1, parent="p1", patch=False, lost=True)
+    d = decide(v(ADAPTIVE, first, lost, kind="open"))
+    assert isinstance(d, WorkOrder) and d.parent_digest == "p1"
+    assert decide(v(ADAPTIVE, first, lost, replace(lost, wave=2), kind="open")) == Freeze("p1")
+
+
+def test_nobody_waits_forever_for_a_slow_builder():
+    def d(minutes, seconds=100.0):
+        return decide(v(ADAPTIVE, built(1, 0, seconds), kind="open", running=[working(1, minutes)]))
+    assert d(4) == Wait() and isinstance(d(6), WorkOrder)
+    assert d(6, seconds=300) == Wait() and isinstance(d(16, seconds=300), WorkOrder)      # three times as long
+
+
+def test_without_time_or_money_for_a_check_the_result_is_kept():
+    for kw in ({"committed_micros": 5 * USD}, {"deadline": NOW}, {"max_sessions": 1}):
+        assert decide(v(ADAPTIVE, built(1, 0), kind="open", **kw)) == Freeze("p1")
+
+
+def test_only_the_adaptive_swarm_on_open_tasks_checks():
+    assert decide(v(ADAPTIVE, built(1, 0))) == Freeze("p1")                 # hidden tests decide there
+    assert decide(v(INDEPENDENT, built(1, 0), kind="open")) == Freeze("p1")
+
+
+@settings(max_examples=200, deadline=None)
+@given(st.lists(OUTCOMES, min_size=1, max_size=12), st.integers(2, 10), st.integers(1, 3))
+def test_open_jobs_end_with_a_result_if_there_is_one(outcomes, max_sessions, slots):
+    x, live, n = v(ADAPTIVE, kind="open", max_sessions=max_sessions, deadline=NOW + timedelta(days=1)), [], 0
+    for _ in range(100):
+        d = decide(x)
+        if isinstance(d, (Freeze, Stop)):
+            break
+        if isinstance(d, WorkOrder) and len(live) < slots:
+            live.append(d)
+        else:
+            assert live, "waiting for nothing"
+            verdict, _, _, pick = outcomes[n % len(outcomes)]
+            o, n = live.pop(pick % len(live)), n + 1
+            none = verdict in ("lost", None)
+            x = replace(x, sessions=(*x.sessions, s(n, None if none else verdict, patch=not none, lost=verdict == "lost",
+                                                    lane=o.lane, wave=o.wave, parent=o.parent_digest)))
+        x = replace(x, running_attempts=len(live), running=tuple(
+            RunningSession(o.role, o.lane, o.wave, o.parent_digest, NOW) for o in live))
+        assert len(x.sessions) + len(live) <= max_sessions
+    else:
+        raise AssertionError("job never ended")
+    if any(q.screen_verdict == PASS for q in x.sessions):
+        assert isinstance(d, Freeze) and d.digest in {q.patch_digest for q in x.sessions if q.screen_verdict == PASS}

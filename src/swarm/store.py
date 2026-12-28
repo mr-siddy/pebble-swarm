@@ -226,7 +226,7 @@ def build_view(conn: psycopg.Connection, job_id: UUID, task: Task, now: datetime
             (job_id, list(FINISHED_ATTEMPT_STATES)),
         ).fetchall())
         running = conn.execute(
-            "SELECT t.role, t.lane, t.wave FROM attempts a JOIN tasks t ON t.id = a.task_id "
+            "SELECT t.role, t.lane, t.wave, t.parent_digest, a.created_at FROM attempts a JOIN tasks t ON t.id = a.task_id "
             "WHERE a.job_id = %s AND t.kind = 'explore' AND a.state = 'running' ORDER BY a.created_at, a.id",
             (job_id,),
         ).fetchall()
@@ -247,7 +247,7 @@ def build_view(conn: psycopg.Connection, job_id: UUID, task: Task, now: datetime
             running_attempts=len(running),
             cancel_requested=job["cancel_requested_at"] is not None,
             strategy=job["strategy"],
-            running=tuple(RunningSession(r["role"], r["lane"], r["wave"]) for r in running),
+            running=tuple(RunningSession(r["role"], r["lane"], r["wave"], r["parent_digest"], r["created_at"]) for r in running),
         )
 
 
@@ -284,6 +284,7 @@ def _session(conn: psycopg.Connection, job_id: UUID, a: dict, objects: Objects |
         lane=a["lane"],
         wave=a["wave"],
         source=a["source"],
+        duration_s=float(result.get("duration_s") or 0),
     )
 
 

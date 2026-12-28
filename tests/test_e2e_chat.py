@@ -53,3 +53,25 @@ def test_a_conversation(swarmd, fake_stack, tmp_path):  # noqa: F811
     assert (s["outcome"], s["reason"]) == ("no_candidate", "answered") and len(s["sessions"]) == 1
     assert http.get(f"/jobs/{job}/detail").json()["attempts"][0]["summary"] == "It prints hi."
     assert len(http.get(f"/chats/{cid}").json()["messages"]) == 3
+
+
+def test_every_kind_of_agent_works_and_another_one_checks(swarmd, fake_stack, tmp_path):  # noqa: F811
+    """Two Claude sources and a Codex one that was connected last. The fake model only knows Claude's tools: what
+    Codex is told to run fails, so as a builder it makes nothing, and as the checker it leaves the result alone."""
+    swarmd.start()
+    http = httpx.Client(base_url=swarmd.api, headers=swarmd.headers, timeout=30)
+    for agent, name in (("claude", "one"), ("claude", "two"), ("codex", "last")):
+        r = http.post("/sources", json={"kind": "api", "agent": agent, "name": name})
+        assert r.status_code == 200, r.text
+    fake_stack.script(turns=[
+        {"tool_calls": [{"name": "Bash", "input": {"command": "sleep 3; echo 'x = 1' > made.py", "description": "Write it"}}],
+         "input_tokens": 900, "output_tokens": 100}, {"text": "It is there.", "input_tokens": 600, "output_tokens": 20}])
+    r = http.post("/chats", json={"id": str(uuid4()), "text": "Make made.py", "strategy": "adaptive_swarm", "cap_usd": "10"})
+    job = r.json()["job_id"]
+    assert swarmd.wait_closed(job, 240)["outcome"] == "accepted", swarmd.dump(job)
+    job_checks(swarmd.database_url, job, swarmd.home)
+    d = http.get(f"/jobs/{job}/detail").json()
+    a, b, check = [x for x in d["attempts"] if x["kind"] == "explore"]
+    assert [x["source"] for x in (a, b, check)] == ["one", "last", "last"]
+    assert all(x["state"] == "succeeded" for x in (a, b, check))              # nobody was stopped
+    assert a["patch_digest"] and check["parent_digest"] == a["patch_digest"] == d["frozen_digest"] == check["patch_digest"]

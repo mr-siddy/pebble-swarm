@@ -81,13 +81,15 @@ pebble-swarm
 
 This opens the terminal app, and starts the background service if it is not running. Type `/login` to sign in to Claude Code or Codex, then type what you want done. You see each agent's steps while it works.
 
-Agents work on a copy of the folder, without files that look like secrets. Your own files change only when you type `/apply`; `/diff` shows the changes first. `/` lists every command, shift+tab chooses how the agents work together, and esc stops the swarm. Closing the app does not stop a swarm; `/resume` brings it back.
+Agents work on a copy of the folder, without files that look like secrets. A result that passes its tests is put into your folder, but never over something you changed in the meantime. `/undo` takes it out again and `/diff` shows it. If you would rather decide each time, type `/apply ask` once; then your files change only when you type `/apply`.
+
+`/` lists every command, shift+tab chooses how the agents work together, and esc stops the swarm. Closing the app does not stop a swarm; `/resume` brings it back.
 
 Tab goes through three views:
 
 - **Chat**: say what to do, and read the result.
 - **Agents**: your swarms, the agents of one, and each step of their work, live. Enter opens an agent: its task, all its steps, its answer and its changes.
-- **Graph**: swarms and agents as a living graph. The arrows choose, enter goes inside a swarm and then to an agent, `+` and `-` zoom. A dot is a file or a command.
+- **Graph**: everything as a tree that grows from left to right: your swarms, their agents, the agents that went on from another one's changes, and what each one did. The arrows move, space opens and closes a box, `+` and `-` open and close whole levels, and enter on an agent shows all of its work.
 
 `/agents` and `/graph` open them too, and `/logins` lists your logins.
 
@@ -147,9 +149,9 @@ Without `--source`, a job may use everything you have connected, also what costs
 | Strategy | What happens |
 | - | - |
 | `restarted_solo` | the default |
-| `independent_branches` | up to four agents, each on its own; the best result wins |
+| `independent_branches` | up to four agents, each on its own; the first result that passes wins, else the best one |
 | `planning_team` | up to four agents write plans, then one builds from them |
-| `adaptive_swarm` | rounds of two agents that share all results |
+| `adaptive_swarm` | rounds of two agents that share all results. In Chat and the terminal app, both finish; then another agent, of the other kind if you connected Claude and Codex, checks the best result against your request and completes it |
 
 How many agents run at once depends on your computer: another one starts when Docker has free memory for it and the processors are not busy. To set an upper limit, stop the app and start it with, for example, `SWARM_MAX_PARALLEL_SESSIONS=2 pebble-swarm start`. When one of your logins is busy, a free one takes its turn; work meant for a plan never moves to something that may cost money. A local model serves one at a time.
 

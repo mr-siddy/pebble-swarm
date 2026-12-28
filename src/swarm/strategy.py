@@ -202,6 +202,7 @@ How to work:
 - If the request is a question, answer it in your final message and leave the files alone. Otherwise put the result in files: only files are kept.
 - You may add tests, and change existing ones where the request calls for it. Your result is rejected if it runs fewer tests than the project does now, or if a test fails that passes now.
 - It is checked in a container with Python 3.12, git and pytest, no network and no other packages. Tests you add must run there.
+- The person gets the files you changed, put into their own folder. They never see HANDOFF.md, git commits or paths like /work/repo: do not mention them.
 - Your final message is shown to the person who asked: say in a few plain sentences what you made, how to use it, and anything that does not work.
 """
 

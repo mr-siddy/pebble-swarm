@@ -16,6 +16,7 @@ import hashlib
 import ipaddress
 import re
 from dataclasses import asdict, dataclass, replace
+from itertools import zip_longest
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
 
@@ -326,15 +327,30 @@ def uses_login_volume(source: JobSource) -> bool:
     return source.subscription and source.supplier.startswith(SUBSCRIPTION_PREFIX)
 
 
-def choose(sources: list[JobSource], role: str, turn: int, blocked: set[str],
-           running: Mapping[str, int]) -> JobSource | None:
+def mixed(sources: list[JobSource]) -> list[JobSource]:
+    """In turn one of each kind of agent, so that two Claude logins do not keep a Codex one waiting."""
+    kinds: dict[str, list[JobSource]] = {}
+    for s in sources:
+        kinds.setdefault(s.agent, []).append(s)
+    return [s for row in zip_longest(*kinds.values()) for s in row if s is not None]
+
+
+def choose(sources: list[JobSource], role: str, turn: int, blocked: set[str], running: Mapping[str, int],
+           other_than: str | None = None) -> JobSource | None:
     """The source for the next session, or None to wait. `turn` (lane + wave) rotates over the
     sources allowed for `role`; blocked ones are passed over.
     A busy one's turn goes to the one with the most room, but never from a plan to something that may cost
     money: then it is waited for.
     A blocked subscription's turn never goes to another login of the same CLI: that would get round the
-    provider's limit. The other login still has its own turns."""
-    allowed = [s for s in sources if role in s.roles]
+    provider's limit. The other login still has its own turns.
+    `other_than`: the source whose work is to be checked. Another kind of agent does it if one is free, but not
+    one that may cost money when the maker's did not."""
+    maker = next((s for s in sources if s.name == other_than), None)
+    if maker is not None:
+        others = [s for s in sources if s.agent != maker.agent and (s.subscription or s.kind == maker.kind)]
+        if other := choose(others, role, turn, blocked, running):
+            return other
+    allowed = mixed([s for s in sources if role in s.roles])
     limited: set[str] = set()
     for i in range(len(allowed)):
         s = allowed[(turn + i) % len(allowed)]

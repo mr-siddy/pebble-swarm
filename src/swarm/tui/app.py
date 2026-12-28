@@ -3,6 +3,7 @@ agents show below it while they work."""
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import webbrowser
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from textual.widgets.option_list import Option
 from swarm import cli, service
 from swarm.install import InstallError
 from swarm.tui import feed, logo, patches
+from swarm.tui.kept import Kept
 from swarm.tui.client import ApiError, Client
 from swarm.tui.theme import AMBER, CSS, GREEN, MODE, MUTED, PROMPT, RED, UNDER
 from swarm.tui.views import VIEWS, Agents, Bar, DiffScreen, Graph
@@ -31,24 +33,29 @@ from swarm.tui.views import VIEWS, Agents, Bar, DiffScreen, Graph
 POLL_S, TICK_S = 1.0, 0.12
 
 # how the agents work together: shift+tab goes to the next one
-MODES = (("adaptive_swarm", "adaptive swarm", "small waves; each builds on the best result so far"),
-         ("independent_branches", "independent branches", "every agent tries alone; the best result wins"),
+MODES = (("adaptive_swarm", "adaptive swarm", "two agents build side by side, then another one checks and finishes the best result"),
+         ("independent_branches", "independent branches", "every agent tries alone; the first result that passes wins"),
          ("planning_team", "planning team", "several plan, then one builds"),
          ("restarted_solo", "one at a time", "one agent; a fresh one takes over if needed"))
 
 COMMANDS = {"login": "sign in with another Claude or Codex account",
             "agents": "every swarm, its agents and their work, live (tab)",
-            "graph": "swarms and agents as a living graph (tab, tab)",
+            "graph": "swarms, agents and their work as a tree (tab, tab)",
             "logins": "the logins and models your swarm can use",
             "use": "choose which of them work: /use claude work, or /use all",
             "mode": "how the agents work together (shift+tab)",
-            "diff": "show what the swarm changed", "apply": "put the changes in your folder",
+            "diff": "show what the swarm changed",
+            "apply": "put results in your folder; /apply ask waits for this each time, /apply auto does not",
+            "undo": "take the last result out of your folder again",
             "stop": "stop the working swarm (esc)", "new": "start over with the folder as it is now",
             "resume": "go on with an earlier conversation", "web": "open the web app in the browser",
             "help": "commands and keys", "quit": "leave; a working swarm goes on"}
 KEYS = (("enter", "send"), ("ctrl+j", "new line"), ("tab", "chat, agents, graph"), ("shift+tab", "how the agents work together"),
         ("ctrl+o", "show every step"), ("esc", "stop the swarm"), ("↑ ↓", "earlier messages"),
         ("ctrl+c", "clear, then leave"))
+# `pebble-swarm connect codex --name work`, meant for the shell
+NOT_HERE = re.compile(r"!?\s*(?:uv run )?pebble-swarm(?:\s+connect\s+(claude|codex)(?:\s+--name[ =](\S+))?|"
+                      r"\s+(?:connect|disconnect|sources|start|stop|setup|doctor|submit|status|cancel|result|ui)(?:\s+\S+){0,4})?\s*")
 LOGINS = {"claude": "Claude Code", "codex": "Codex"}
 
 
@@ -62,6 +69,7 @@ class Turn:
     patch: bytes | None = None
     files: list[tuple[str, int, int]] = field(default_factory=list)
     applied: bool = False
+    problem: str = ""                   # why it could not be put in the folder
 
     @property
     def working(self) -> bool:
@@ -128,6 +136,7 @@ class SwarmApp(App[None]):
         super().__init__(ansi_color=True)
         self.home, self.folder, self.client, self.own_service = home, folder, client or Client(), own_service
         self.whole_disk = Path.home().is_relative_to(folder)      # never copied for the agents
+        self.kept = Kept(home)
         self.chat, self.started = str(uuid4()), False
         self.turns: list[Turn] = []
         self.queue: list[str] = []
@@ -138,6 +147,7 @@ class SwarmApp(App[None]):
         self.note, self.leaving_at = "", 0.0
         self.world: dict | None = None      # what the other views show: GET /world, and swarms in full
         self.details: dict[str, dict] = {}
+        self.opened: dict[str, bool] = {}   # what the person opened or closed in the graph
         self.job: str | None = None         # the swarm and the agent chosen there
         self.agent: str | None = None
         self.menu_for: str | None = None    # what the open menu chooses: a command, or its argument
@@ -172,7 +182,8 @@ class SwarmApp(App[None]):
         about = Text.assemble(("Pebble Swarm", "bold"), (f" v{metadata.version('pebble-swarm')}", MUTED), "\n",
                               (feed.clean(who, 200), MUTED), "\n", (feed.clean(where, 300), MUTED), "\n\n",
                               ("Starts with an empty project. Open it inside a folder to work on that." if self.whole_disk else
-                               "Agents work on a copy. Your files change only when you type /apply.", MUTED))
+                               "Agents work on a copy. Your files change only when you type /apply." if self.kept.ask else
+                               "Agents work on a copy. Results that pass go into this folder; /undo takes them back.", MUTED))
         grid = Table.grid(padding=(0, 2))
         grid.add_column(no_wrap=True, width=logo.WIDTH)
         grid.add_column(vertical="middle")
@@ -220,12 +231,12 @@ class SwarmApp(App[None]):
 
     # ---------------------------------------------------------------- the views: chat, agents, graph
 
-    def show(self, view: str, inside: str | None = None) -> None:
+    def show(self, view: str, job: str | None = None) -> None:
         """Go to a view; the chat is always underneath."""
         while len(self.screen_stack) > 1:
             self.pop_screen()
         if view != "chat":
-            self.push_screen(Agents() if view == "agents" else Graph(inside))
+            self.push_screen(Agents() if view == "agents" else Graph(job))
 
     def action_turn(self, by: int) -> None:
         self.turn(by)
@@ -263,7 +274,19 @@ class SwarmApp(App[None]):
         self.draw_head()
         if not self.sources:
             self.say("Connect your first agent: type /login")
+        await self.tell_waiting()
         await self.send_next()
+
+    async def tell_waiting(self) -> None:
+        """A result that was ready after the window was closed, or that nobody took, is easily missed."""
+        if self.whole_disk or self.started:
+            return
+        chats = [c for c in (await self.client.get("/chats"))["chats"] if c["folder"] == str(self.folder.resolve())]
+        if chats and chats[0].get("working"):
+            self.say(f"A swarm is still working here: {feed.clean(chats[0]['title'], 80)}. /resume shows it.", AMBER)
+        elif chats and chats[0].get("outcome") in feed.KEPT and chats[0].get("job_id") not in self.kept.applied():
+            self.say(f"The last result here may not be in this folder yet: {feed.clean(chats[0]['title'], 80)}. "
+                     "/resume shows it, then /apply puts it here.", AMBER)
 
     async def start_service(self, view: Static) -> None:
         if await asyncio.to_thread(service.outdated, self.home):        # upgraded while it was running
@@ -301,6 +324,11 @@ class SwarmApp(App[None]):
         self.add(Text.assemble((f"{PROMPT} ", MUTED), feed.clean(event.text)), "mine")
         if event.text.startswith("/") and event.text[1:].split(None, 1)[:1] and "/" not in event.text[1:].split(None, 1)[0]:
             await self.command(*event.text[1:].split(None, 1))
+            return
+        if hint := NOT_HERE.fullmatch(event.text):
+            agent, name = hint[1], hint[2]
+            self.say("That is a command for a normal terminal, so it was not given to the swarm. "
+                     + (f"Here, type /login {agent}{' ' + name if name else ''}" if agent else "Here, type / to see what there is."), AMBER)
             return
         self.queue.append(event.text)
         if not self.ready and not self.starting():
@@ -343,6 +371,8 @@ class SwarmApp(App[None]):
             if turn := self.working():
                 try:
                     await self.refresh_turn(turn)
+                    if not turn.working:
+                        await self.put_in_folder(turn)
                     if self.note == "Reconnecting":
                         self.note = ""
                 except ApiError:
@@ -360,10 +390,40 @@ class SwarmApp(App[None]):
         turn.detail = d
         self.draw(turn)
 
+    async def put_in_folder(self, turn: Turn) -> None:
+        """A result that passed goes into the folder, unless the user wants to be asked. One whose tests fail,
+        or that needs an earlier result they do not have, waits for /apply."""
+        before = [t for t in self.turns[:self.turns.index(turn)] if t.patch and not t.applied]
+        if not turn.patch or turn.detail.get("outcome") != "accepted" or self.whole_disk or before or self.kept.ask:
+            return
+        if patches.makes_links(turn.patch):
+            turn.problem = "it creates links to other places. Look at /diff first"
+        else:
+            await self.put([turn])
+        self.draw(turn)
+
+    async def put(self, turns: list[Turn]) -> bool:
+        try:
+            await asyncio.to_thread(patches.apply, self.folder, [t.patch or b"" for t in turns])
+        except (patches.ApplyError, OSError) as e:
+            turns[-1].problem = f"{feed.clean(e, 300)}. Your files are not as they were when this conversation began"
+            return False
+        for t in turns:
+            t.applied, t.problem = True, ""
+        self.remember(turns, True)
+        return True
+
+    def remember(self, turns: list[Turn], applied: bool) -> None:
+        try:
+            self.kept.mark([t.job for t in turns], applied)
+        except OSError as e:
+            self.say(f"Pebble Swarm could not note this for the next time: {e.strerror}", AMBER)
+
     def draw(self, turn: Turn) -> None:
         box = self.query_one("#feed", VerticalScroll)
         low = box.scroll_offset.y >= box.max_scroll_y - 1       # a reader who scrolled up stays there
-        turn.view.update(feed.swarm(turn.detail, tick=self.tick, everything=self.everything, files=turn.files, applied=turn.applied))
+        turn.view.update(feed.swarm(turn.detail, tick=self.tick, everything=self.everything, files=turn.files, applied=turn.applied,
+                                    problem=turn.problem))
         if low:
             self.call_after_refresh(self.bottom)
 
@@ -570,24 +630,43 @@ class SwarmApp(App[None]):
         else:
             self.push_screen(DiffScreen(turn.patch))
 
-    async def do_apply(self, _: str) -> None:
+    async def do_apply(self, rest: str) -> None:
+        if rest in ("ask", "auto"):
+            self.kept.ask = rest == "ask"
+            self.say("Results wait until you type /apply" if self.kept.ask else "Results that pass go into your folder by themselves")
+            self.draw_head()
+            return
+        if rest:
+            self.say("Type /apply, /apply ask or /apply auto", RED)
+            return
         todo = [t for t in self.turns if t.patch and not t.applied]
         if self.whole_disk:
             self.say("This conversation has no folder. /web lets you download the project.", AMBER)
         elif not todo:
             self.say("There is nothing new to apply")
         else:
-            try:
-                await asyncio.to_thread(patches.apply, self.folder, [t.patch or b"" for t in todo])
-            except (patches.ApplyError, OSError) as e:
-                self.say(f"Nothing was changed: {e}. Your files are probably not as they were when this conversation "
-                         "began. /new starts from them as they are now.", RED)
+            if not await self.put(todo):
+                self.say(f"Nothing was changed: {todo[-1].problem}. /new starts from them as they are now.", RED)
                 return
             for t in todo:
-                t.applied = True
                 self.draw(t)
             names = sorted({f[0] for t in todo for f in t.files})
             self.say(f"Changed in your folder: {', '.join(names)}", GREEN)
+
+    async def do_undo(self, _: str) -> None:
+        turn = next((t for t in reversed(self.turns) if t.patch and t.applied), None)
+        if turn is None:
+            self.say("No result of this conversation is in your folder")
+            return
+        try:
+            await asyncio.to_thread(patches.undo, self.folder, turn.patch or b"")
+        except (patches.ApplyError, OSError) as e:
+            self.say(f"Nothing was changed: {feed.clean(e, 300)}. These files were changed after the swarm's result came", RED)
+            return
+        turn.applied = False
+        self.remember([turn], False)
+        self.draw(turn)
+        self.say("Your folder is as it was before that result. /apply puts it back.")
 
     async def do_stop(self, _: str) -> None:
         self.queue.clear()
@@ -628,7 +707,7 @@ class SwarmApp(App[None]):
             self.forget(found["id"], started=True)
             for m in messages:
                 self.add(Text.assemble((f"{PROMPT} ", MUTED), feed.clean(m["text"])), "mine")
-                turn = Turn(m["text"], m["job_id"], self.add(Text("Loading", MUTED)))
+                turn = Turn(m["text"], m["job_id"], self.add(Text("Loading", MUTED)), applied=m["job_id"] in self.kept.applied())
                 self.turns.append(turn)
                 await self.refresh_turn(turn)
 
@@ -647,4 +726,4 @@ def run(home: Path, folder: Path) -> None:
     app = SwarmApp(home, folder, own_service="SWARM_API_URL" not in os.environ)
     app.run()
     if app.working():
-        typer.echo("The swarm goes on. Open pebble-swarm here again and type /resume to see it.")
+        typer.echo("The swarm goes on. Open pebble-swarm here again and type /resume to see it and get its files.")

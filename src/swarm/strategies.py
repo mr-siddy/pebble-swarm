@@ -13,11 +13,14 @@ spend the budget:
   adaptive_swarm        waves of WAVE sessions that share all evidence. Lane 0 continues from the
                         best tested patch (the runner-up after a wave without gain); lane 1 always
                         starts from the base with a new approach. Stops after STALLED_WAVES waves
-                        without gain.
+                        without gain. An open task has no hidden tests, so there the first patch
+                        that passes does not win at once: the wave ends (nobody waits long for a slow
+                        agent), then one more session, of another kind of agent if there is one, starts
+                        from the best patch, checks it against the request and finishes it.
 
 Shared rules, first match wins: cancel requested -> Stop; baseline missing or broken -> Wait; a
 candidate passes the screen -> Freeze it (the target is met: the runner stops the job's other
-sessions); an open task was answered without changing a file -> Stop("answered"); start another session if the strategy wants one and sessions, money and time allow;
+sessions; for adaptive_swarm on an open task, see above); an open task was answered without changing a file -> Stop("answered"); start another session if the strategy wants one and sessions, money and time allow;
 sessions still running -> Wait; otherwise Freeze the best candidate, or Stop("no_candidate").
 
 `decide` returns one session at a time; the runner calls it again after each start, so sessions
@@ -47,6 +50,9 @@ PLANNING_PERCENT = 40            # of the budget above the grading reserve, for 
 PLAN_MAX_BYTES = 2_500           # of each plan, in the implementer's handoff
 WAVE = 2
 STALLED_WAVES = 2
+CHECKS = 2                       # tries at checking an open task's result; only a lost one is repeated
+PATIENCE_S = 300                 # how long a slow agent may take when another's result passed already, or ...
+PATIENCE = 3                     # ... this many times as long as that one took
 
 START_BASE = "It is at the original (base) commit: no earlier result is applied."
 
@@ -91,6 +97,11 @@ WAVE_ASSIGNMENTS = {
                  "the best one. Improve or repair it, using the evidence in HANDOFF.md.",
     "restart": "No result has passed the correctness checks yet. Use what HANDOFF.md says about the failures, "
                "and do not repeat them.",
+    "check": "Other agents built the result you are starting from, and it passes its tests. Those tests were written by "
+             "the same agent, so they prove little. Go through the request point by point: run the result and check that "
+             "each part is there and works. Add what is missing, repair what is wrong, and leave alone what is right. The "
+             "other agents' notes are in HANDOFF.md. The person sees only your final message, not theirs: describe the "
+             "whole result, not only what you changed.",
     "new": "Try an approach that none of the earlier sessions in HANDOFF.md has tried.",
 }
 
@@ -125,6 +136,8 @@ def decide(view: JobView, *, grade_margin_s: int = GRADE_MARGIN_S,
         return Wait()
     best = best_candidate(view)
     if best is not None and best.screen_verdict == "pass":
+        if view.kind == "open" and view.strategy == ADAPTIVE:
+            return _checked(view, best, grade_margin_s, min_hold_micros)
         return Freeze(best.patch_digest)
     if view.strategy == PLANNING:
         return _planning(view, grade_margin_s, min_hold_micros)
@@ -244,6 +257,30 @@ def _adaptive(view: JobView, margin: int, min_hold: int) -> WorkOrder | None:
                                      else START_BASE),
         handoff=strategy.build_handoff(view, from_base=start is None, start=start, notes_from=recent),
         hold_micros=hold, lane=lane, wave=wave)
+
+
+def _checked(view: JobView, best: SessionRecord, margin: int, min_hold: int) -> Decision:
+    """`best` passes. Let the others finish, have it checked, and take what the check made of it.
+    Only a check starts from a patch that passes, so that is how one is recognised."""
+    passed = {s.patch_digest for s in view.sessions if s.screen_verdict == "pass" and not s.lost}
+    checks = [s for s in view.sessions if s.parent_digest in passed]
+    if any(r.parent_digest in passed for r in view.running):
+        return Wait()
+    if done := [s for s in checks if not s.lost]:
+        good = [s for s in done if s.screen_verdict == "pass" and s.patch_digest]
+        return Freeze((good[-1] if good else best).patch_digest)
+    patience = max(PATIENCE_S, PATIENCE * min(s.duration_s for s in view.sessions if s.patch_digest in passed))
+    if len(checks) < CHECKS and any(r.started_at is None or (view.now - r.started_at).total_seconds() < patience
+                                    for r in view.running):
+        return Wait()
+    hold = next_hold(view, min_hold_micros=min_hold)
+    if len(checks) >= CHECKS or hold == 0 or deadline_guard(view, margin):
+        return Freeze(best.patch_digest)
+    return WorkOrder(
+        parent_digest=best.patch_digest,
+        prompt=strategy.build_prompt(view, assignment=WAVE_ASSIGNMENTS["check"], start="An earlier result is already applied."),
+        handoff=strategy.build_handoff(view, start=best, notes_from=list(view.sessions)),
+        hold_micros=hold, wave=max(x.wave for x in (*view.sessions, *view.running)) + 1, other_than=best.source)
 
 
 def _wave_start(view: JobView, wave: int, lane: int) -> tuple[SessionRecord | None, str]:

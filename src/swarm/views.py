@@ -28,6 +28,7 @@ class SessionRecord:
     lane: int = 0                    # branch / planner / position in the wave
     wave: int = 0                    # adaptive_swarm: which wave
     source: str | None = None        # the connected source it ran on (swarm.sources)
+    duration_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,8 @@ class RunningSession:
     role: str = "work"
     lane: int = 0
     wave: int = 0
+    parent_digest: str | None = None
+    started_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,7 @@ class WorkOrder:
     lane: int = 0
     wave: int = 0
     session_timeout_s: int | None = None       # None = the job's session timeout
+    other_than: str | None = None    # a source whose work this checks: another kind of agent is better
 
 
 @dataclass(frozen=True)

@@ -19,6 +19,13 @@ FAILED = {"no_candidate": "No usable result came of it", "rejected": "The result
           "cancelled": "Stopped", "baseline_failed": "The project could not be prepared"}
 
 
+# why an agent did not get to its end: words, and whether something went wrong
+ENDS = {"superseded": ("not needed: another result was ready", False), "cancelled": ("stopped with the swarm", False),
+        "settle": ("stopped with the swarm", False), "usage_limit": ("its login reached its limit", True),
+        "login_expired": ("its login needs a new sign-in: /login", True), "session_error": ("its container failed", True),
+        "recovered": ("lost when Pebble Swarm restarted", True), "untracked": ("lost when Pebble Swarm restarted", True)}
+
+
 def clean(text: object, limit: int = 20_000) -> str:
     return "".join(c for c in str(text or "")[:limit] if c.isprintable() or c in "\n\t")
 
@@ -52,10 +59,45 @@ def standing(j: dict) -> tuple[str, str, str]:
             "cancelled": ("■", MUTED, "stopped")}.get(j.get("outcome") or "", ("✗", RED, "no result"))
 
 
+def doing(s: dict) -> tuple[str, str, str]:
+    """How a swarm of GET /world is doing: when no agent of it works, its result is being checked."""
+    mark, colour, words = standing(s)
+    idle = s["state"] != "closed" and s["agents"] and not any(a["state"] == "running" for a in s["agents"])
+    return mark, colour, "checking the result" if idle else words
+
+
+def ago(iso: str | None, now: str | None) -> str:
+    then, today = when(iso), when(now) or datetime.now().astimezone()
+    if then is None:
+        return ""
+    s = (today - then).total_seconds()
+    return "just now" if s < 60 else f"{int(s // 60)}m ago" if s < 3600 else f"{int(s // 3600)}h ago" if s < 86400 else f"{int(s // 86400)}d ago"
+
+
+def age(s: dict, now: str) -> str:
+    """How long a swarm of GET /world has been working, or how long ago it ended."""
+    start, end = when(s["created_at"]), when(now)
+    if s["state"] != "closed" and start and end:
+        return took((end - start).total_seconds())
+    return ago(s.get("closed_at") or s["created_at"], now)
+
+
 def built_on(d: dict, a: dict) -> dict | None:
     """The agent whose patch this one started from."""
     digest = a.get("parent_digest")
     return next((b for b in agents(d) if digest and b is not a and b["patch_digest"] == digest), None)
+
+
+def checks(d: dict, a: dict) -> dict | None:
+    """The agent whose passing result this one looks over: only then does one start from a patch that passes."""
+    passed = {e["digest"] for e in d.get("evidence", []) if e["stage"] == "screen" and e["verdict"] == "pass"}
+    return built_on(d, a) if a.get("parent_digest") in passed else None
+
+
+def cut_short(d: dict, a: dict) -> tuple[str, str]:
+    """Why an agent was stopped, in words and a colour."""
+    words, wrong = ENDS.get(a.get("lost_reason") or a.get("ended_by") or "", ("stopped", d.get("outcome") != "cancelled"))
+    return words, RED if wrong else MUTED
 
 
 def verdict(d: dict, a: dict) -> tuple[str, str]:
@@ -63,13 +105,13 @@ def verdict(d: dict, a: dict) -> tuple[str, str]:
     if a["state"] == "running":
         return "working", GREEN
     if a["state"] == "lost":
-        return "stopped", RED
+        return cut_short(d, a)
     if not a["patch_digest"]:
         return "finished, no changes", MUTED
-    checks = [e["verdict"] for e in d.get("evidence", []) if e["stage"] == "screen" and e["digest"] == a["patch_digest"]]
-    if not checks:
+    said = [e["verdict"] for e in d.get("evidence", []) if e["stage"] == "screen" and e["digest"] == a["patch_digest"]]
+    if not said:
         return "its changes are not checked yet", AMBER
-    return ("its changes passed", TEAL) if checks[-1] == "pass" else ("its changes did not pass", RED)
+    return ("its changes passed", TEAL) if said[-1] == "pass" else ("its changes did not pass", RED)
 
 
 def program(d: dict, a: dict) -> str:
@@ -105,18 +147,20 @@ def step(s: dict) -> Text:
     return out
 
 
-def _agent(a: dict, nth: int, programs: dict[str, str], now: datetime, tick: int, everything: bool) -> list[Text]:
+def _agent(d: dict, a: dict, nth: int, programs: dict[str, str], now: datetime, tick: int, everything: bool) -> list[Text]:
     working, lost = a["state"] == "running", a["state"] == "lost"
     colour, steps = agent_colour(nth), a.get("steps") or []
     start, end = when(a["started_at"]), when(a["ended_at"])
-    what = [programs.get(a["source"] or "", ""), clean(a["source"], 60), "planning" if a["role"] == "plan" else ""]
+    what = [programs.get(a["source"] or "", ""), clean(a["source"], 60), "planning" if a["role"] == "plan" else "",
+            f"checks {clean(by.get('name'), 40)}'s result" if (by := checks(d, a)) else ""]
     if start:
         what.append(took(((end or now) - start).total_seconds()))
     head = Text.assemble((SPINNER[tick % len(SPINNER)] if working else DOT, colour), " ",
                          (clean(a.get("name") or "Agent", 40), f"bold {colour}"),
                          ("  " + " · ".join(x for x in what if x), MUTED))
     if lost:
-        head.append("  stopped", RED)
+        words, tone = cut_short(d, a)
+        head.append(f"  {words}", tone)
     out = [head]
     if everything or working:
         shown = steps if everything else steps[-STEPS:]
@@ -157,13 +201,13 @@ def answer(d: dict) -> str:
 
 
 def swarm(d: dict, *, tick: int = 0, everything: bool = False,
-          files: list[tuple[str, int, int]] | None = None, applied: bool = False) -> Group:
+          files: list[tuple[str, int, int]] | None = None, applied: bool = False, problem: str = "") -> Group:
     """One message's swarm, from its first agent to its result."""
     now, closed = when(d.get("now")) or datetime.now().astimezone(), d.get("state") == "closed"
     programs = {s["name"]: PROGRAMS.get(s["agent"], s["agent"]) for s in d.get("sources", [])}
     team, out = agents(d), []
     for i, a in enumerate(team):
-        out += _agent(a, i, programs, now, tick, everything)
+        out += _agent(d, a, i, programs, now, tick, everything)
     if not closed:
         blocked = [clean(s["name"], 60) for s in d.get("sources", []) if s.get("blocked")]
         running = [a for a in team if a["state"] == "running"]
@@ -193,8 +237,11 @@ def swarm(d: dict, *, tick: int = 0, everything: bool = False,
         for name, plus, minus in files or []:
             out.append(_under(Text.assemble(clean(name, 300), (f"  +{plus}", GREEN), (f" −{minus}", RED))))
         if files:
-            out.append(Text("  Applied to your folder" if applied else "  /diff shows the changes · /apply puts them in your folder",
-                            GREEN if applied else MUTED))
+            if problem:
+                out.append(Text(f"  Not in your folder: {problem}", RED))
+            out.append(Text("  These files are in your folder now · /undo takes them back" if applied else
+                            "  These files are not in your folder yet · /apply puts them there · /diff shows them",
+                            GREEN if applied else AMBER))
     else:
         reason = clean(d.get("reason"), 200).replace("_", " ")
         words = FAILED.get(d.get("outcome") or "", "It did not finish")

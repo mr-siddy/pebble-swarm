@@ -92,3 +92,16 @@ def test_steps_are_stored_once_with_their_times(db, now, seed_job, seed_attempt)
     assert (cat["started_at"], cat["ended_at"]) == (now.isoformat(), (now + timedelta(seconds=5)).isoformat())
     assert activity.of_attempts(db, []) == {}
     assert len(activity.of_attempts(db, [attempt], limit=2)[attempt]) == 2
+
+
+def test_a_command_is_shown_without_the_files_it_writes():
+    def shown(command):
+        line = {"type": "item.started", "item": {"id": "1", "type": "command_execution", "command": command}}
+        (step,) = Reader("codex").feed(json.dumps(line).encode() + b"\n")
+        return step.kind, step.text
+    write = "cd /work/repo && cat > app.py <<'E'\nimport pytest  # pytest\nE\ncat > b.py <<E\nx\nE\npython app.py"
+    assert shown(write) == ("run", "cat > app.py; cat > b.py; python app.py")
+    assert shown("cd /work/repo\npytest -q") == ("test", "pytest -q")
+    assert shown("cat > app.py <<'E'\nnever closed") == ("run", "cat > app.py")
+    assert shown("cd /work/repo") == ("run", "cd /work/repo") and shown("ls -a") == ("run", "ls -a")
+    assert shown("cd /work/repository && ls") == ("run", "cd /work/repository && ls")

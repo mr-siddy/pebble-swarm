@@ -52,6 +52,6 @@ Agents, Graph, Panel {{ background: ansi_default; }}
 Panel VerticalScroll {{ height: 1fr; padding: 1 2; background: ansi_default; }}
 Panel VerticalScroll > Static {{ height: auto; background: ansi_default; }}
 Panel VerticalScroll > .chosen {{ background: #45423a; color: #f4efe2; }}
-#canvas {{ height: 1fr; background: ansi_default; }}
-#about {{ height: 2; padding: 0 2; background: ansi_default; }}
+#canvas {{ height: 1fr; margin-top: 1; background: ansi_default; }}
+#about {{ height: 3; padding: 0 2; border-top: solid {LINE}; background: ansi_default; }}
 """
