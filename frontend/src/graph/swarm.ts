@@ -1,4 +1,4 @@
-import { plain, resultAt, statusAt, whoName, type SwarmModel } from '../data/model';
+import { actName, doing, plain, resultAt, statusAt, whoName, type SwarmModel } from '../data/model';
 import { HUE, LANE_HUES, type Graph, type GraphLink, type GraphNode, type NodeState } from './model';
 
 /*
@@ -7,6 +7,7 @@ import { HUE, LANE_HUES, type Graph, type GraphLink, type GraphNode, type NodeSt
  */
 
 export const SERVICES = 'services';
+const DOTS = 40; // of one agent
 const half = 0.5; // events and attempts are stamped a moment apart
 
 /** The moments at which `read` gives something new. */
@@ -39,9 +40,9 @@ export function swarmGraph(m: SwarmModel): Graph {
   for (const a of m.agents) {
     nodes.push({
       id: a.id, label: whoName(m, a.id), r: 22 + 5 * Math.sqrt(said.get(a.id) ?? 0), about: a.role,
-      states: changes(clock, (t) => {
+      states: changes(a.acts?.length ? [...new Set([...clock, ...a.acts.map((x) => x.at)])].sort((x, y) => x - y) : clock, (t) => {
         const s = statusAt(m, a, t);
-        return s === 'absent' ? null : { at: t, group: a.lane, busy: s === 'active', hollow: s === 'fenced', says: s === 'active' ? 'Working' : s === 'fenced' ? 'Stopped' : 'Finished' };
+        return s === 'absent' ? null : { at: t, group: a.lane, busy: s === 'active', hollow: s === 'fenced', says: s === 'active' ? doing(a, t) ?? 'Working' : s === 'fenced' ? 'Stopped' : 'Finished' };
       }),
     });
     let at = a.startSec;
@@ -52,6 +53,11 @@ export function swarmGraph(m: SwarmModel): Graph {
         nodes.push({ id: `${a.id}/${i}`, label: x.k === 'model' ? 'Model call' : 'Test run', r: 5, dot: true, part: true, near: a.id, about: plain(x.label), states: [{ at, group: a.lane, says: whoName(m, a.id) }] });
       at += x.sec;
     });
+    // a dot for each file it touched and each command, however often it came back to it
+    const did = new Map<string, NonNullable<typeof a.acts>[number]>();
+    for (const x of a.acts ?? []) if (x.kind !== 'say' && !did.has(x.kind + x.text) && did.size < DOTS) did.set(x.kind + x.text, x);
+    for (const x of did.values())
+      nodes.push({ id: `${a.id}/step-${x.id}`, label: `${actName(x)} ${x.text}`, r: x.kind === 'edit' || x.kind === 'test' ? 7 : 4.5, dot: true, part: true, near: a.id, about: x.detail || undefined, states: [{ at: x.at, group: a.lane, hollow: x.ok === false, says: whoName(m, a.id) }] });
   }
   const known = new Set(nodes.map((n) => n.id));
   const links = new Map<string, GraphLink>();

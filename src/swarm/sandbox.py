@@ -19,8 +19,10 @@ import json
 import socket
 import tarfile
 import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 import docker
 import requests
@@ -43,6 +45,7 @@ ROOT_CAPS = ["SETUID", "SETGID", "KILL", "CHOWN", "FOWNER", "DAC_OVERRIDE"]
 NO_IPC_SYSCTLS = {"kernel.shmmax": "0", "kernel.shmall": "0", "kernel.shmmni": "0",
                   "kernel.msgmni": "0", "kernel.sem": "0 0 0 0", "fs.mqueue.queues_max": "0"}
 SHM_SIZE = "16m"
+CPU_SHARES, OOM_SCORE = 512, 500   # Docker's own values are 1024 and 0
 EXEC_EXIT_WAIT_S = 30  # how long to wait for Docker to report a finished exec's exit code
 _RUNNER = "\n\n".join((Path(__file__).with_name(n)).read_text() for n in ("junit.py", "runner_script.py"))
 
@@ -65,11 +68,12 @@ class SandboxSpec:
     network: str = "none"
     mounts: tuple[Mount, ...] = ()
     cpus: float = 2.0
-    memory: str = "2g"
+    memory: str | int = "2g"
     pids_limit: int = 512
     tmp_size: str = "512m"
-    work_size: str = "1g"
+    work_size: str | int = "1g"
     home_size: str = "64m"          # /home/runner tmpfs
+    background: bool = False        # lets everything else have the processors first
     home_exec: bool = False         # agent CLIs (codex) run helper binaries from their HOME
     env: dict[str, str] = field(default_factory=dict)
     labels: dict[str, str] = field(default_factory=dict)
@@ -121,18 +125,54 @@ def tar_bytes(files: dict[str, bytes], uid: int = RUNNER_UID, executable: frozen
     return buf.getvalue()
 
 
-def retag_tar(archive: bytes, uid: int) -> bytes:
-    """Rewrite ownership of every entry in a tar (e.g. a tree archive) to `uid`."""
-    out = io.BytesIO()
-    with tarfile.open(fileobj=io.BytesIO(archive)) as tin, \
-            tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tout:
-        for m in tin.getmembers():
-            _add(tout, m, tin.extractfile(m).read() if m.isfile() else None, uid)
-    return out.getvalue()
+def retagged(archive: bytes, uid: int, replace: dict[str, bytes] | None = None) -> Iterator[bytes | memoryview]:
+    """A tar (e.g. a tree archive) in pieces, with every entry owned by `uid`; the files in `replace` take the
+    place of those of the same name. The contents are not copied: an archive can be as large as a project."""
+    replace, whole = replace or {}, memoryview(archive)
+
+    def header(info: tarfile.TarInfo) -> bytes:
+        info.uid = info.gid = uid
+        info.uname = info.gname = ""
+        info.mtime = 0
+        return info.tobuf(tarfile.PAX_FORMAT, "utf-8", "surrogateescape")
+
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        for m in tar:
+            if m.name in replace:
+                continue
+            start, size = m.offset_data, m.size if m.isfile() else 0
+            m.pax_headers = {}
+            yield header(m)
+            if size:
+                yield whole[start:start + size]
+                yield bytes(-size % tarfile.BLOCKSIZE)
+    for name, data in replace.items():
+        info = tarfile.TarInfo(name)
+        info.size, info.mode = len(data), 0o644
+        yield header(info) + data + bytes(-len(data) % tarfile.BLOCKSIZE)
+    yield bytes(2 * tarfile.BLOCKSIZE)
 
 
 def dir_files(root: Path) -> dict[str, bytes]:
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _blocks(pieces: Iterable[bytes | memoryview], size: int = 256 * 1024) -> Iterator[bytes | memoryview]:
+    """Small pieces joined, so that a thousand small files are not three thousand writes."""
+    small = bytearray()
+    for piece in pieces:
+        if len(small) + len(piece) <= size:
+            small += piece
+            continue
+        if small:
+            yield bytes(small)
+            small.clear()
+        if len(piece) >= size:
+            yield piece
+        else:
+            small += piece
+    if small:
+        yield bytes(small)
 
 
 def _exec_result(out: dict) -> ExecResult:
@@ -162,6 +202,8 @@ class DockerSandbox:
             user="0", init=True, read_only=True, network_mode=spec.network,
             cap_drop=["ALL"], cap_add=ROOT_CAPS, security_opt=["no-new-privileges"],
             nano_cpus=int(spec.cpus * 1e9), mem_limit=spec.memory, memswap_limit=spec.memory,
+            # if the machine runs out of memory, these end before the database, the gateway and other people's containers
+            cpu_shares=CPU_SHARES if spec.background else None, oom_score_adj=OOM_SCORE,
             pids_limit=spec.pids_limit, sysctls=NO_IPC_SYSCTLS, shm_size=SHM_SIZE,
             ulimits=[Ulimit(name="nofile", soft=NOFILE_LIMIT, hard=NOFILE_LIMIT),
                      Ulimit(name="fsize", soft=FSIZE_LIMIT, hard=FSIZE_LIMIT)],
@@ -179,25 +221,40 @@ class DockerSandbox:
             raise
         return container.name
 
-    def root(self, handle: str, argv: list[str], stdin: bytes | None = None) -> bytes:
-        """Run a trusted command as root; raise SandboxError unless it exits 0. Returns stdout."""
+    def memory(self, handle: str) -> dict[str, int]:
+        """What the container uses now, in bytes by kind (`anon`, `shmem`, ...). Runs nothing in it."""
+        now = self.client.api.stats(handle, stream=False, one_shot=True)
+        return now.get("memory_stats", {}).get("stats") or {}
+
+    def root(self, handle: str, argv: list[str], stdin: bytes | Iterable[bytes | memoryview] | None = None,
+             out: BinaryIO | None = None) -> bytes:
+        """Run a trusted command as root; raise SandboxError unless it exits 0. Returns stdout, unless it is
+        written to `out` or there is `stdin`."""
         api = self.client.api
         ex = api.exec_create(handle, argv, user="0", stdin=stdin is not None)["Id"]
         if stdin is None:
-            out, err = api.exec_start(ex, demux=True)
+            # piece by piece: docker's own way of collecting them copies everything again for each one
+            kept, errors = [], []
+            for piece, error in api.exec_start(ex, stream=True, demux=True):
+                if piece:
+                    (out.write if out is not None else kept.append)(piece)
+                if error:
+                    errors.append(error)
+            got, err = b"".join(kept), b"".join(errors)
         else:
             sock = api.exec_start(ex, socket=True)
             raw = getattr(sock, "_sock", sock)
-            raw.sendall(stdin)
+            for piece in _blocks([stdin] if isinstance(stdin, bytes) else stdin):
+                raw.sendall(piece)
             raw.shutdown(socket.SHUT_WR)
             while raw.recv(65536):
                 pass
             raw.close()
-            out, err = b"", b""
+            got, err = b"", b""
         code = self._exit_code(ex)
         if code != 0:
-            raise SandboxError(f"{argv[0]} exited {code}: {(err or b'').decode('utf-8', 'replace')[-500:]}")
-        return out or b""
+            raise SandboxError(f"{argv[0]} exited {code}: {err.decode('utf-8', 'replace')[-500:]}")
+        return got
 
     def _exit_code(self, exec_id: str) -> int | None:
         """The exec's exit code; Docker may report the stream closed before the exit is recorded."""
@@ -210,13 +267,13 @@ class DockerSandbox:
                 return None
             time.sleep(0.05)
 
-    def put_tree(self, handle: str, dest: str, archive: bytes, uid: int) -> None:
-        """Extract `archive` into a new directory `dest`, everything owned by `uid`. With uid 0
-        the tree is read-only to every sandboxed process (files 0644/0755, dirs 0755)."""
+    def put_tree(self, handle: str, dest: str, archive: bytes, uid: int, replace: dict[str, bytes] | None = None) -> None:
+        """Extract `archive` into a new directory `dest`, everything owned by `uid`, with the files in `replace`
+        instead of its own. With uid 0 the tree is read-only to every sandboxed process (files 0644/0755, dirs 0755)."""
         self.root(handle, ["mkdir", "-m", "755", dest])
         self.root(handle, ["chown", f"{uid}:{uid}", dest])
         self.root(handle, ["tar", "-x", "--numeric-owner", "--no-overwrite-dir", "-C", dest, "-f", "-"],
-                  stdin=retag_tar(archive, uid))
+                  stdin=retagged(archive, uid, replace))
 
     def put_files(self, handle: str, dest: str, files: dict[str, bytes], uid: int = RUNNER_UID) -> None:
         self.put_tree(handle, dest, tar_bytes(files, uid), uid)

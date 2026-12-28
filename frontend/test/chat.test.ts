@@ -7,7 +7,7 @@ import { stepsOf } from '../src/data/steps';
 
 const at = (s: number) => new Date(Date.UTC(2026, 0, 1) + s * 1000).toISOString();
 const attempt = (id: string, over: Partial<Attempt> = {}): Attempt => ({
-  id, kind: 'explore', role: 'work', lane: 0, wave: 0, source: 'claude', state: 'succeeded', started_at: at(10), ended_at: at(60), lost_reason: null,
+  id, name: 'Flint', steps: [], kind: 'explore', role: 'work', lane: 0, wave: 0, source: 'claude', state: 'succeeded', started_at: at(10), ended_at: at(60), lost_reason: null,
   parent_digest: null, charged_micros: 0, held_micros: 0, shadow_micros: 0, calls: [], patch_digest: 'aaa', ended_by: 'completed', summary: 'I wrote hello.py.', error: null, notes: '# Notes', ...over,
 });
 const ev = (stage: 'screen' | 'final', verdict: string, s: number, visible = {}): Evidence => ({ digest: 'aaa', stage, verdict, at: at(s), stages: stage === 'screen' ? { visible } : {} });
@@ -29,9 +29,9 @@ test('an agent speaks only when it has handed in its work, in its own words', ()
   const running = liveSwarm(job({ attempts: [attempt('1', { state: 'running', ended_at: null, patch_digest: null, summary: '', notes: '' })], events: started }));
   assert.deepEqual(conversation(running).map((e) => e.k), ['line']);
   assert.equal(conversation(running)[0].text, 'Work on the task from the project as it is');
-  assert.equal(workingNow(running), 'Agent 1 is working');
+  assert.equal(workingNow(running), 'Flint is working');
   const said = conversation(liveSwarm(closed('accepted', { tested: true, executed: 2, failures: 0 }))).find((e) => e.k === 'said');
-  assert.deepEqual(said && said.k === 'said' && [said.who, said.text, said.patch, said.notes], ['a-01', 'I wrote hello.py.', 'p1', '# Notes']);
+  assert.deepEqual(said && said.k === 'said' && [said.who, said.text, said.patch, said.notes], ['Flint', 'I wrote hello.py.', 'p1', '# Notes']);
 });
 
 test('a typed task never claims hidden tests', () => {

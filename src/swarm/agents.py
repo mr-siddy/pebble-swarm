@@ -7,8 +7,9 @@ provider (tests/test_agents.py):
 
 * claude sends `POST {ANTHROPIC_BASE_URL}/v1/messages?beta=true` (streaming) with
   `Authorization: Bearer <ANTHROPIC_AUTH_TOKEN>` and `anthropic-version`/`anthropic-beta`.
-  `--max-turns` is accepted although `claude --help` no longer lists it. `--output-format json`
-  prints one `{"type": "result", ...}` object with per-model usage in `modelUsage`.
+  `--max-turns` is accepted although `claude --help` no longer lists it. `--output-format
+  stream-json` (with `-p` it needs `--verbose`) prints every message as a line when it is complete, and last one
+  `{"type": "result", ...}` object with per-model usage in `modelUsage`.
   `--dangerously-skip-permissions` works as uid 1000 (Claude Code refuses it as root).
 * codex sends `POST {base_url}/responses` (streaming) with `Authorization: Bearer $<env_key>`;
   with `supports_websockets = false` it tries no websocket and no other endpoint. Without
@@ -83,8 +84,10 @@ def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_ur
     files: dict[str, bytes] = {}
     links: dict[str, str] = {}
     if agent == "claude":
-        cli = ["claude", "-p", "--output-format", "json", "--model", model, "--max-turns", str(max_turns),
-               "--dangerously-skip-permissions", "--", prompt]
+        cli = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--thinking-display", "omitted",
+               "--model", model, "--max-turns", str(max_turns), "--dangerously-skip-permissions", "--", prompt]
+        # With stream-json it would also ask for updates about the thinking: a beta the gateway refuses, and unused.
+        env["CLAUDE_CODE_THINKING_DISPLAY_UPDATES"] = "0"
         if api:
             env |= {"ANTHROPIC_BASE_URL": f"{base}/anthropic", "ANTHROPIC_AUTH_TOKEN": lease_token,
                     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(max_output_tokens)}
@@ -236,8 +239,12 @@ def _parse_claude(text: str) -> CliResult:
             results = [whole] if isinstance(whole, dict) and whole.get("type") == "result" else []
         except ValueError:
             pass
-    if not results:
-        return _failed(text)
+    if not results:                # stopped before it could sum up: what it said last, not raw JSON
+        said = [b["text"] for o in _json_lines(text) if o.get("type") == "assistant"
+                for b in ((o.get("message") or {}).get("content") or [])
+                if isinstance(b, dict) and isinstance(b.get("text"), str)]
+        lines = any(isinstance(o.get("type"), str) for o in _json_lines(text))
+        return CliResult(False, {}, _truncate(said[-1] if said else "")) if lines else _failed(text)
     doc = results[-1]
     usage = {}
     model_usage = doc.get("modelUsage")

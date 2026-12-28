@@ -54,8 +54,8 @@ on the host's loopback, so the database of docker-compose.yml needs both setting
 check_gateway_database), SWARM_UPSTREAM_ANTHROPIC / SWARM_UPSTREAM_OPENAI
 (passed through to the gateway), SWARM_SWEEP_LABELS (extra label filter "k=v,k2=v2", added to
 the instance filter), SWARM_AGENT_IMAGE, SWARM_TASK_BASE_IMAGE, SWARM_RATE_FILE, SWARM_RUNNER_POLL_S
-(runner idle poll, default 15 s), SWARM_MAX_PARALLEL_SESSIONS (agent sessions at once across all
-jobs, default 2; each may use up to 4 GiB of Docker's memory), SWARM_STALE_AFTER_S (age at which an unsettled gateway
+(runner idle poll, default 15 s), SWARM_MAX_PARALLEL_SESSIONS (the most agent sessions at once
+across all jobs; by default the computer's free memory and processors decide, swarm.capacity), SWARM_STALE_AFTER_S (age at which an unsettled gateway
 reservation is charged at worst case, default 660 s; test-only: lower it only when no live request
 can be that old). API bounds and task roots: SWARM_MAX_CAP_USD, SWARM_MAX_TTL,
 SWARM_MAX_SESSION_TIMEOUT, SWARM_MAX_SESSIONS, SWARM_MAX_TURNS, SWARM_TASK_ROOTS (swarm.api).
@@ -67,6 +67,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import sys
 import threading
 import time
@@ -77,10 +78,11 @@ from typing import Callable
 import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from swarm import db, relay, resources, sources
+from swarm import capacity, db, relay, resources, sources
 from swarm.agents import AGENT_IMAGE
 from swarm.api import (DEFAULT_API_PORT, KEY_ENV, OWNER_TOKEN_ENV, ApiConfig, create_app, limits_from_env,
                        load_or_create_api_token, task_roots_from_env)
+from swarm.capacity import Capacity
 from swarm.config import Settings, instance_id, load_settings
 from swarm.gateway import DEFAULT_PORT as GATEWAY_PORT
 from swarm.gateway import GATEWAY_IMAGE, build_image
@@ -154,7 +156,7 @@ class DaemonOptions:
     extra_gateway_labels: dict[str, str] = field(default_factory=dict)
     runner_poll_s: float | None = None          # None: the RunnerConfig default
     stale_after_s: int | None = None            # None: the RunnerConfig default
-    max_parallel_sessions: int | None = None    # None: the RunnerConfig default
+    max_parallel_sessions: int | None = None    # None: as many as the computer has room for
 
 
 def _labels(text: str) -> dict[str, str]:
@@ -401,7 +403,7 @@ def reach_check(client, settings: Settings, instance: str, wait_s: float = REACH
 def make_runner(settings: Settings, sandbox, secrets: Secrets, *, network: str = INTERNAL_NETWORK,
                 gateway_url: str = GATEWAY_URL, agent_image: str = AGENT_IMAGE,
                 poll_s: float | None = None, stale_after_s: int | None = None,
-                max_parallel_sessions: int | None = None):
+                max_parallel_sessions: int | None = None, room: Capacity | None = None):
     """Construct the job runner. Imported here so the API and CLI
     never import the runner. poll_s / stale_after_s: None keeps the RunnerConfig defaults."""
     from swarm.grader import Grader
@@ -415,7 +417,11 @@ def make_runner(settings: Settings, sandbox, secrets: Secrets, *, network: str =
                           network=network, agent_image=agent_image, owner_tokens=dict(secrets.owner_tokens),
                           **tuning)
     return Runner(config, sandbox, Grader(sandbox), ObjectStore(settings.objects_dir),
-                  load_or_create_key(settings.home))
+                  load_or_create_key(settings.home), room=room)
+
+
+def project_room(settings: Settings, room: Capacity) -> Callable[[], int]:
+    return lambda: capacity.project_room(room.host(), shutil.disk_usage(settings.home).free, capacity.own_memory())
 
 
 def api_config(settings: Settings, rf: RateFile, secrets: Secrets, agent_image: str = AGENT_IMAGE,
@@ -571,12 +577,13 @@ def startup(settings: Settings, options: DaemonOptions, secrets: Secrets, *, san
     own = {INSTANCE_LABEL: instance, **options.sweep_labels}     # on every container we start
     sandbox = sandbox or DockerSandbox(labels=own)
     client = sandbox.client
+    room = Capacity.of_docker(client, options.gateway_container)
     # The runner first: it takes the swarmd lock, so a second swarmd on this database stops
     # here, before its sweep or gateway could touch the first one's containers.
     runner = (runner_factory or make_runner)(settings, sandbox, secrets, network=options.internal_network,
                                              gateway_url=GATEWAY_URL, agent_image=options.agent_image,
                                              poll_s=options.runner_poll_s, stale_after_s=options.stale_after_s,
-                                             max_parallel_sessions=options.max_parallel_sessions)
+                                             max_parallel_sessions=options.max_parallel_sessions, room=room)
     gateway_started = False
     try:
         runner.recover()
@@ -590,7 +597,7 @@ def startup(settings: Settings, options: DaemonOptions, secrets: Secrets, *, san
             network=options.internal_network, extra_networks=options.gateway_networks,
             upstreams=options.upstreams, labels={**own, **options.extra_gateway_labels})
         app = create_app(settings, config=api_config(settings, rf, secrets, options.agent_image, options.api_port),
-                         unreached=reach_check(client, settings, instance))
+                         unreached=reach_check(client, settings, instance), project_room=project_room(settings, room))
     except BaseException:
         if gateway_started:
             try:

@@ -10,15 +10,18 @@ from swarm.agents import AGENTS, CODEX_HOME, HOME, LOGIN_DIR
 
 _CODEX = (f"mkdir -p {CODEX_HOME} && ln -s {LOGIN_DIR}/auth.json {CODEX_HOME}/auth.json && "
           f"printf 'cli_auth_credentials_store = \"file\"\\n' > {CODEX_HOME}/config.toml && ")
-_LOGIN = {"claude": "claude auth login", "codex": _CODEX + "codex login --device-auth"}
+# `codex login` first removes auth.json, our link, and then saves a plain file: that one goes into the volume
+_KEEP = f" && {{ [ -L {CODEX_HOME}/auth.json ] || mv -f {CODEX_HOME}/auth.json {LOGIN_DIR}/auth.json; }}"
+_LOGIN = {"claude": "claude auth login", "codex": _CODEX + "codex login --device-auth" + _KEEP}
 _STATUS = {"claude": "claude auth status", "codex": _CODEX + "codex login status"}
 _ENV = {"HOME": HOME, "CODEX_HOME": CODEX_HOME, "CLAUDE_SECURESTORAGE_CONFIG_DIR": LOGIN_DIR}
 
 
-def volume_name(instance: str, agent: str) -> str:
+def volume_name(instance: str, agent: str, session: str = "") -> str:
+    """`session` names one of several logins of the same CLI; the one called like the CLI has none."""
     if agent not in AGENTS:
         raise ValueError(f"unknown agent {agent!r}")
-    return f"swarm-login-{instance}-{agent}"
+    return f"swarm-login-{instance}-{agent}" + (f"-{session}" if session else "")
 
 
 def prepare_argv(volume: str, image: str) -> list[str]:

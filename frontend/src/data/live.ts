@@ -108,6 +108,7 @@ export function briefOutcome(j: Pick<JobBrief, 'outcome' | 'reason' | 'typed' | 
 }
 
 const CLI: Record<string, string> = { claude: 'Claude Code', codex: 'Codex' };
+const RUNS_ON: Record<JobSource['kind'], string> = { subscription: 'Login', api: 'API key', endpoint: 'Model server' };
 const SOURCE: Record<JobSource['kind'], { tag: string; kind: string; text: string }> = {
   subscription: { tag: 'subscription', kind: 'Your subscription', text: 'Your own CLI login, used only on this machine. Usage counts towards your plan and is never charged to the swarm. These agents have internet access.' },
   api: { tag: 'API key', kind: 'API key', text: 'Model calls go through the metering gateway, which holds the key. Each one is charged against the agent’s hold.' },
@@ -178,7 +179,7 @@ export function liveSwarm(d: JobDetail): SwarmModel {
   const open = d.state !== 'closed';
   const closedAt = d.events.find((e) => e.topic === 'job.closed')?.at;
   const explores = d.attempts.filter((a) => a.kind === 'explore');
-  const agentId = new Map(explores.map((a, i) => [a.id, `a-${String(i + 1).padStart(2, '0')}`]));
+  const agentId = new Map(explores.map((a) => [a.id, a.name]));
   const screens = new Map<string, Evidence>();
   for (const e of d.evidence) if (e.stage === 'screen') screens.set(e.digest, e);
   const typed = d.kind === 'open';
@@ -214,7 +215,6 @@ export function liveSwarm(d: JobDetail): SwarmModel {
     const src = d.sources.find((s) => s.name === a.source);
     const screened = a.patch_digest ? screens.has(a.patch_digest) : false;
     const facts: [string, string][] = [];
-    if (src) facts.push(['Runs in', CLI[src.agent] ?? src.agent], ['Model', src.model]);
     if (d.strategy === 'adaptive_swarm') facts.push(['Wave', String(a.wave + 1)]);
     facts.push(['Started from', a.parent_digest ? parentId(a.parent_digest) : 'original code']);
     if (end !== undefined) facts.push(['Ran for', span(end - start)], ['Ended', endedText(why)]);
@@ -227,8 +227,10 @@ export function liveSwarm(d: JobDetail): SwarmModel {
       shape: a.role === 'plan' ? 'triangle' : a.parent_digest ? 'diamond' : 'square',
       dashed: src?.kind === 'endpoint',
       machine: src?.name ?? null,
+      runsOn: src && [[RUNS_ON[src.kind], src.name], ['Program', CLI[src.agent] ?? src.agent], ['Model', src.model]],
       cells: { [a.role === 'plan' ? 'plan' : 'explore']: status, ...(a.patch_digest ? { test: screened || d.state !== 'open' ? 'done' : 'active' } : {}) },
       turns: turnsOf(a, src, sec, start, end, pid, why, status === 'fenced'),
+      acts: a.steps.map((s) => ({ id: s.id, kind: s.kind, text: s.text, detail: s.detail, ok: s.ok, at: sec(s.started_at), endAt: s.ended_at ? sec(s.ended_at) : undefined })),
       costMicros: a.charged_micros,
       facts,
       stopped: status === 'fenced' ? `${endedText(why)}. Anything it sends after that cannot be accepted.` : undefined,
@@ -374,7 +376,7 @@ function turnsOf(a: Attempt, src: JobSource | undefined, sec: (iso: string) => n
     at = Math.max(at, e);
   }
   if (!a.calls.length && src?.kind === 'subscription')
-    out.push({ k: 'work', at, sec: Math.round((end ?? at) - at), open: end === undefined, label: 'Working on your subscription. Its model calls go straight to the provider, so they are not listed here.' });
+    out.push({ k: 'work', at, sec: Math.round((end ?? at) - at), open: end === undefined, label: 'Working on your subscription. Its model calls go straight to the provider, so their cost is not listed here.' });
   else if (end !== undefined) work(end);
   if (end !== undefined) {
     if (patch) out.push({ k: 'artifact', at: end, id: patch });

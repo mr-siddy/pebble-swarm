@@ -58,7 +58,7 @@ export function SwarmGraph() {
         explain="Bigger circles had more messages. Colour shows the line of work."
         banner={m.live ? undefined : <><b>Sample.</b> This swarm is invented. <a href="#jobs">See your swarms</a></>} />
       <Anchors hands={hands} graph={graph} t={now} top={top} panel={panel.open} counted={false} onGroup={setGroup} onSource={setSource} onOpen={(b) => openThing({ kind: 'machine', id: b })} />
-      <Legend marks={[['solid', 'messages; thicker means more'], ['fan', 'model it runs on'], ['dot', 'one model call or test run'], ['ring', 'failed, stopped or not tested yet'], ['busy', 'working now']]} />
+      <Legend marks={[['solid', 'messages; thicker means more'], ['fan', 'model it runs on'], ['dot', 'one model call, file or command'], ['ring', 'failed, stopped or not tested yet'], ['busy', 'working now']]} />
       <Timeline />
       <ViewPanel hands={hands} graph={graph} what="an agent or patch" panel={panel} onFind={(n) => { open(n); hands.scene.current?.look([n]); }} />
       <Card />

@@ -1,6 +1,7 @@
 """Connected sources: the compute a user has given the swarm (see the connected-sources spec).
 
-  subscription  the user's own CLI login (kept by the CLI in a Docker volume, never read by us)
+  subscription  the user's own CLI login (kept by the CLI in a Docker volume, never read by us). There can be
+                several for one CLI, each with a name, a volume and limits of its own
   api           a provider API key held by the gateway
   endpoint      an OpenAI-Responses-compatible server (Ollama, LM Studio, vLLM, a hosted API), run
                 through Codex and the gateway
@@ -14,19 +15,20 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
 
 import psycopg
 
-from swarm import metering
+from swarm import logins, metering
 from swarm.agents import AGENTS, CliResult
 from swarm.money import Rate
 
 KINDS = ("subscription", "api", "endpoint")
 ROLES = ("plan", "work")
 PROVIDERS = {"claude": "anthropic", "codex": "openai"}      # agent -> metered supplier
+ONE_AT_A_TIME = ("codex",)       # OpenAI: do not share one login file across concurrent jobs
 DEFAULT_PARALLEL = {"subscription": 2, "api": 4, "endpoint": 1}   # a local model serves one at a time
 MAX_PARALLEL = 16
 MIN_CONTEXT = 8_192
@@ -170,13 +172,27 @@ def build(*, kind: str, agent: str, model: str | None, name: str | None = None, 
             raise SourceError("base URL, key variable, context window and prices apply only to endpoints")
         prices = (0, 0)
         name = name or (agent if kind == "subscription" else f"{agent}-api")
-        supplier = f"{SUBSCRIPTION_PREFIX}{agent}" if kind == "subscription" else PROVIDERS[agent]
+        supplier = _login_supplier(agent, name) if kind == "subscription" else PROVIDERS[agent]
     if not _NAME.fullmatch(name):
         raise SourceError(f"source name {name!r} must be lower-case letters, digits and dashes (at most 32)")
-    parallel = DEFAULT_PARALLEL[kind] if max_parallel is None else max_parallel
+    single = kind == "subscription" and agent in ONE_AT_A_TIME
+    parallel = (1 if single else DEFAULT_PARALLEL[kind]) if max_parallel is None else max_parallel
+    if single and parallel > 1:
+        raise SourceError(f"one {agent} login runs one session at a time; connect another login with --name")
     if not 1 <= parallel <= MAX_PARALLEL:
         raise SourceError(f"parallel must be between 1 and {MAX_PARALLEL}")
     return Source(name, kind, agent, supplier, model, parallel, base_url, key_env, context_window, *prices)
+
+
+def _login_supplier(agent: str, name: str) -> str:
+    return f"{SUBSCRIPTION_PREFIX}{agent}" + (f":{name}" if name != agent else "")
+
+
+def login_volume(instance: str, supplier: str) -> str:
+    """The Docker volume of a subscription. It follows the supplier, not the name: a login made when there was
+    one for each CLI has the CLI's volume, whatever the user called it."""
+    agent, _, session = supplier.removeprefix(SUBSCRIPTION_PREFIX).partition(":")
+    return logins.volume_name(instance, agent, session)
 
 
 _FIELDS = tuple(Source.__dataclass_fields__)
@@ -203,22 +219,30 @@ def _lock(conn: psycopg.Connection) -> None:
     conn.execute("LOCK TABLE sources IN SHARE ROW EXCLUSIVE MODE")
 
 
+def resolve(conn: psycopg.Connection, source: Source) -> Source:
+    """`source` as it can be saved: a subscription connected before keeps its login. SourceConflict if the
+    name or the login belongs to another source."""
+    old = get(conn, source.name)
+    if old is not None and (old.kind, old.agent) != (source.kind, source.agent):
+        raise SourceConflict(f"a source named {source.name!r} already exists; disconnect it or choose another name")
+    if source.kind != "subscription":
+        return source
+    if old is not None:
+        return replace(source, supplier=old.supplier)
+    if other := by_supplier(conn, source.supplier):
+        raise SourceConflict(f"this {source.agent} login is already connected as {other.name!r}; choose another "
+                             "name with --name")
+    return source
+
+
 def save(conn: psycopg.Connection, source: Source) -> None:
     """Add a source, or update the one with the same name and kind; connecting again also clears a
     block (the user has just logged in again)."""
     with conn.transaction():
         _lock(conn)
-        old = get(conn, source.name)
-        if old is not None and (old.kind, old.agent) != (source.kind, source.agent):
-            raise SourceConflict(f"a source named {source.name!r} already exists; disconnect it or choose another name")
+        source, old = resolve(conn, source), get(conn, source.name)
         if old is not None and is_endpoint(old.supplier) and old.supplier != source.supplier:
             refuse_in_use(conn, source.name)
-        if source.kind == "subscription":
-            other = conn.execute("SELECT name FROM sources WHERE kind = 'subscription' AND agent = %s AND name <> %s",
-                                 (source.agent, source.name)).fetchone()
-            if other:
-                raise SourceConflict(f"{source.agent} is already connected as {other['name']!r}: one subscription "
-                                     "per CLI")
         values = asdict(source)
         conn.execute(
             f"INSERT INTO sources ({_COLUMNS}) VALUES ({', '.join(f'%({f})s' for f in _FIELDS)}) "
@@ -305,13 +329,30 @@ def uses_login_volume(source: JobSource) -> bool:
 def choose(sources: list[JobSource], role: str, turn: int, blocked: set[str],
            running: Mapping[str, int]) -> JobSource | None:
     """The source for the next session, or None to wait. `turn` (lane + wave) rotates over the
-    sources allowed for `role`; blocked ones are passed over, a merely busy one is waited for."""
+    sources allowed for `role`; blocked ones are passed over.
+    A busy one's turn goes to the one with the most room, but never from a plan to something that may cost
+    money: then it is waited for.
+    A blocked subscription's turn never goes to another login of the same CLI: that would get round the
+    provider's limit. The other login still has its own turns."""
     allowed = [s for s in sources if role in s.roles]
+    limited: set[str] = set()
     for i in range(len(allowed)):
         s = allowed[(turn + i) % len(allowed)]
-        if s.name not in blocked:
-            return s if running.get(s.name, 0) < s.max_parallel else None
-    return None
+        if s.name in blocked:
+            if s.subscription:
+                limited.add(s.agent)
+        elif not (s.subscription and s.agent in limited):
+            break
+    else:
+        return None
+
+    def load(x: JobSource) -> float:
+        return running.get(x.name, 0) / x.max_parallel
+    if load(s) < 1:
+        return s
+    free = [x for x in allowed if load(x) < 1 and x.name not in blocked and (x.subscription or x.kind == s.kind)
+            and not (x.subscription and x.agent in limited)]
+    return min(free, key=load, default=None)
 
 
 def blocked_names(conn: psycopg.Connection, sources: list[JobSource], now) -> set[str]:

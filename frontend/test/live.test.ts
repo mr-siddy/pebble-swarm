@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Attempt, Evidence, JobDetail } from '../src/data/api';
+import type { Act, Attempt, Evidence, JobDetail } from '../src/data/api';
 import { liveSwarm, readCheck } from '../src/data/live';
-import { agentOf, artifactOf, statusAt } from '../src/data/model';
+import { agentOf, artifactOf, doing, statusAt, whoName } from '../src/data/model';
+import { swarmGraph } from '../src/graph/swarm';
 import { sampleSwarm } from '../src/data/sample';
 import { layoutOf } from '../src/mine/layout';
 
 const at = (s: number) => new Date(Date.UTC(2026, 0, 1) + s * 1000).toISOString();
+const NAMES = ['Flint', 'Opal', 'Jasper', 'Slate'];
 const attempt = (id: string, over: Partial<Attempt> = {}): Attempt => ({
-  id, kind: 'explore', role: 'work', lane: 0, wave: 0, source: 'claude', state: 'succeeded', started_at: at(10), ended_at: at(60), lost_reason: null,
+  id, name: NAMES[Number(id) - 1], steps: [], kind: 'explore', role: 'work', lane: 0, wave: 0, source: 'claude', state: 'succeeded', started_at: at(10), ended_at: at(60), lost_reason: null,
   parent_digest: null, charged_micros: 100_000, held_micros: 0, shadow_micros: 0, calls: [], patch_digest: null, ended_by: 'completed', summary: '', error: null, notes: '', ...over,
 });
 const screen = (digest: string, verdict: string, stages: Evidence['stages'], s = 70): Evidence => ({ digest, stage: 'screen', verdict, at: at(s), stages });
@@ -41,11 +43,11 @@ test('patches: one per digest, linked to what they started from', () => {
     evidence: [screen('bbb', 'pass', { visible: { executed: 5, failures: 0, errors: 0 } })],
   }));
   assert.deepEqual(m.artifacts.map((a) => [a.id, a.by, a.lane, a.parents[0]]), [
-    ['base', undefined, null, undefined], ['p1', 'a-02', 'new', 'base'], ['p2', 'a-01', 'improve', 'base'], ['p3', 'a-03', 'improve', 'p1'],
+    ['base', undefined, null, undefined], ['p1', 'Opal', 'new', 'base'], ['p2', 'Flint', 'improve', 'base'], ['p3', 'Jasper', 'improve', 'p1'],
   ]);
   assert.equal(artifactOf(m, 'p1')!.tests, '5/5');
   assert.equal(artifactOf(m, 'p2')!.status, 'run');
-  assert.equal(agentOf(m, 'a-03')!.shape, 'diamond');
+  assert.equal(agentOf(m, 'Jasper')!.shape, 'diamond');
   // the lineage of 'improve' brings in p1 from the other community, because p3 started from it
   const nodes = m.lanes.find((l) => l.id === 'improve')!.nodes;
   assert.deepEqual(new Set(nodes.map((n) => n.id)), new Set(['base', 'p1', 'p2', 'p3']));
@@ -56,7 +58,7 @@ test('adding work never moves what already stands', () => {
   const two = [attempt('1', { patch_digest: 'a' }), attempt('2', { patch_digest: 'b', started_at: at(61), ended_at: at(65) })];
   const before = layoutOf(liveSwarm(job({ attempts: two })));
   const after = layoutOf(liveSwarm(job({ attempts: [...two, attempt('3', { state: 'running', started_at: at(66), ended_at: null })] })));
-  assert.deepEqual(after.agentXZ('a-02'), before.agentXZ('a-02'));
+  assert.deepEqual(after.agentXZ('Opal'), before.agentXZ('Opal'));
   assert.equal(after.ground, before.ground);
   for (const a of before.artifacts) assert.deepEqual([a.x, a.z], (({ x, z }) => [x, z])(after.artifacts.find((b) => b.id === a.id)!));
 });
@@ -108,4 +110,24 @@ test('the sample keeps its figures', () => {
   assert.equal(sampleSwarm.agents.filter((a) => a.status === 'active').length, 1);
   assert.equal(sampleSwarm.artifacts.length, 8);
   layoutOf(sampleSwarm);
+});
+
+test('an agent has a name of its own, and its details say which login it uses', () => {
+  const m = liveSwarm(job({ sources: [{ name: 'claude-2', kind: 'subscription', agent: 'claude', model: 'm', roles: ['work'], blocked: false }], attempts: [attempt('1', { source: 'claude-2' })] }));
+  assert.equal(whoName(m, m.agents[0].id), 'Flint');
+  assert.deepEqual(m.agents[0].runsOn, [['Login', 'claude-2'], ['Program', 'Claude Code'], ['Model', 'm']]);
+});
+
+test('what an agent does is told step by step, at the moment of the replay', () => {
+  const step = (id: number, over: Partial<Act>): Act => ({ id, kind: 'read', text: 'a.py', detail: '', ok: true, started_at: at(10 + id), ended_at: at(11 + id), ...over });
+  const m = liveSwarm(job({ attempts: [attempt('1', { state: 'running', ended_at: null, steps: [
+    step(1, {}), step(2, { kind: 'edit', detail: '+2 −1' }), step(3, { kind: 'edit' }), step(4, { kind: 'say', text: 'Almost.' }), step(5, { kind: 'test', text: 'pytest -q', ok: null, ended_at: null }),
+  ] })] }));
+  const [a] = m.agents;
+  assert.equal(doing(a, Infinity), 'Testing with pytest -q');
+  assert.equal(doing(a, 12.5), 'Editing a.py');
+  assert.equal(doing(a, 5), undefined);
+  const g = swarmGraph(m);
+  assert.deepEqual(g.nodes.filter((n) => n.dot).map((n) => n.label), ['Read a.py', 'Edited a.py', 'Testing with pytest -q']);
+  assert.equal(g.nodes.find((n) => n.id === 'Flint')!.states.at(-1)!.says, 'Testing with pytest -q');
 });

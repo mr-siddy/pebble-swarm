@@ -6,6 +6,7 @@ state with a swarmd run by hand.
 from __future__ import annotations
 
 import os
+import sys
 from importlib import metadata
 from pathlib import Path
 from typing import Optional
@@ -17,7 +18,7 @@ from swarm.config import APP
 from swarm.install import InstallError
 from swarm.ollama import OllamaError
 
-app = typer.Typer(no_args_is_help=True, add_completion=False,
+app = typer.Typer(invoke_without_command=True, add_completion=False,
                   help="Run swarms of coding agents on your own machine.")
 app.add_typer(cli.app)
 
@@ -35,9 +36,18 @@ def _version(wanted: bool) -> None:
 
 
 @app.callback()
-def options(version: bool = typer.Option(False, "--version", callback=_version, is_eager=True,
+def options(ctx: typer.Context,
+            version: bool = typer.Option(False, "--version", callback=_version, is_eager=True,
                                          help="Show the version and exit.")) -> None:
-    """Run swarms of coding agents on your own machine."""
+    """Run swarms of coding agents on your own machine. Without a command, it opens in this terminal."""
+    if ctx.invoked_subcommand is not None:
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):        # a script or a pipe
+        typer.echo(ctx.get_help())
+        raise typer.Exit()
+    from swarm.tui.app import run       # not needed by, and slower than, the commands
+
+    run(home(), Path.cwd())
 
 
 @app.command()

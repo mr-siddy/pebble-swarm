@@ -10,6 +10,10 @@ The folder it was copied from is only ever read; results stay in the copy until 
 them. A copy leaves out what git ignores, version control and dependency directories, and files
 that look like secrets, because agents can read everything in it and may have internet access.
 
+No size is fixed. Every agent holds the project in memory, so the room for it is what this computer can
+give (swarm.capacity). A project that is larger loses its large files that git does not track, such as
+videos and data, and the user is told; if that is not enough it is refused with what takes the space.
+
 Order on disk and in the database: the repository and task folder are written first, then the job
 and the message row in one transaction. A crash in between leaves unused files, never a message
 without its job.
@@ -19,7 +23,12 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
+import subprocess
+import sys
 import tempfile
+import time
+from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Callable
@@ -29,11 +38,11 @@ import psycopg
 
 from swarm import gate
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
+from swarm.sandbox import FSIZE_LIMIT
 
 IMAGE = "swarm-task-python:2"
 MAX_TEXT = 20_000
-MAX_FILES = 10_000
-MAX_BYTES = 50 * 1024 * 1024
+LARGE_FILE = 1_000_000                # only files above this are left out for their size
 TITLE_CHARS = 80
 HISTORY_CHARS = 6_000                 # of earlier messages and answers, in a follow-up's prompt
 ANSWER_CHARS = 1_500
@@ -85,64 +94,148 @@ def is_secret(name: str) -> bool:
     return any(fnmatch(low, p) for p in SECRET_FILES) and not any(fnmatch(low, p) for p in NOT_SECRET)
 
 
-def _listed(folder: Path) -> list[str]:
-    """What git would track in `folder`: tracked, or new and not ignored. Empty if it is not in a
-    git repository."""
+@dataclass(frozen=True)
+class LeftOut:
+    secrets: int = 0
+    large: int = 0
+
+
+@dataclass(frozen=True)
+class _File:
+    name: str
+    mode: str
+    size: int
+
+    @property
+    def takes(self) -> int:
+        """In an agent's memory: whole pages."""
+        return gate.PAGE * (self.size // gate.PAGE + 1)
+
+
+def _listed(folder: Path) -> tuple[list[str], set[str]]:
+    """What git would track in `folder`: tracked, or new and not ignored; and which of them are new. Empty if it
+    is not in a git repository."""
     if gate._git(folder, "rev-parse", "--is-inside-work-tree", check=False).stdout.strip() != b"true":
-        return []
-    out = gate._git(folder, "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard").stdout
-    return sorted({os.fsdecode(p) for p in out.split(b"\0") if p})
+        return [], set()
+
+    def ls(*which: str) -> set[str]:
+        out = gate._git(folder, "-c", "core.fsmonitor=false", "ls-files", "-z", *which).stdout
+        return {os.fsdecode(p) for p in out.split(b"\0") if p}
+    tracked, new = ls("--cached"), ls("--others", "--exclude-standard")
+    return sorted(tracked | new), new - tracked
 
 
-def _walked(folder: Path) -> list[str]:
+def _walked(folder: Path, most: int) -> list[str]:
     out: list[str] = []
     for base, dirs, files in os.walk(folder):      # does not follow links to directories
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         links = [d for d in dirs if os.path.islink(os.path.join(base, d))]
         out += [os.path.relpath(os.path.join(base, f), folder) for f in sorted(files) + links]
-        if len(out) > MAX_FILES:
-            break
+        if len(out) > most:
+            raise ChatError(f"{folder} has more than {most:,} files, too many for the memory this computer can give to "
+                            "agents now; choose a smaller folder")
     return out
 
 
-def copy_folder(folder: Path, dest: Path) -> int:
-    """Copy a project's files into `dest`; returns how many were left out because they look like
-    secrets. Links are copied as links, never followed."""
-    names = _listed(folder) or _walked(folder)     # git lists nothing in a folder it ignores
-    if len(names) > MAX_FILES:
-        raise ChatError(f"{folder} has more than {MAX_FILES:,} files; choose a smaller folder")
-    total = secrets = 0
+def _size(n: int) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{max(1, round(n / 1e6))} MB"
+
+
+def _too_large(folder: Path, files: list[_File], room: int) -> ChatError:
+    parts: dict[str, int] = {}
+    for f in files:
+        top = f.name.split("/")[0]
+        parts[top] = parts.get(top, 0) + f.takes
+    most = sorted(parts.items(), key=lambda x: -x[1])[:3]
+    return ChatError(f"{folder} has {_size(sum(parts.values()))} of files, and this computer can give agents room for {_size(room)} "
+                     f"now. The largest: {', '.join(f'{n} ({_size(s)})' for n, s in most)}. Choose a smaller folder")
+
+
+def choose_files(folder: Path, room: int | None) -> tuple[list[_File], LeftOut]:
+    """The files of a project that agents get. None: any size."""
+    names, new = _listed(folder)
+    if not names:                                  # git lists nothing in a folder it ignores
+        names = _walked(folder, room // gate.PAGE if room is not None else sys.maxsize)
+        new = set(names)
+    files, secrets = [], 0
     for name in names:
-        src, parts = folder / name, Path(name).parts
+        parts = name.split("/")
         if any(p in SKIP_DIRS for p in parts[:-1]):
             continue
         if is_secret(parts[-1]):
             secrets += 1
             continue
-        to = dest / name
-        if src.is_symlink():
-            to.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(os.readlink(src), to)
-        elif src.is_file():                        # deleted but still tracked, submodules, sockets: no
-            total += src.stat().st_size
-            if total > MAX_BYTES:
-                raise ChatError(f"{folder} is larger than {MAX_BYTES // 2**20} MB; choose a smaller folder")
-            to.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, to)
-            os.chmod(to, 0o755 if os.access(src, os.X_OK) else 0o644)
-    return secrets
+        try:
+            st = os.lstat(folder / name)
+        except OSError:                            # deleted but still tracked
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            files.append(_File(name, "120000", st.st_size))
+        elif stat.S_ISREG(st.st_mode):             # submodules, sockets: no
+            files.append(_File(name, "100755" if st.st_mode & 0o100 else "100644", st.st_size))
+    if room is None or sum(f.takes for f in files) <= room and all(f.size <= FSIZE_LIMIT for f in files):
+        return files, LeftOut(secrets)
+    kept = [f for f in files if f.name not in new or f.size <= LARGE_FILE]
+    if not kept or sum(f.takes for f in kept) > room:
+        raise _too_large(folder, kept or files, room)
+    if big := next((f for f in kept if f.size > FSIZE_LIMIT), None):
+        raise ChatError(f"{big.name} has {_size(big.size)}; a file of a project can have at most {_size(FSIZE_LIMIT)}")
+    return kept, LeftOut(secrets, len(files) - len(kept))
 
 
-def make_repo(repo: Path, folder: Path | None) -> int:
-    """Create the chat's repository. It appears complete or not at all."""
+def _quoted(name: str) -> bytes:
+    return b'"' + os.fsencode(name).replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n") + b'"'
+
+
+def _import(repo: Path, folder: Path, files: list[_File]) -> None:
+    """The first commit, straight from the folder: read once, and no second copy next to git's own."""
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(gate._command(repo, "-c", "pack.compression=1", "-c", "core.compression=1", "fast-import",
+                                           "--quiet", "--done", "--depth=0"),
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err, env=gate._env())
+        try:
+            with p.stdin as to:
+                to.write(b"commit refs/heads/main\ncommitter %s <%s> %d +0000\ndata 5\nStart\n" % (
+                    IDENTITY["GIT_COMMITTER_NAME"].encode(), IDENTITY["GIT_COMMITTER_EMAIL"].encode(), int(time.time())))
+                for f in files:
+                    data = _content(folder / f.name, f)
+                    to.write(b"M %s inline %s\ndata %d\n" % (f.mode.encode(), _quoted(f.name), len(data)))
+                    to.write(data)
+                    to.write(b"\n")
+                to.write(b"done\n")
+        except BrokenPipeError:
+            pass                       # it says why below
+        except BaseException:
+            p.kill()
+            p.wait()
+            raise
+        if p.wait() != 0:
+            err.seek(0)
+            raise RuntimeError(f"git fast-import failed: {err.read()[-500:].decode('utf-8', 'replace')}")
+
+
+def _content(path: Path, f: _File) -> bytes:
+    try:
+        if f.mode == "120000":
+            return os.fsencode(os.readlink(path))
+        # not a link that took its place since; and not more than was counted
+        with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as src:
+            return src.read(f.size)
+    except OSError as e:
+        raise ChatError(f"cannot read {path}: {e.strerror}") from None
+
+
+def make_repo(repo: Path, folder: Path | None, room: int | None = None) -> LeftOut:
+    """Create the chat's repository; it has commits, and no work tree. It appears complete or not at all."""
+    files, left_out = choose_files(folder, room) if folder is not None else ([], LeftOut())
     repo.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="new-", dir=repo.parent))
     try:
-        left_out = copy_folder(folder, tmp) if folder is not None else 0
         gate._git(tmp, "init", "-q", "-b", "main")
-        # forced: an ignore file that came along must not silently drop files that were copied
-        gate._git(tmp, "-c", "core.autocrlf=false", "add", "-A", "-f", ".")
-        gate._git(tmp, "commit", "-q", "--no-verify", "--allow-empty", "-m", "Start", env=IDENTITY)
+        if folder is not None:
+            _import(tmp, folder, files)
+        else:
+            gate._git(tmp, "commit", "-q", "--no-verify", "--allow-empty", "-m", "Start", env=IDENTITY)
         os.rename(tmp, repo)
         return left_out
     except BaseException:
@@ -181,8 +274,10 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
-def build_prompt(text: str, earlier: list[dict]) -> str:
+def build_prompt(text: str, earlier: list[dict], too_large: int = 0) -> str:
     """The message, after what was said before it (the latest first to be kept)."""
+    if too_large:
+        text = text.strip() + f"\n\n(Not in this copy of the project: {too_large} large file(s) that git does not track.)"
     said: list[str] = []
     room = HISTORY_CHARS
     for m in reversed(earlier):
@@ -244,9 +339,9 @@ def _next_base(repo: Path, last: dict, objects: ObjectStore) -> str:
 
 
 def send(conn: psycopg.Connection, home: Path, objects: ObjectStore, tenant: str, chat_id: UUID, text: str,
-         folder: Path | None, submit: Callable[[psycopg.Connection, Path, str], UUID], *, new: bool) -> UUID:
+         folder: Path | None, submit: Callable[[psycopg.Connection, Path, str], UUID], *, new: bool, room: int | None = None) -> UUID:
     """Add a message and start its job. `submit(conn, task folder, idempotency key)` creates the
-    job. `new` creates the chat with it; asking for the same new chat twice gives the same job."""
+    job. `new` creates the chat with it; asking for the same new chat twice gives the same job. `room`: the largest project agents can get now."""
     text = text.strip()
     if not text:
         raise ChatError("write what you want done first")
@@ -274,11 +369,12 @@ def send(conn: psycopg.Connection, home: Path, objects: ObjectStore, tenant: str
                 base = _next_base(repo, earlier[-1], objects)
             else:
                 shutil.rmtree(root, ignore_errors=True)    # left by a crash: no chat has it
-                left_out = make_repo(repo, folder)
-                conn.execute("INSERT INTO chats (id, tenant, title, folder, left_out) VALUES (%s, %s, %s, %s, %s)",
-                             (chat_id, tenant, title_of(text), str(folder) if folder else None, left_out))
+                left_out = make_repo(repo, folder, room)
+                chat = conn.execute(
+                    "INSERT INTO chats (id, tenant, title, folder, left_out, too_large) VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
+                    (chat_id, tenant, title_of(text), str(folder) if folder else None, left_out.secrets, left_out.large)).fetchone()
                 base = gate._git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-            write_task(task, base, build_prompt(text, earlier))
+            write_task(task, base, build_prompt(text, earlier, chat["too_large"]))
             job_id = submit(conn, task, f"chat-{chat_id}-{n}")
         except BaseException:          # a refused chat leaves no copy of the user's files behind
             shutil.rmtree(task.parent if earlier else root, ignore_errors=True)
@@ -309,6 +405,7 @@ def show(conn: psycopg.Connection, tenant: str, chat_id: UUID) -> dict | None:
     if chat is None:
         return None
     return {"id": str(chat["id"]), "title": chat["title"], "folder": chat["folder"], "left_out": chat["left_out"],
+            "too_large": chat["too_large"],
             "created_at": chat["created_at"].isoformat(),
             "messages": [{"text": m["text"], "job_id": str(m["job_id"]), "at": m["created_at"].isoformat()}
                          for m in messages(conn, chat_id)]}

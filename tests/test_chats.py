@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import subprocess
+import tarfile
 import zipfile
 from uuid import UUID, uuid4
 
@@ -24,7 +25,7 @@ def files(repo, commit="HEAD") -> set[str]:
 # ---- the private copy ----
 
 def test_empty_project(tmp_path):
-    assert chats.make_repo(tmp_path / "c" / "repo", None) == 0
+    assert chats.make_repo(tmp_path / "c" / "repo", None) == chats.LeftOut()
     assert files(tmp_path / "c" / "repo") == set()
 
 
@@ -39,7 +40,7 @@ def test_copy_of_a_git_folder_leaves_out_ignored_and_secret_files(tmp_path):
         (src / name).write_text("secret")
     before = git(src, "status", "--porcelain")
     repo = tmp_path / "repo"
-    assert chats.make_repo(repo, src) == 2
+    assert chats.make_repo(repo, src) == chats.LeftOut(secrets=2)
     assert files(repo) == {"a.py", ".gitignore", "new file.py", ".env.example"}
     assert git(repo, "show", "HEAD:a.py") == "2"
     assert git(src, "status", "--porcelain") == before
@@ -57,7 +58,7 @@ def test_copy_of_a_plain_folder_keeps_links_as_links(tmp_path):
     (src / "link").symlink_to(tmp_path / "outside")
     (src / "file-link").symlink_to(tmp_path / "outside" / "private.txt")
     repo = tmp_path / "repo"
-    assert chats.make_repo(repo, src) == 1
+    assert chats.make_repo(repo, src) == chats.LeftOut(secrets=1)
     assert files(repo) == {"pkg/m.py", "link", "file-link"}
     assert git(repo, "ls-tree", "HEAD", "link", "file-link").count("120000") == 2
 
@@ -70,26 +71,62 @@ def test_a_folder_its_repository_ignores_is_still_copied(tmp_path):
     assert files(tmp_path / "repo") == {"a.txt"}
 
 
-def test_too_large_folders_are_refused_and_leave_nothing(tmp_path, monkeypatch):
+def test_the_copy_is_exact(tmp_path):
     src = tmp_path / "src"
     src.mkdir()
+    odd = {"a b.txt": b"1", 'q"uote.txt': b"2", "back\\slash": b"3", "line\nbreak": b"4", "caf\u00e9": b"5", "empty": b"",
+           "crlf.txt": b"a\r\nb\r\n", "bytes.bin": bytes(range(256)) * 50, ".gitattributes": b"* text eol=lf\n"}
+    for name, data in odd.items():
+        (src / name).write_bytes(data)
+    (src / "run.sh").write_text("#!/bin/sh\n")
+    (src / "run.sh").chmod(0o755)
+    repo = tmp_path / "repo"
+    chats.make_repo(repo, src)
+    with tarfile.open(fileobj=io.BytesIO(gate.tree_archive(repo, "HEAD"))) as t:
+        got = {m.name: t.extractfile(m).read() for m in t if m.isfile()}
+        assert t.getmember("run.sh").mode == 0o755 and t.getmember("empty").mode == 0o644
+    assert got == odd | {"run.sh": b"#!/bin/sh\n"}
+
+
+MB = 10**6
+
+
+def test_too_large_folders_are_refused_and_leave_nothing(tmp_path):
+    src = tmp_path / "src"
+    (src / "data").mkdir(parents=True)
     for i in range(4):
-        (src / f"{i}.txt").write_text("x" * 100)
+        (src / "data" / f"{i}.txt").write_bytes(b"x" * 900_000)
     (tmp_path / "c").mkdir()
-    monkeypatch.setattr(chats, "MAX_BYTES", 250)
-    with pytest.raises(chats.ChatError, match="larger"):
-        chats.make_repo(tmp_path / "c" / "repo", src)
-    monkeypatch.setattr(chats, "MAX_FILES", 3)
+    with pytest.raises(chats.ChatError, match=r"has 4 MB .* room for 2 MB .*data \(4 MB\)"):
+        chats.make_repo(tmp_path / "c" / "repo", src, 2 * MB)
     with pytest.raises(chats.ChatError, match="more than 3 files"):
-        chats.make_repo(tmp_path / "c" / "repo", src)
+        chats.make_repo(tmp_path / "c" / "repo", src, 3 * gate.PAGE)
     assert list((tmp_path / "c").iterdir()) == []
+
+
+def test_large_files_git_does_not_track_are_left_out_only_when_there_is_no_room(tmp_path):
+    src = tmp_path / "src"
+    make_repo(src, {"a.py": "1\n", "tracked.bin": "t" * 1_500_000})
+    (src / "film.mp4").write_bytes(b"v" * 3 * MB)
+    (src / "new.py").write_text("n")
+    assert chats.make_repo(tmp_path / "all", src, 10 * MB) == chats.LeftOut()
+    assert "film.mp4" in files(tmp_path / "all")
+    assert chats.make_repo(tmp_path / "less", src, 2 * MB) == chats.LeftOut(large=1)
+    assert files(tmp_path / "less") == {"a.py", "tracked.bin", "new.py"}
+    with pytest.raises(chats.ChatError, match="tracked.bin"):
+        chats.make_repo(tmp_path / "none", src, 1 * MB)
+
+
+def patch_for(repo, changes) -> bytes:
+    git(repo, "reset", "-q", "--hard")          # a chat's repository has no work tree
+    return diff_for(repo, changes)
 
 
 def test_commit_patch_and_task_folder(tmp_path):
     repo = tmp_path / "c" / "repo"
     chats.make_repo(repo, None)
     base = git(repo, "rev-parse", "HEAD")
-    patch = diff_for(repo, {"hello.py": "print('hi')\n"})
+    patch = patch_for(repo, {"hello.py": "print('hi')\n"})
     new = chats.commit_patch(repo, base, patch)
     assert files(repo, new) == {"hello.py"} and git(repo, "rev-parse", f"{new}^") == base
     root = tmp_path / "c" / "tasks" / "1" / "say-hi"
@@ -112,6 +149,7 @@ def test_prompt_keeps_the_latest_history():
     assert p.rstrip().endswith("Now this") and "message 4" in p and "message 0" not in p and "left out" in p
     assert p.index("message 3") < p.index("message 4")
     assert chats.build_prompt(" Do it ", []) == "Do it\n"
+    assert "2 large file(s)" in chats.build_prompt("Do it", [], too_large=2)
 
 
 # ---- the API ----
@@ -161,7 +199,7 @@ def test_chat_from_first_message_to_follow_up(client, db, home, now, src, tmp_pa
     busy = client.post(f"/chats/{cid}/messages", json={"text": "and more"})
     assert busy.status_code == 409 and "still working" in busy.json()["detail"]
 
-    patch = diff_for(home.resolve() / "chats" / cid / "repo", {"greet.py": "print('hello')\n"})
+    patch = patch_for(home.resolve() / "chats" / cid / "repo", {"greet.py": "print('hello')\n"})
     digest = finish(db, home, job, now, patch, "accepted", "Added greet.py")
     base = f"/jobs/{job}/patches/{digest}"
     assert client.get(base + "/file", params={"path": "greet.py"}).text == "print('hello')\n"

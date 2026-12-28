@@ -123,7 +123,7 @@ function Thread({ id }: { id: string }) {
       <header className="chat-head">
         <a className="chat-back" href="#chat">‹ Chats</a>
         <h1>{chat?.title}</h1>
-        {chat && <small>{chat.folder ? <>Copy of <span className="mono">{chat.folder}</span>{chat.left_out > 0 && `, without ${chat.left_out} ${chat.left_out === 1 ? 'file that looks' : 'files that look'} like secrets`}</> : 'New project'}</small>}
+        {chat && <small>{chat.folder ? <>Copy of <span className="mono">{chat.folder}</span>{chat.left_out > 0 && `, without ${chat.left_out} ${chat.left_out === 1 ? 'file that looks' : 'files that look'} like secrets`}{chat.too_large > 0 && `, without ${chat.too_large} large ${chat.too_large === 1 ? 'file' : 'files'} git does not track`}</> : 'New project'}</small>}
       </header>
       <div className="chat-scroll" ref={scroll}>
         <div className="chat-turns" ref={inner}>

@@ -14,8 +14,8 @@ web app will later drive the same engine through a connector on the user's machi
 - A row in `sources` never holds a secret. Our code never reads a subscription login: the user signs in
   inside the unmodified CLI, and sessions mount the volume at `/login`. Only the login is shared;
   config, history and memory are new for every session.
-- One subscription per CLI. Switching between accounts of one provider to get round its limits is not
-  supported.
+- Several logins per CLI, each with a name (see [agent sessions](2026-12-27-agent-sessions-design.md)).
+  Switching between accounts of one provider to get round its limits is not supported.
 - Endpoints must speak the OpenAI Responses API. They run in Codex because Anthropic does not support
   non-Claude models in Claude Code. An endpoint's supplier id contains a digest of its URL, model and
   prices, so its prices cannot change under a running job.

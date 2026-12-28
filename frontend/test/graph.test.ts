@@ -12,7 +12,7 @@ import { swarmFacts, swarmGraph } from '../src/graph/swarm';
 import { moments, networkFacts, networkGraph, worldFacts, worldGraph } from '../src/graph/world';
 
 const at = (min: number) => new Date(Date.UTC(2026, 11, 20, 10, min)).toISOString();
-const agent = (id: string, over: Partial<WorldAgent> = {}): WorldAgent => ({ id, role: 'work', source: 'my-api', state: 'succeeded', started_at: at(1), ended_at: at(5), patch: true, verdict: 'pass', built_on: null, ...over });
+const agent = (id: string, over: Partial<WorldAgent> = {}): WorldAgent => ({ id, name: 'Flint', role: 'work', source: 'my-api', state: 'succeeded', started_at: at(1), ended_at: at(5), patch: true, verdict: 'pass', built_on: null, ...over });
 const swarm = (id: string, over: Partial<WorldSwarm> = {}): WorldSwarm => ({
   job_id: id, name: `task-${id}`, state: 'closed', outcome: 'accepted', reason: null, strategy: 'adaptive_swarm', created_at: at(0), closed_at: at(10),
   spent_micros: 0, cancel_requested: false, typed: false, tested: null, chat_id: null, experiment: null, agents: [], ...over,

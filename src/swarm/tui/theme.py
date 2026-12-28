@@ -1,0 +1,57 @@
+"""The look of the terminal app. The background stays the terminal's own, light or dark, so every colour
+here must be readable on both."""
+from __future__ import annotations
+
+GREEN, SAND, TEAL = "#6f9a4d", "#b39b6b", "#3f8f98"       # the three pebbles
+AMBER, RED, MUTED, LINE = "#cf8f1f", "#cf5a47", "#8b8678", "#77725f"
+AGENTS = ("#e0603a", "#5b7fe8", "#b0689a", "#3f8f98", "#cf8f1f", "#6f9a4d")      # one agent after the other
+
+
+def agent_colour(nth: int) -> str:
+    return AGENTS[nth % len(AGENTS)]
+
+
+PROMPT, DOT, UNDER, MODE = "❯", "●", "⎿", "▸▸"
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+CSS = f"""
+Screen {{ background: ansi_default; color: ansi_default; }}
+* {{ scrollbar-size-vertical: 1;
+        scrollbar-background: ansi_default; scrollbar-background-hover: ansi_default;
+        scrollbar-background-active: ansi_default;
+        scrollbar-color: {LINE}; scrollbar-color-hover: {MUTED}; scrollbar-color-active: {MUTED}; }}
+#feed {{ height: 1fr; padding: 1 1 0 1; background: ansi_default; }}
+#feed > Static {{ height: auto; margin-bottom: 1; background: ansi_default; }}
+#feed > .mine {{ background: #45423a; color: #f4efe2; }}
+#ask {{ height: auto; border-top: solid {LINE}; border-bottom: solid {LINE}; background: ansi_default; }}
+#ask > Static {{ width: 2; background: ansi_default; }}
+#prompt {{ height: auto; max-height: 10; border: none; padding: 0; background: ansi_default; color: ansi_default; }}
+#prompt:focus {{ border: none; }}
+#prompt .text-area--cursor-line {{ background: ansi_default; }}
+#prompt .text-area--placeholder {{ color: {MUTED}; }}
+#menu {{ height: auto; max-height: 9; border: none; padding: 0 1; background: ansi_default; display: none; }}
+#menu:focus {{ border: none; }}
+#menu > .option-list--option-highlighted {{ background: ansi_default; color: {GREEN}; text-style: bold; }}
+#foot {{ height: 1; padding: 0 2; background: ansi_default; }}
+DiffScreen {{ background: ansi_default; }}
+DiffScreen VerticalScroll {{ height: 1fr; padding: 1 2; background: ansi_default; }}
+.bar {{ height: 1; padding: 0 2; background: ansi_default; }}
+.keys {{ height: 1; padding: 0 2; color: {MUTED}; background: ansi_default; }}
+Agents, Graph, Panel {{ background: ansi_default; }}
+#columns {{ height: 1fr; border-top: solid {LINE}; background: ansi_default; }}
+#columns > Vertical {{ background: ansi_default; border-left: solid {LINE}; }}
+#columns > Vertical:first-child {{ border-left: none; }}
+#one {{ width: 27%; min-width: 22; }}
+#two {{ width: 27%; min-width: 22; }}
+#three {{ width: 1fr; }}
+#columns Static {{ height: auto; padding: 0 1; margin-bottom: 1; background: ansi_default; }}
+#columns OptionList {{ height: 1fr; border: none; padding: 0; background: ansi_default;
+                      text-wrap: nowrap; text-overflow: ellipsis; }}
+#columns OptionList > .option-list--option-highlighted {{ background: ansi_default; color: ansi_default; text-style: bold; }}
+#columns OptionList:focus > .option-list--option-highlighted {{ background: #45423a; color: #f4efe2; text-style: none; }}
+Panel VerticalScroll {{ height: 1fr; padding: 1 2; background: ansi_default; }}
+Panel VerticalScroll > Static {{ height: auto; background: ansi_default; }}
+Panel VerticalScroll > .chosen {{ background: #45423a; color: #f4efe2; }}
+#canvas {{ height: 1fr; background: ansi_default; }}
+#about {{ height: 2; padding: 0 2; background: ansi_default; }}
+"""

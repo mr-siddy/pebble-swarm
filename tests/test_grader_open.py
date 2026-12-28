@@ -27,6 +27,7 @@ def project(tmp_path, files):
         (src / name).write_text(text)
     repo = tmp_path / "c" / "repo"
     chats.make_repo(repo, src)
+    git(repo, "reset", "-q", "--hard")          # diff_for needs a work tree; a chat's repository has none
     root = tmp_path / "c" / "tasks" / "1" / "typed"
     chats.write_task(root, git(repo, "rev-parse", "HEAD"), "Do it")
     return load_task(root), repo

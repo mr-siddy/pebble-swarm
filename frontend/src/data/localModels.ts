@@ -50,3 +50,11 @@ export const whereToRun = (command: string) => (command.startsWith('uv run ') ? 
 
 /** What the connect form opens with: the free model for someone who has nothing connected. Null: not known yet. */
 export const firstChoice = (sources: Source[] | null): 'local' | 'claude-login' => (sources && !sources.length ? 'local' : 'claude-login');
+
+/** The name for one more login of a CLI: the CLI's own, then claude-2, claude-3 and so on. */
+export function loginName(agent: string, sources: Source[]): string {
+  const taken = new Set(sources.map((s) => s.name));
+  let name = agent;
+  for (let n = 2; taken.has(name); n++) name = `${agent}-${n}`;
+  return name;
+}

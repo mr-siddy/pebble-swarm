@@ -69,7 +69,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, ConfigDict
 
-from swarm import chats, connecting, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, ollama, sources, store, strategies, webui
+from swarm import capacity, chats, connecting, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, sources, store, strategies, webui
 from swarm.agents import AGENT_IMAGE, AGENTS, AUTH_MODES
 from swarm.config import Settings, command, instance_id
 from swarm.money import format_micros, usd_to_micros
@@ -457,9 +457,11 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
                clock: Callable[[], datetime] = utcnow,
                image_exists: Callable[[str], bool] = docker_image_exists,
                logged_in: Callable[[str, str, str], bool] = docker_logged_in,
-               unreached: Callable[[str], str] | None = None) -> FastAPI:
+               unreached: Callable[[str], str] | None = None,
+               project_room: Callable[[], int] = lambda: capacity.LEAST_ROOM) -> FastAPI:
     """The API app. `config` defaults to the rate file plus keys/tokens visible in this process's
-    environment (swarmd passes it explicitly). `clock` is kept on app.state.clock. `unreached`: see swarm.connecting."""
+    environment (swarmd passes it explicitly). `clock` is kept on app.state.clock. `unreached`: see swarm.connecting.
+    `project_room`: the largest project agents can get now, in bytes."""
     if config is None:
         config = default_config(settings)
     if conn_factory is None:
@@ -601,14 +603,16 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
 
         with conn_factory() as conn:
             try:
-                job_id = chats.send(conn, config.home, objects, config.tenant, chat_id, req.text, folder, start, new=new)
+                job_id = chats.send(conn, config.home, objects, config.tenant, chat_id, req.text, folder, start, new=new,
+                                    room=project_room() if folder else None)
+                kept = chats.show(conn, config.tenant, chat_id)
             except chats.ChatBusy as e:
                 raise HTTPException(status_code=409, detail=str(e)) from None
             except chats.ChatError as e:
                 raise _bad(str(e)) from None
             except LookupError:
                 raise HTTPException(status_code=404, detail="no such chat") from None
-        return {"id": str(chat_id), "job_id": str(job_id)}
+        return {"id": str(chat_id), "job_id": str(job_id), "left_out": kept["left_out"], "too_large": kept["too_large"]}
 
     @app.get("/chats")
     def list_chats() -> dict:
@@ -725,8 +729,38 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
     def list_sources(request: Request) -> dict:
         with conn_factory() as conn:
             return {"sources": [_source(conn, config, s, now(request)) for s in sources.list_all(conn)],
-                    "agent_image": config.agent_image,
-                    "login_volumes": {a: logins.volume_name(config.instance, a) for a in AGENTS}}
+                    "agent_image": config.agent_image}
+
+    def signed_in(source: sources.Source) -> bool:
+        if not image_exists(config.agent_image):
+            raise _bad(f"image {config.agent_image} is not available locally; build it first")
+        return logged_in(source.agent, sources.login_volume(config.instance, source.supplier), config.agent_image)
+
+    @app.get("/logins/{agent}")
+    def where_to_sign_in(agent: str, name: str | None = None) -> dict:
+        """Where `connect` lets the CLI store a login of this name, if it may be used."""
+        try:
+            source = sources.build(kind="subscription", agent=agent, model="-", name=name)
+            with conn_factory() as conn:
+                source = sources.resolve(conn, source)
+        except sources.SourceConflict as e:
+            raise HTTPException(status_code=409, detail=str(e)) from None
+        except sources.SourceError as e:
+            raise _bad(str(e)) from None
+        return {"name": source.name, "volume": sources.login_volume(config.instance, source.supplier),
+                "image": config.agent_image}
+
+    @app.post("/sources/{name}/check")
+    def check_source(name: str) -> dict:
+        """Whether a subscription's CLI has a login stored. It asks the CLI offline, so a login that the
+        provider has ended meanwhile still counts."""
+        with conn_factory() as conn:
+            source = sources.get(conn, name)
+        if source is None:
+            raise HTTPException(status_code=404, detail=f"no connected source named {name!r}")
+        if source.kind != "subscription":
+            raise _bad(f"{name} is not a subscription: it has no login to check")
+        return {"name": name, "logged_in": signed_in(source)}
 
     def connect(req: ConnectRequest, t: datetime) -> dict:
         model = req.model or (_default_model(config, req.agent, req.kind == "subscription")
@@ -739,11 +773,14 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
                 output_per_mtok=_price(req.output_usd_per_mtok, "output price"))
         except sources.SourceError as e:
             raise _bad(str(e)) from None
-        if source.kind == "subscription":
-            if not image_exists(config.agent_image):
-                raise _bad(f"image {config.agent_image} is not available locally; build it first")
-            if not logged_in(source.agent, logins.volume_name(config.instance, source.agent), config.agent_image):
-                raise _bad(f"{source.agent} is not logged in; run `{say} connect {source.agent}`")
+        with conn_factory() as conn:
+            try:
+                source = sources.resolve(conn, source)
+            except sources.SourceConflict as e:
+                raise HTTPException(status_code=409, detail=str(e)) from None
+        if source.kind == "subscription" and not signed_in(source):
+            named = f" --name {source.name}" if source.name != source.agent else ""
+            raise _bad(f"{source.name} is not logged in; run `{say} connect {source.agent}{named}`")
         with conn_factory() as conn:
             if source.kind == "api":
                 _check_api_source(conn, config, config.rate_version, source.agent, source.supplier, source.model)
@@ -787,7 +824,7 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
                 raise HTTPException(status_code=409, detail=str(e)) from None
         if source is None:
             raise HTTPException(status_code=404, detail=f"no connected source named {name!r}")
-        return {"name": name, "login_volume": (logins.volume_name(config.instance, source.agent)
+        return {"name": name, "login_volume": (sources.login_volume(config.instance, source.supplier)
                                                if source.kind == "subscription" else None)}
 
     @app.get("/jobs/{job_id}")
@@ -1056,7 +1093,8 @@ def job_status(conn: psycopg.Connection, job_id: UUID, now: datetime) -> dict:
     if view.baseline is not None:
         b = view.baseline
         out["baseline"] = {"ok": b.ok, "check_seconds": b.check_seconds, "visible_tests": b.visible_tests}
-    out["sessions"] = [_session(s) for s in view.sessions]
+    called = names.of_job(conn, job_id)
+    out["sessions"] = [_session(s) | {"name": called[s.attempt_id]} for s in view.sessions]
     out["running_sessions"] = view.running_attempts
     best = strategy.best_candidate(view)
     out["best"] = _session(best) if best is not None else None

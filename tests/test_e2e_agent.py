@@ -18,7 +18,7 @@ import httpx
 import pytest
 from psycopg.conninfo import make_conninfo
 
-from swarm import leases, metering, scheduler
+from swarm import activity, leases, metering, scheduler
 from swarm.agents import AgentRun, build_run
 from swarm.gate import build_candidate
 from swarm.gateway import build_image
@@ -170,6 +170,11 @@ def session(sandbox, image, task, attempt, run, network, timeout_s=240):
                        name=f"{PREFIX}-agent-{uuid4().hex[:8]}", poll_s=1.0)
 
 
+def steps(db, attempt) -> list[tuple]:
+    return [(s["kind"], s["text"], s["detail"], s["ok"])
+            for s in activity.of_attempts(db, [attempt.attempt_id]).get(attempt.attempt_id, [])]
+
+
 def settled(db, attempt_id, timeout_s=10.0) -> None:
     """Usage is recorded just after the last byte is sent: wait for every reservation to settle."""
     deadline = time.monotonic() + timeout_s
@@ -284,6 +289,11 @@ def test_claude_code_api_mode_multi_turn_fixes_the_bug(sandbox, agent_image, sta
 
     check_metering(db, attempt, len(reqs),
                    [Usage(x["input_tokens"], x["output_tokens"], 700, 0) for x in CLAUDE_TURNS])
+    check = CLAUDE_TURNS[3]["tool_calls"][0]["input"]["command"]
+    assert steps(db, attempt) == [
+        ("run", "cat src/calc.py", "", True), ("read", "src/calc.py", "", True),
+        ("say", "add() subtracts; fixing it.", "", True), ("edit", "src/calc.py", "+1 −1", True),
+        ("run", check, "", True), ("say", "Fixed add() in src/calc.py.", "", True)]
 
     assert result.handoff == "start notes\n"
     gate = build_candidate(repo, t.base_commit, result.patch, t.allowed_paths, t.protected)
@@ -344,6 +354,9 @@ def test_codex_api_mode_multi_turn_fixes_the_bug(sandbox, agent_image, stack, db
 
     check_metering(db, attempt, len(reqs),
                    [Usage(x["input_tokens"], x["output_tokens"], 500, 0) for x in CODEX_TURNS])
+    assert [x[:2] for x in steps(db, attempt)] == [
+        ("run", "cat src/calc.py"), ("edit", "src/calc.py"), ("run", CODEX_TURNS[2]["tool_calls"][0]["input"]["cmd"]),
+        ("say", "Fixed add() in src/calc.py.")]
 
     gate = build_candidate(repo, t.base_commit, result.patch, t.allowed_paths, t.protected)
     assert gate.ok, (gate.reason, result.patch)

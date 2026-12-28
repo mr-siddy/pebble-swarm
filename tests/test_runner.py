@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from swarm import faults, ledger, leases, metering, receipts, store
+from swarm import capacity, faults, ledger, leases, metering, receipts, store
 from swarm.agents import CliResult
 from swarm.db import connect
 from swarm.grader import Baseline, GradeResult, Stage
@@ -575,6 +575,52 @@ def test_max_parallel_sessions_is_respected(db, make, home):
     run(db, runner, job1)
     run(db, runner, job2)
     assert_closed(db, job2, runner, "accepted", home)
+
+
+def crowd(db, make, host, n=5, need=None):
+    """`n` jobs whose sessions do not end by themselves; how many run at once on `host`, and their specs."""
+    gate = threading.Event()
+    sessions = FakeSessions(Step(FIX, block=gate))
+    room = capacity.Capacity(lambda: "", lambda: 1)
+    room.host = lambda: host
+    made = [make(FakeGrader(), sessions, max_parallel=None) for _ in range(n)]
+    runner = made[0][1]
+    runner.room = room
+    for _ in range(6 * n):
+        if not runner.step():
+            runner._wake.wait(0.05)
+            runner._wake.clear()
+    running = len(store.running_attempts(db))
+    gate.set()
+    return running, sessions.specs
+
+
+GB = capacity.GB
+
+
+@pytest.mark.parametrize("host,agents", [
+    (capacity.Host(16, 64 * GB, 60 * GB, 0.5), 5),        # room for all
+    (capacity.Host(8, 8 * GB, 4 * GB, 0.5), 3),           # memory for three
+    (capacity.Host(2, 64 * GB, 60 * GB, 0.5), 2),         # a second one, then the processors have enough to do
+    (capacity.Host(8, 8 * GB, 0, 99.0), 1),               # a full computer still works, one at a time
+    (None, 1),                                            # it cannot be asked
+])
+def test_the_computer_decides_how_many_agents_run(db, make, host, agents):
+    running, specs = crowd(db, make, host)
+    assert running == agents
+    assert all(s.size == capacity.container(host, s.usage.need - GB, s.usage.need) for s in specs[:agents])
+
+
+def test_what_agents_took_is_remembered(db, make, home):
+    assert capacity.learned(db, "claude") == capacity.FIRST_GUESS
+
+    class Measured(FakeSessions):
+        def __call__(self, sandbox, db_url, spec, clock=None, **kw):
+            spec.usage.seen({"anon": 400_000_000, "shmem": 7})
+            return super().__call__(sandbox, db_url, spec, clock, **kw)
+    job, runner = make(FakeGrader(), Measured(Step(FIX)))
+    run(db, runner, job)
+    assert capacity.learned(db, "claude") == capacity.learned(db, "another") == 500_000_000
 
 
 # ---- crash recovery -------------------------------------------------------------------------

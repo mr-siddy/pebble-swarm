@@ -2,8 +2,10 @@
 artifact checked out, the CLI run headless, a lease watcher, and the patch collected.
 
 Container: the grader's `DockerSandbox` hardening (read-only rootfs, caps dropped, tini, IPC
-off, pid/memory/fsize limits, root-side runner) with the agent's needs: `spec.network`, 4 GiB of
-memory, a 2 GiB `/work` and a 1 GiB exec-allowed `HOME` (Node and codex's helper binaries).
+off, pid/memory/fsize limits, root-side runner) with the agent's needs: `spec.network`, processors,
+memory and a `/work` as large as `swarm.capacity` says for this computer and project, and a 1 GiB
+exec-allowed `HOME` (Node and codex's helper binaries). How much memory it really takes is noted in
+`spec.usage` while it runs: the scheduler plans with it.
 
 Workspace: `/work/repo` is the base tree with the parent patch applied (`gate.build_candidate`,
 exactly what the grader would build) plus `HANDOFF.md`, committed once by uid 1000 so the agent
@@ -23,10 +25,11 @@ changes count. When the CLI exits on its own the session is `completed` whatever
 which is a `timeout`. `error` means the runner could not report on, or stop, the agent.
 Stopping kills every uid-1000 process; then the workspace is collected.
 
-Collection never trusts anything the agent controls: the repo's `.git` is ignored. The work tree
-is tarred by root (`tar` stores symlinks as links, never follows them) and the patch is computed
-on the host from the tar's contents against the task repo's base commit, in a scratch index and
-object directory (the task repo is not modified). The patch is relative to the BASE commit (so
+Collection never trusts anything the agent controls: the repo's `.git` is ignored. Root compares the
+work tree with a list of the base commit's files that the agent cannot reach, and sends out only what is
+different (`collect_script.py`; symlinks as links, never followed). The patch is computed on the host from
+that and the task repo's base commit, in a scratch index and object directory (the task repo is not
+modified). The patch is relative to the BASE commit (so
 it contains the parent patch plus the agent's changes), is `git diff --binary` (binary, new,
 deleted and mode changes included), and leaves out `HANDOFF.md`, which is returned separately.
 Caches that python and pytest write by themselves (`__pycache__/`, `.pytest_cache/`) are left out
@@ -35,26 +38,27 @@ Paths outside `allowed_paths` are collected too: the grader's gate rejects them 
 """
 from __future__ import annotations
 
-import hashlib
 import io
+import logging
 import os
 import shlex
 import tarfile
 import tempfile
 import time
-import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 from uuid import UUID
 
-from swarm import db, leases
+from swarm import activity, capacity, db, leases
 from swarm.agents import AGENT_IMAGE, LOGIN_DIR, OUTPUT_PATHS, AgentRun, CliResult, parse_cli_output
-from swarm.gate import _git, build_candidate
+from swarm.gate import _git, build_candidate, entries, write_blob
 from swarm.grader import repo_path
-from swarm.sandbox import RUNNER_UID, DockerSandbox, Mount, SandboxError, SandboxSpec, retag_tar
+from swarm.sandbox import RUNNER_UID, DockerSandbox, Mount, SandboxError, SandboxSpec
 from swarm.tasks import CACHE_DIRS, Task
+
+log = logging.getLogger("swarm.session")
 
 HANDOFF = "HANDOFF.md"
 WORK = "/work"
@@ -64,12 +68,15 @@ STATE = "/tmp/swarm-session"          # root-only (0700) under the sticky /tmp
 MARKER = f"{STATE}/marker"
 RESULT = f"{STATE}/runner.json"
 POLL_S = 15.0
+LOOK_S = 2.0                          # how often the agent's output is read for its steps
+LOOK_BYTES = 1024 * 1024
 STOP_WAIT_S = 30.0                    # how long the runner may take to report after a stop
 RUNNER_GRACE_S = 60                   # the runner's own timeout backstop beyond session_timeout_s
 SETUP_TIMEOUT_S = 120
 MAX_HANDOFF_BYTES = 256 * 1024
-AGENT_SANDBOX = dict(cpus=2.0, memory="4g", pids_limit=1024, tmp_size="1g", work_size="2g",
-                     home_size="1g", home_exec=True)
+BASE = f"{STATE}/base"
+AGENT_SANDBOX = dict(pids_limit=1024, tmp_size="1g", home_size="1g", home_exec=True, background=True)
+COLLECT = Path(__file__).with_name("collect_script.py").read_text()
 GIT_IDENTITY = ("swarm", "swarm@localhost")
 
 
@@ -88,6 +95,8 @@ class SessionSpec:
     session_timeout_s: int
     idle_timeout_s: int = 600
     login_volume: str | None = None   # a subscription's login volume, mounted at LOGIN_DIR
+    size: capacity.Size = capacity.container(None, 0)
+    usage: capacity.Usage = field(default_factory=capacity.Usage)    # written while it runs
 
 
 @dataclass(frozen=True)
@@ -120,14 +129,18 @@ def run_session(sandbox: DockerSandbox, db_url: str, spec: SessionSpec,
         sandbox.destroy(handle)   # a leftover from a crashed run of this attempt
         mounts = (Mount(Path(spec.login_volume), LOGIN_DIR, read_only=False),) if spec.login_volume else ()
         sandbox.create(SandboxSpec(image=image, name=handle, network=spec.network, mounts=mounts,
-                                   labels={"swarm.attempt": str(spec.attempt_id)}, **AGENT_SANDBOX))
+                                   labels={"swarm.attempt": str(spec.attempt_id)}, cpus=spec.size.cpus,
+                                   memory=spec.size.memory, work_size=spec.size.work, **AGENT_SANDBOX))
         _prepare(sandbox, handle, base.archive, spec)
+        del base            # as large as the project, and the session can take an hour
         if leases.renew(conn, spec.attempt_id, clock()):
             ended_by, exit_code = _run_and_watch(sandbox, handle, conn, spec, clock, poll_s)
         else:
             ended_by, exit_code = "lease_lost", -1
-        tree = sandbox.root(handle, ["tar", "-c", "--exclude=.git", "-C", REPO, "."])
-        patch, handoff = workspace_patch(repo, spec.task.base_commit, tree)
+        with tempfile.TemporaryFile() as changed:
+            sandbox.root(handle, ["python3", "-I", "-c", COLLECT, REPO, BASE], out=changed)
+            changed.seek(0)
+            patch, handoff = workspace_patch(repo, spec.task.base_commit, changed)
         agent, model = _agent_and_model(spec.run)
         cli = parse_cli_output(agent, sandbox.read_file(handle, spec.run.output_path), model=model)
         return SessionResult(patch, handoff, cli, exit_code, ended_by, time.monotonic() - start)
@@ -150,7 +163,7 @@ def _check(spec: SessionSpec) -> None:
 
 
 def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: SessionSpec) -> None:
-    sandbox.put_tree(handle, REPO, _with_handoff(base_archive, spec.handoff.encode()), RUNNER_UID)
+    sandbox.put_tree(handle, REPO, base_archive, RUNNER_UID, {HANDOFF: spec.handoff.encode()})
     name, email = GIT_IDENTITY
     init = sandbox.exec(handle, (
         "git init -q -b main && git config user.name " + shlex.quote(name)
@@ -169,6 +182,9 @@ def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: Ses
                           "/dev/null", spec.run.output_path])
     sandbox.root(handle, ["mkdir", "-m", "700", STATE])
     sandbox.root(handle, ["touch", MARKER])
+    # now, not at the end: the agent could have filled /tmp by then
+    sandbox.root(handle, ["sh", "-c", 'cat > "$1"', "sh", BASE],
+                 stdin=manifest(repo_path(spec.task), spec.task.base_commit))
 
 
 def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
@@ -180,8 +196,13 @@ def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
     t0 = last_progress = next_check = time.monotonic()
     next_check += poll_s
     ended_by = None
+    steps, next_look = _Steps(sandbox, handle, conn, spec, clock), t0
     while not sandbox.finished(ex):
         now = time.monotonic()
+        if now >= next_look:
+            steps.look()
+            _note_memory(sandbox, handle, spec)
+            next_look = time.monotonic() + LOOK_S
         if now - t0 >= spec.session_timeout_s:
             ended_by = "timeout"
             break
@@ -205,12 +226,51 @@ def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
     deadline = time.monotonic() + STOP_WAIT_S
     while not sandbox.finished(ex) and time.monotonic() < deadline:
         time.sleep(0.1)
+    steps.finish()
     result = sandbox.spawn_result(handle, RESULT)
     if result is None or result.unkillable:
         return "error", -1 if result is None else result.exit_code
     if ended_by is None:
         ended_by = "timeout" if result.exit_code == 124 or result.timed_out else "completed"
     return ended_by, result.exit_code
+
+
+def _note_memory(sandbox: DockerSandbox, handle: str, spec: SessionSpec) -> None:
+    try:
+        spec.usage.seen(sandbox.memory(handle))
+    except Exception as e:  # noqa: BLE001 - only for planning the next sessions
+        log.debug("session %s: its memory is not known: %r", spec.attempt_id, e)
+
+
+class _Steps:
+    """Follows the agent's output and records its steps. They are only for showing, so trouble here ends the
+    following, never the session."""
+
+    def __init__(self, sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec, clock) -> None:
+        self.sandbox, self.handle, self.conn, self.spec, self.clock = sandbox, handle, conn, spec, clock
+        self.reader, self.offset, self.broken = activity.Reader(_agent_and_model(spec.run)[0], REPO), 0, False
+
+    def look(self) -> int:
+        """Read what is new, at most LOOK_BYTES; how much that was."""
+        if self.broken:
+            return 0
+        try:
+            # the file is in root's /work: the agent can write to it but not put a link in its place
+            new = self.sandbox.root(self.handle, ["sh", "-c", 'tail -c "+$1" "$2" | head -c "$3"', "sh",
+                                                  str(self.offset + 1), self.spec.run.output_path, str(LOOK_BYTES)])
+            self.offset += len(new)
+            if steps := self.reader.feed(new):
+                activity.store(self.conn, self.spec.attempt_id, steps, self.clock())
+            return len(new)
+        except Exception as e:  # noqa: BLE001
+            log.warning("session %s: its steps are no longer followed: %r", self.spec.attempt_id, e)
+            self.broken = True
+            return 0
+
+    def finish(self) -> None:
+        for _ in range(32):      # the end of the output, up to a bound: the agent may have printed without end
+            if self.look() < LOOK_BYTES:
+                return
 
 
 def _last_progress(conn, attempt_id: UUID):
@@ -238,20 +298,6 @@ def _agent_and_model(run: AgentRun) -> tuple[str, str]:
 # --- tars ------------------------------------------------------------------------------------
 
 
-def _with_handoff(archive: bytes, handoff: bytes) -> bytes:
-    """The base tree archive with HANDOFF.md (replacing any in the tree) at the root."""
-    out = io.BytesIO()
-    with tarfile.open(fileobj=io.BytesIO(archive)) as tin, \
-            tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tout:
-        for m in tin.getmembers():
-            if m.name != HANDOFF:
-                tout.addfile(m, tin.extractfile(m) if m.isfile() else None)
-        info = tarfile.TarInfo(HANDOFF)
-        info.size, info.mode, info.mtime = len(handoff), 0o644, 0
-        tout.addfile(info, io.BytesIO(handoff))
-    return retag_tar(out.getvalue(), RUNNER_UID)
-
-
 def _home_tar(files: dict[str, bytes]) -> bytes:
     """run.files as a tar relative to HOME: owned by uid 1000, files 0600, new dirs 0700."""
     rel = {p[len(HOME) + 1:]: data for p, data in files.items()}
@@ -272,6 +318,12 @@ def _home_tar(files: dict[str, bytes]) -> bytes:
 # --- collection ------------------------------------------------------------------------------
 
 
+def manifest(repo: Path, base: str) -> bytes:
+    """The base commit's files, for `collect_script`. Without HANDOFF.md, so that it is always sent."""
+    return b"".join(f"{mode} {sha}\t".encode() + os.fsencode(path) + b"\0"
+                    for mode, sha, path, _ in entries(repo, base) if path != HANDOFF)
+
+
 def _clean_name(name: str) -> str | None:
     parts = [p for p in name.split("/") if p not in ("", ".")]
     if not parts or ".." in parts or any(p.lower() == ".git" for p in parts):
@@ -279,67 +331,46 @@ def _clean_name(name: str) -> str | None:
     return "/".join(parts)
 
 
-def _workspace_entries(tree: bytes) -> dict[str, tuple[str, bytes]]:
-    """{path: (git mode, content)} for regular files and symlinks in a workspace tar. Hard links
-    resolve to their target's content; other file types (fifos, devices) are skipped."""
-    entries: dict[str, tuple[str, bytes]] = {}
-    with tarfile.open(fileobj=io.BytesIO(tree)) as tar:
-        for m in tar:
-            name = _clean_name(m.name)
-            if name is None:
+def _changes(changed: BinaryIO, tracked: set[bytes], objects: Path) -> tuple[bytes, str]:
+    """(lines for `git update-index --index-info`, handoff) from what `collect_script` wrote. Contents go into
+    `objects`. Files in tool cache directories count only if the base commit tracks them."""
+    gone, new, handoff = [], [], ""
+    with tarfile.open(fileobj=changed, mode="r|") as tar:
+        for nth, m in enumerate(tar):
+            if nth == 0:
+                gone = [p for p in tar.extractfile(m).read().split(b"\0") if p]
                 continue
-            if m.isreg():
-                entries[name] = ("100755" if m.mode & 0o111 else "100644", tar.extractfile(m).read())
-            elif m.issym():
-                entries[name] = ("120000", os.fsencode(m.linkname))
-            elif m.islnk():
-                target = entries.get(_clean_name(m.linkname) or "")
-                if target is not None:
-                    entries[name] = target
-    return entries
+            name = _clean_name(m.name)
+            if name is None or not (m.isreg() or m.issym()):
+                continue
+            if name == HANDOFF:
+                handoff = tar.extractfile(m).read(MAX_HANDOFF_BYTES).decode("utf-8", "replace") if m.isreg() else ""
+                continue
+            path = os.fsencode(name)
+            if path not in tracked and CACHE_DIRS.intersection(name.split("/")[:-1]):
+                continue
+            mode = "120000" if m.issym() else "100755" if m.mode & 0o111 else "100644"
+            data = os.fsencode(m.linkname) if m.issym() else tar.extractfile(m).read()
+            new.append(f"{mode} {write_blob(objects, data)}\t".encode() + path + b"\0")
+    # removed ones first: a file may have taken the place of a folder, or a folder that of a file
+    return b"".join([b"0 " + b"0" * 40 + b"\t" + p + b"\0" for p in gone] + new), handoff
 
 
-def _write_blob(objects: Path, data: bytes) -> str:
-    raw = b"blob %d\0" % len(data) + data
-    sha = hashlib.sha1(raw).hexdigest()
-    path = objects / sha[:2] / sha[2:]
-    if not path.exists():
-        path.parent.mkdir(exist_ok=True)
-        path.write_bytes(zlib.compress(raw))
-    return sha
-
-
-def _drop_new_caches(repo: Path, base: str, entries: dict[str, tuple[str, bytes]]) -> None:
-    """Leave out files in tool cache directories, except those the base commit tracks."""
-    caches = [p for p in entries if CACHE_DIRS.intersection(p.split("/")[:-1])]
-    if caches:
-        tracked = set(_git(repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", base).stdout.split(b"\0"))
-        for p in caches:
-            if os.fsencode(p) not in tracked:
-                del entries[p]
-
-
-def workspace_patch(repo: Path, base: str, tree: bytes) -> tuple[bytes, str]:
-    """(patch, handoff) for a workspace tar: `git diff --binary base` of the tree's files,
+def workspace_patch(repo: Path, base: str, changed: BinaryIO) -> tuple[bytes, str]:
+    """(patch, handoff) for the changes `collect_script` found: `git diff --binary base` of the workspace,
     HANDOFF.md excluded from the patch and returned as text ("" if absent or not a file)."""
-    entries = _workspace_entries(tree)
-    handoff_entry = entries.pop(HANDOFF, None)
-    _drop_new_caches(repo, base, entries)
-    handoff = ""
-    if handoff_entry is not None and handoff_entry[0] != "120000":
-        handoff = handoff_entry[1][:MAX_HANDOFF_BYTES].decode("utf-8", "replace")
     fmt = _git(repo, "rev-parse", "--show-object-format").stdout.decode().strip()
     if fmt != "sha1":
         raise ValueError(f"unsupported object format {fmt!r}")
     objects = _git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.decode().strip()
+    tracked = set(_git(repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", base).stdout.split(b"\0"))
     with tempfile.TemporaryDirectory(prefix="swarm-session-") as tmp:
         objdir = Path(tmp, "objects")
         objdir.mkdir()
         env = {"GIT_INDEX_FILE": f"{tmp}/index", "GIT_OBJECT_DIRECTORY": str(objdir),
                "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects}
-        info = b"".join(f"{mode} {_write_blob(objdir, data)}\t".encode() + os.fsencode(path) + b"\0"
-                        for path, (mode, data) in sorted(entries.items()))
-        _git(repo, "read-tree", "--empty", env=env)
+        info, handoff = _changes(changed, tracked, objdir)
+        _git(repo, "read-tree", base, env=env)
         if info:
             _git(repo, "update-index", "--add", "-z", "--index-info", env=env, stdin=info)
         patch = _git(repo, "diff", "--cached", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv",

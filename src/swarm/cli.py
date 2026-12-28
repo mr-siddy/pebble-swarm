@@ -3,10 +3,10 @@ except `verify`, `tasks seed` and `rates seed`, which work locally. Every API ca
 `Authorization: Bearer <token>` with the token swarmd wrote to $SWARM_HOME/api-token (default
 ~/.swarm, or ~/.pebble-swarm when installed), so the CLI must run as a user who can read swarmd's home.
 
-    swarm connect claude|codex [--api] [--model M] [--parallel N]
+    swarm connect claude|codex [--name N] [--api] [--model M] [--parallel N]     (a new name adds another login)
     swarm connect ollama --model M [--context N]         (makes the model ready for Codex and checks it)
     swarm connect lmstudio --model M | swarm connect endpoint --name N --base-url URL --model M
-    swarm sources | swarm disconnect <name>
+    swarm sources [--check] | swarm disconnect <name>
     swarm submit tasks/<name> [--source NAME | --source ROLE=NAME]...      (default: every source)
     swarm submit tasks/<name> --agent claude|codex [--auth api|owner_subscription] [--model M]
                  [--cap USD] [--reserve USD] [--ttl 30m] [--session-timeout 10m] [--idle-timeout 5m]
@@ -148,7 +148,7 @@ def _print_status(s: dict) -> None:
     typer.echo(f"sessions {len(s['sessions'])} finished, {s.get('running_sessions', 0)} running")
     for i, x in enumerate(s["sessions"], 1):
         patch = (x["patch_digest"] or "-")[:12]
-        typer.echo(f"  {i}. {_label(s.get('strategy'), x):<12} {x.get('source') or '-':<12} {x['ended_by']:<10} patch {patch:<12} screen {x['screen_verdict'] or '-':<16} "
+        typer.echo(f"  {i}. {x.get('name') or '-':<9} {_label(s.get('strategy'), x):<12} {x.get('source') or '-':<12} {x['ended_by']:<10} patch {patch:<12} screen {x['screen_verdict'] or '-':<16} "
                    f"cost {_money(x['cost_micros'])}" + (" LOST" if x["lost"] and x["ended_by"] != "superseded" else ""))
     paid = {x["name"] for x in s.get("sources") or [] if x.get("kind") == "api"}
     if s["outcome"] == "no_candidate" and any(x.get("source") in paid and not x["cost_micros"] for x in s["sessions"]):
@@ -262,7 +262,8 @@ def connect(
     name: Optional[str] = typer.Option(None, "--name", help="Name of the source (default: from the target; "
                                                                 "for Ollama, from the model)."),
     parallel: Optional[int] = typer.Option(
-        None, "--parallel", help="Most sessions at once (default: subscription 2, API 4, endpoint 1)."),
+        None, "--parallel", help="Most sessions at once (default: Claude subscription 2, API 4, endpoint 1). "
+                                       "A Codex subscription always runs 1."),
     base_url: Optional[str] = typer.Option(None, "--base-url", help="Endpoint URL up to /v1."),
     key_env: Optional[str] = typer.Option(
         None, "--key-env", help="Name of the variable in swarmd's environment that holds the endpoint's key."),
@@ -274,7 +275,7 @@ def connect(
     if target in ("claude", "codex"):
         body = {"kind": "api" if api else "subscription", "agent": target}
         if not api:
-            _login(target)
+            _login(target, name)
     elif target in (*LOCAL_SERVERS, "endpoint"):
         if api:
             _fail("--api goes with claude or codex")
@@ -292,6 +293,7 @@ def connect(
     typer.echo(f"connected {s['name']}: {s['agent']} with model {s['model']}, up to {s['max_parallel']} at once")
     if s["kind"] == "subscription":
         typer.echo("note: these agents have internet access and can read this login; use it only with code you trust")
+        typer.echo(f"to add another {s['agent']} login: `{_say()} connect {s['agent']} --name NAME`")
     if not s["key_loaded"]:
         typer.echo(f"note: set {s['key_env']} in swarmd's environment and restart swarmd before using it")
     if s["kind"] == "endpoint" and not s["key_env"] and not prepared:
@@ -356,13 +358,13 @@ def _fail(message: str) -> None:
     raise typer.Exit(1)
 
 
-def _login(agent: str) -> None:
+def _login(agent: str, name: str | None) -> None:
     """The CLI's own login, in a container attached to this terminal."""
     from swarm import logins
 
-    info = _call("GET", "/sources").json()
-    volume, image = info["login_volumes"][agent], info["agent_image"]
-    typer.echo(f"Signing in to {agent}. The login stays in the Docker volume {volume} on this machine.")
+    info = _call("GET", f"/logins/{agent}", params={"name": name} if name else {}).json()
+    volume, image = info["volume"], info["image"]
+    typer.echo(f"Signing in to {agent}" + (f" as {info['name']}" if info["name"] != agent else "") + f". The login stays in the Docker volume {volume} on this machine.")
     for argv in (logins.prepare_argv(volume, image), logins.login_argv(agent, volume, image)):
         try:
             code = run_command(argv).returncode
@@ -386,7 +388,8 @@ def _probe(s: dict) -> None:
 
 
 @app.command("sources")
-def list_sources() -> None:
+def list_sources(check: bool = typer.Option(False, "--check", help="Also ask each subscription's CLI if it is signed in.")
+                 ) -> None:
     """List connected sources."""
     rows = _call("GET", "/sources").json()["sources"]
     if not rows:
@@ -395,6 +398,8 @@ def list_sources() -> None:
         state = f"blocked until {s['blocked_until']}" if s["blocked_until"] else "ready"
         if not s["key_loaded"]:
             state = "needs its API key in swarmd's environment"
+        if check and s["kind"] == "subscription" and not _call("POST", f"/sources/{s['name']}/check").json()["logged_in"]:
+            state = f"not signed in; run `{_say()} connect {s['agent']} --name {s['name']}`"
         typer.echo(f"{s['name']:<16} {s['kind']:<12} {s['agent']:<6} {s['model']:<24} "
                    f"up to {s['max_parallel']} at once   {state}")
 

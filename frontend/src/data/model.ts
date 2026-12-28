@@ -1,3 +1,4 @@
+import type { Act } from './api';
 import type { Micros } from './types';
 
 /*
@@ -85,12 +86,16 @@ export interface Agent {
   /** Drawn with a dashed outline: see SwarmModel.text.dashed. */
   dashed: boolean;
   machine: string | null;
+  /** What its details show first: the login, key or server it runs on, and the program. */
+  runsOn?: [string, string][];
   status: AgentStatus;
   cells: Partial<Record<Stage, AgentStatus>>;
   startSec: number;
   /** Live swarms only: when it stopped. The sample derives its states from its messages. */
   endSec?: number;
   turns: Turn[];
+  /** Live swarms only: what it did, step by step. `at` is on the job clock. */
+  acts?: (Pick<Act, 'id' | 'kind' | 'text' | 'detail' | 'ok'> & { at: number; endAt?: number })[];
   costMicros: Micros;
   /** Extra rows for the panel. */
   facts: [string, string][];
@@ -214,8 +219,10 @@ export const kindsWith = (over: Partial<Record<MsgKind, string>> = {}): SwarmMod
 export const laneOf = (m: SwarmModel, id: string | null | undefined) => m.lanes.find((l) => l.id === id);
 export const agentOf = (m: SwarmModel, id: string | null | undefined) => m.agents.find((a) => a.id === id);
 export const artifactOf = (m: SwarmModel, id: string | null | undefined) => m.artifacts.find((a) => a.id === id);
-/** Agents and patches by their plain names, inside our own sentences: a-02 is Agent 2, p1 is Patch 1. */
-export const plain = (text: string): string => text.replace(/\ba-0*(\d+)\b/g, 'Agent $1').replace(/\b(?:[Pp]atch )?p(\d+)\b/g, 'Patch $1');
+/** The sample's agents. swarmd names the real ones (swarm/names.py), and there the name is the id. */
+const STONES = ['Flint', 'Opal', 'Jasper', 'Slate', 'Amber', 'Onyx', 'Coral', 'Basalt', 'Pearl', 'Quartz'];
+/** Agents and patches by their plain names, inside our own sentences: a-02 is Opal, p1 is Patch 1. */
+export const plain = (text: string): string => text.replace(/\ba-0*(\d+)\b/g, (_, n) => STONES[n - 1] ?? `Agent ${n}`).replace(/\b(?:[Pp]atch )?p(\d+)\b/g, 'Patch $1');
 export const whoName = (m: SwarmModel, id: string): string => (m.hubs.includes(id as Hub) ? m.services[id as Hub].name : id === 'base' ? 'Original code' : id === 'final' ? 'Finalist' : plain(id));
 /** A patch's status at a moment: it stands untested until its result arrives. */
 export const resultAt = (a: Artifact, t: number): ArtifactStatus => (a.checkedAt !== undefined && t < a.checkedAt - 0.05 ? 'run' : a.status);
@@ -234,4 +241,18 @@ export function statusAt(m: SwarmModel, a: Agent, t: number): AgentStatus | 'abs
   if (fence && t >= fence.at) return 'fenced';
   if (a.status === 'active' && t >= m.messages[m.messages.length - 1].at) return 'active';
   return own.some((x) => x.at <= t && t - x.at < 30) ? 'active' : 'done';
+}
+
+export type AgentAct = NonNullable<Agent['acts']>[number];
+const DOING: Record<AgentAct['kind'], [now: string, done: string]> = {
+  say: ['Says', 'Said'], read: ['Reading', 'Read'], edit: ['Editing', 'Edited'], search: ['Searching for', 'Searched for'],
+  run: ['Running', 'Ran'], test: ['Testing with', 'Tested with'], other: ['Using', 'Used'],
+};
+/** An act was still open at `t`, whatever became of it later. */
+export const actOpen = (x: AgentAct, t: number) => x.ok === null || (x.endAt !== undefined && t < x.endAt);
+export const actName = (x: AgentAct, t = Infinity) => DOING[x.kind][actOpen(x, t) ? 0 : 1];
+/** What a working agent does at `t`, in a few words: `Editing invoice.py`. */
+export function doing(a: Agent, t: number): string | undefined {
+  const x = a.acts?.filter((k) => k.at <= t && k.kind !== 'say').at(-1);
+  return x && `${actName(x, t)} ${x.text.length > 48 ? x.text.slice(0, 47) + '…' : x.text}`;
 }

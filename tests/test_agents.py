@@ -110,7 +110,8 @@ def test_claude_api_run_shape():
     assert run.argv[:4] == ["timeout", "--kill-after=30", "600", "claude"]
     cli = run.argv[3:]
     assert cli[:2] == ["claude", "-p"]
-    assert cli[cli.index("--output-format") + 1] == "json"
+    assert cli[cli.index("--output-format") + 1] == "stream-json" and "--verbose" in cli
+    assert cli[cli.index("--thinking-display") + 1] == "omitted" and run.env["CLAUDE_CODE_THINKING_DISPLAY_UPDATES"] == "0"
     assert cli[cli.index("--model") + 1] == "some-model"
     assert cli[cli.index("--max-turns") + 1] == "50"
     assert "--dangerously-skip-permissions" in cli
@@ -220,6 +221,15 @@ def test_parse_claude_success_fixture():
     r = parse_cli_output("claude", fixture("claude_success.json"))
     assert r == CliResult(ok=True, summary="done", usage_by_model={
         "claude-sonnet-4-5": Usage(input_tokens=100, output_tokens=20)})
+
+
+def test_parse_claude_stream():
+    raw = fixture("claude_stream.jsonl")
+    r = parse_cli_output("claude", raw)
+    assert r.ok and r.summary == "Fixed: rounding happens once."
+    assert r.usage_by_model == {"claude-sonnet-4-5": Usage(400, 80, 0, 0)}
+    stopped = parse_cli_output("claude", b"".join(raw.splitlines(True)[:4]))      # no result line: killed
+    assert not stopped.ok and stopped.summary == "Let me look at the code."
 
 
 def test_parse_claude_max_turns_fixture():

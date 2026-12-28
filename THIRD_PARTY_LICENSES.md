@@ -56,9 +56,12 @@ The fonts are IBM Plex Sans and IBM Plex Mono, as those packages deliver them, u
 | [httpcore](https://pypi.org/project/httpcore/1.0.9/) | 1.0.9 | BSD-3-Clause |
 | [httpx](https://pypi.org/project/httpx/0.29.0/) | 0.29.0 | BSD-3-Clause |
 | [idna](https://pypi.org/project/idna/3.22/) | 3.22 | BSD-3-Clause |
+| [linkify-it-py](https://pypi.org/project/linkify-it-py/2.2.3/) | 2.2.3 | MIT |
 | [markdown-it-py](https://pypi.org/project/markdown-it-py/4.4.0/) | 4.4.0 | MIT |
+| [mdit-py-plugins](https://pypi.org/project/mdit-py-plugins/0.8.0/) | 0.8.0 | MIT |
 | [mdurl](https://pypi.org/project/mdurl/0.1.2/) | 0.1.2 | MIT |
 | [opentelemetry-api](https://pypi.org/project/opentelemetry-api/1.46.2/) | 1.46.2 | Apache-2.0 |
+| [platformdirs](https://pypi.org/project/platformdirs/4.16.0/) | 4.16.0 | MIT |
 | [psycopg](https://pypi.org/project/psycopg/3.3.10/) | 3.3.10 | LGPL-3.0-only |
 | [psycopg-binary](https://pypi.org/project/psycopg-binary/3.3.10/) | 3.3.10 | LGPL-3.0-only |
 | [pycparser](https://pypi.org/project/pycparser/3.12/) | 3.12 | BSD-3-Clause |
@@ -71,6 +74,7 @@ The fonts are IBM Plex Sans and IBM Plex Mono, as those packages deliver them, u
 | [rich](https://pypi.org/project/rich/15.0.0/) | 15.0.0 | MIT |
 | [shellingham](https://pypi.org/project/shellingham/1.5.4/) | 1.5.4 | ISC |
 | [starlette](https://pypi.org/project/starlette/1.11.2/) | 1.11.2 | BSD-3-Clause |
+| [textual](https://pypi.org/project/textual/8.2.8/) | 8.2.8 | MIT |
 | [typer](https://pypi.org/project/typer/0.29.5/) | 0.29.5 | MIT |
 | [typing-extensions](https://pypi.org/project/typing-extensions/4.16.0/) | 4.16.0 | PSF-2.0 |
 | [typing-inspection](https://pypi.org/project/typing-inspection/0.4.5/) | 0.4.5 | MIT |

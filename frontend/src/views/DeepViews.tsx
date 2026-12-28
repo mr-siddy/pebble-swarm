@@ -1,5 +1,5 @@
 import { Fragment } from 'react';
-import { agentOf, laneOf, plain, whoName, type ArtifactNode } from '../data/model';
+import { actName, agentOf, laneOf, plain, whoName, type ArtifactNode } from '../data/model';
 import { clock, usdFine } from '../lib/format';
 import { go, useStore, WORLD_MODE } from '../state/store';
 import { useSwarm } from '../state/useSwarm';
@@ -108,6 +108,8 @@ export function AgentTimeline({ id }: { id: string }) {
     } else if (it.k === 'artifact') events.push({ at: t, kind: 'Patch', detail: `${whoName(swarm, it.id)} handed in` });
     else events.push({ at: t, kind: it.bad ? 'Lease' : 'Note', detail: it.label });
   }
+  for (const x of a.acts ?? []) events.push({ at: x.at, kind: actName(x), detail: x.detail ? `${x.text} (${x.detail})` : x.text, mono: x.kind !== 'say' });
+  if (a.acts?.length) events.sort((x, y) => x.at - y.at);
   const msgs = swarm.messages.map((m, i) => ({ m, i })).filter(({ m }) => m.from === id || m.to === id);
   return (
     <>

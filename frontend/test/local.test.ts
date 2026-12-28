@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Connecting, LocalModels, Source } from '../src/data/api';
-import { firstChoice, localView, modelSize, whereToRun } from '../src/data/localModels';
+import { firstChoice, localView, loginName, modelSize, whereToRun } from '../src/data/localModels';
 
 // the client reads the browser's storage when it is loaded; Node has none that works
 const kept: Record<string, string> = {};
@@ -167,4 +167,12 @@ test('a swarmd that was restarted has forgotten the model', async () => {
     await readLocal();
     assert.match(useLocalConnect.getState().error ?? '', /Connect it again/);
   });
+});
+
+test('one more login gets the next free name', () => {
+  const have = (...names: string[]) => names.map((name) => ({ name }) as Source);
+  assert.equal(loginName('claude', []), 'claude');
+  assert.equal(loginName('claude', have('claude', 'codex')), 'claude-2');
+  assert.equal(loginName('claude', have('claude', 'claude-2', 'claude-4')), 'claude-3');
+  assert.equal(loginName('codex', have('work')), 'codex');
 });

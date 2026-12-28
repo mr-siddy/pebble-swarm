@@ -72,6 +72,25 @@ uv tool install .
 
 If your shell does not find `pebble-swarm` afterwards, run `uv tool update-shell` and open a new terminal.
 
+## In your terminal
+
+```sh
+cd your-project
+pebble-swarm
+```
+
+This opens the terminal app, and starts the background service if it is not running. Type `/login` to sign in to Claude Code or Codex, then type what you want done. You see each agent's steps while it works.
+
+Agents work on a copy of the folder, without files that look like secrets. Your own files change only when you type `/apply`; `/diff` shows the changes first. `/` lists every command, shift+tab chooses how the agents work together, and esc stops the swarm. Closing the app does not stop a swarm; `/resume` brings it back.
+
+Tab goes through three views:
+
+- **Chat**: say what to do, and read the result.
+- **Agents**: your swarms, the agents of one, and each step of their work, live. Enter opens an agent: its task, all its steps, its answer and its changes.
+- **Graph**: swarms and agents as a living graph. The arrows choose, enter goes inside a swarm and then to an agent, `+` and `-` zoom. A dot is a file or a command.
+
+`/agents` and `/graph` open them too, and `/logins` lists your logins.
+
 ## Your first swarm, with a free local model
 
 ```sh
@@ -99,6 +118,16 @@ pebble-swarm submit tasks/invoice-rounding --source claude --wait
 
 For Codex: `pebble-swarm connect codex`. It uses `gpt-6.2-sol`, which paid ChatGPT plans offer; `--model` chooses another.
 
+**Several logins.** Give each one a name. Each has its own login and its own limits:
+
+```sh
+pebble-swarm connect claude --name claude-2
+pebble-swarm sources --check          # what is connected, and which logins are missing
+pebble-swarm disconnect claude-2      # also deletes that login from this computer
+```
+
+A Codex login runs one agent at a time, and a Claude login up to two (`--parallel` changes that). If a login reaches its plan's limit, its work waits or goes to something else you connected, but never to another login of the same provider. Use only accounts of your own.
+
 **An API key.** This costs money. The app reads the key only when it starts, from the terminal that starts it:
 
 ```sh
@@ -122,13 +151,13 @@ Without `--source`, a job may use everything you have connected, also what costs
 | `planning_team` | up to four agents write plans, then one builds from them |
 | `adaptive_swarm` | rounds of two agents that share all results |
 
-At most two agents run at once, and a local model serves one at a time.
+How many agents run at once depends on your computer: another one starts when Docker has free memory for it and the processors are not busy. To set an upper limit, stop the app and start it with, for example, `SWARM_MAX_PARALLEL_SESSIONS=2 pebble-swarm start`. When one of your logins is busy, a free one takes its turn; work meant for a plan never moves to something that may cost money. A local model serves one at a time.
 
 With an API key, the agents share the job's cap. Use well over $1 for the last three: in our check with a cap of $1, some agents had too little for a single request.
 
 ## Your own task
 
-The quickest way is **Chat** in the web app: say what you want and name a folder. The app works on a private copy and never changes the folder. There are no hidden tests there, so results are checked with the project's own tests only. Files that git ignores and files whose names look like secrets are left out; the agents and the model's provider can read all the others.
+The quickest way is **Chat** in the web app: say what you want and name a folder. The app works on a private copy and never changes the folder. There are no hidden tests there, so results are checked with the project's own tests only. Files that git ignores and files whose names look like secrets are left out; the agents and the model's provider can read all the others. If the project is too large for the memory your computer can give to agents, large files that git does not track are left out too, and the app tells you.
 
 A message in Chat uses everything you have connected, with up to four agents. If any of it costs money, the line below the message says how much it may cost: $5, unless you change it there.
 
@@ -253,7 +282,7 @@ ollama rm pebble-gpt-oss-20b-64k gpt-oss:20b      # for example
 
 ## Commands
 
-`pebble-swarm COMMAND --help` shows the options.
+`pebble-swarm` alone opens the terminal app. `pebble-swarm COMMAND --help` shows a command's options.
 
 | Command | What it does |
 | - | - |

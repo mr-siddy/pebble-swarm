@@ -14,6 +14,20 @@ export interface Call {
   estimated: boolean;
 }
 
+/** One thing an agent did, read from its own output: shown, never used to judge its work. */
+export interface Act {
+  id: number;
+  kind: 'say' | 'read' | 'edit' | 'search' | 'run' | 'test' | 'other';
+  /** What it said, the file, or the command. */
+  text: string;
+  /** Lines changed, or the last line a test run printed. */
+  detail: string;
+  /** null while it runs. */
+  ok: boolean | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
 export interface Attempt {
   id: string;
   kind: 'baseline' | 'explore' | 'grade';
@@ -31,6 +45,10 @@ export interface Attempt {
   shadow_micros: number;
   calls: Call[];
   /* explore attempts only */
+  /** What people call this agent; it says nothing about its login (`source`). */
+  name: string;
+  /** The newest ones, oldest first. */
+  steps: Act[];
   patch_digest: string | null;
   ended_by: string | null;
   summary: string;
@@ -125,6 +143,7 @@ export interface JobBrief {
 /** One agent of a swarm, as the graph of all swarms needs it. */
 export interface WorldAgent {
   id: string;
+  name: string;
   role: Attempt['role'];
   source: string | null;
   state: Attempt['state'];
@@ -182,6 +201,8 @@ export interface Chat {
   title: string;
   folder: string | null;
   left_out: number;
+  /** Large files that git does not track, not copied because there was no room. */
+  too_large: number;
   created_at: string;
   /** What you wrote. Each message is a swarm of its own. */
   messages: { text: string; job_id: string; at: string }[];

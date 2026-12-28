@@ -49,12 +49,16 @@ All in [`src/swarm`](../src/swarm).
 | Module | What it does |
 | - | - |
 | `app_cli.py`, `cli.py` | the commands; they talk to `swarmd` over HTTP |
+| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP, and it keeps nothing itself. Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, how the graph finds its places in `tui/graph.py` |
 | `local_setup.py`, `ollama.py`, `models.py` | `setup` and local models |
 | `service.py`, `install.py`, `doctor.py` | start, stop and check an installed app |
 | `daemon.py`, `api.py`, `webui.py` | `swarmd`, its HTTP API, the web app's sign-in |
+| `names.py` | what an agent is called: Flint, Opal, ... |
 | `detail.py` | What the web app draws: one swarm in full, and every swarm with its agents (`GET /world`) |
 | `runner.py`, `strategies.py` | moves each job forward; decides on the next session |
+| `capacity.py` | measures the computer: how many agents fit, and how large a container and a project may be |
 | `session.py`, `agents.py`, `sandbox.py` | runs one agent in one container |
+| `activity.py` | what each agent does, step by step, read from its CLI's output while it runs; only shown, never trusted |
 | `grader.py`, `gate.py` | checks a patch |
 | `gateway.py`, `gateway_policy.py`, `metering.py` | what agents may ask a model for, and what it costs |
 | `scheduler.py`, `leases.py`, `ledger.py`, `settlement.py` | starting sessions, leases, money, closing a job |

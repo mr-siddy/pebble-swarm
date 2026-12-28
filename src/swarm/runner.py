@@ -15,7 +15,7 @@ Threads. The step thread never runs Docker work longer than a container create/r
     connection: patch/handoff objects + job_artifacts, shadow usage (owner_subscription),
     finish_session (CAS; orphan if fenced), release of its remaining hold. A busy step thread
     therefore never lets a finished session's lease lapse into an orphan.
-  * checks (baseline, screen, final grade) run on at most `check_workers` background threads;
+  * checks (baseline, screen, final grade) run on background threads, as many as capacity.checks says;
     their results are applied transactionally by a later step. A final grade's worker renews the
     grade attempt's lease (GRADE_LEASE_S) every GRADE_RENEW_S, so a dead runner's grade attempt
     expires within minutes rather than hours.
@@ -47,10 +47,10 @@ Transitions, first applicable wins (job state -> what `step` does):
                                                     running sessions fenced ("superseded"), in one
                                                     transaction; then their containers removed
               WorkOrder                          -> explore task + dispatch (one transaction),
-                                                    start the session thread (if fewer than
-                                                    max_parallel_sessions sessions of non-closed
-                                                    jobs are running and sources.choose finds a
-                                                    source: else nothing, ask again next step)
+                                                    start the session thread (if sources.choose
+                                                    finds a source and the computer has room for
+                                                    another agent, swarm.capacity: else nothing,
+                                                    ask again next step)
   grading   cancel requested                     -> settling   (reason "cancelled")
             final grade finished in the background -> in ONE transaction (job row locked first,
               then the grading charge): finish_session (grade persisted in attempts.result),
@@ -89,7 +89,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import (agents, bill, faults, jobs, leases, ledger, logins, metering, receipts, scheduler, session,
+from swarm import (agents, bill, capacity, faults, gate, jobs, leases, ledger, metering, receipts, scheduler, session,
                    settlement, sources, store, strategies, strategy)
 from swarm import grader as grader_mod
 from swarm.agents import AGENT_IMAGE
@@ -145,13 +145,13 @@ class RunnerConfig:
     network: str
     agent_image: str = AGENT_IMAGE
     poll_s: float = 15.0
-    max_parallel_sessions: int = 2
+    max_parallel_sessions: int | None = None    # None: as many as this computer has room for (swarm.capacity)
     owner_tokens: dict[str, str] = field(default_factory=dict)   # agent -> owner token
     # Unsettled gateway reservations older than this are charged at worst case (settlement).
     # Keep it above the gateway's request timeout; tests (the crash matrix) shorten it so a
     # reservation orphaned by a killed swarmd/gateway does not hold settlement for 11 minutes.
     stale_after_s: int = settlement.STALE_AFTER_S
-    check_workers: int = 2        # background baseline/screen/final-grade threads
+    check_workers: int | None = None    # background baseline/screen/final-grade threads; None: by the computer
 
 
 @dataclass
@@ -167,6 +167,8 @@ class _Running:
     source: str = ""
     throttle: str = ""            # connected subscription: the supplier key to block when it gives up
     handoff: str = ""             # the notes it was given
+    usage: capacity.Usage = field(default_factory=capacity.Usage)
+    started: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -227,7 +229,9 @@ def final_outcome(verdict: str) -> str:
 class Runner:
     def __init__(self, config: RunnerConfig, sandbox, grader, objects: ObjectStore, key,
                  clock: Callable[[], datetime] = utcnow,
-                 session_fn: Callable[..., SessionResult] = session.run_session) -> None:
+                 session_fn: Callable[..., SessionResult] = session.run_session,
+                 room: capacity.Capacity | None = None) -> None:
+        """`room` says how busy the computer is; without it at most two sessions run at once."""
         self.config = config
         self.sandbox = sandbox
         self.grader = grader
@@ -235,6 +239,9 @@ class Runner:
         self.key = key
         self.clock = clock
         self.session_fn = session_fn
+        self.room = room
+        self._waiting: str | None = None       # why no further session starts now, as last logged
+        self._project_bytes: dict[UUID, int] = {}
         self.instance = instance_id(config.home, config.database_url)
         self.conn = connect(config.database_url)
         self._lock_conn: psycopg.Connection | None = None
@@ -382,9 +389,14 @@ class Runner:
     def _in_flight(self) -> int:
         return sum(1 for c in self._checks.values() if not c.future.done())
 
+    def _check_workers(self) -> int:
+        if self.config.check_workers is not None:
+            return max(1, self.config.check_workers)
+        return capacity.checks(self.room.host() if self.room is not None else None)
+
     def _submit_check(self, key: tuple, check_fn: Callable[[], Any], **kw: Any) -> bool:
         """Start a background check unless all check workers are busy. True if started."""
-        if self._in_flight() >= max(1, self.config.check_workers):
+        if self._in_flight() >= self._check_workers():
             return False
         future = _spawn(f"swarm-{key[0]}", check_fn)
         future.add_done_callback(lambda _f: self._wake.set())
@@ -451,14 +463,40 @@ class Runner:
         if isinstance(decision, Freeze):
             return self._freeze(job_id, decision.digest)
         assert isinstance(decision, WorkOrder)
-        if self._busy_sessions() >= self.config.max_parallel_sessions:
-            return False
         available = sources.job_sources(job)
         source = sources.choose(available, decision.role, decision.lane + decision.wave,
                                 sources.blocked_names(self.conn, available, now), self._sessions_by_source())
         if source is None:
             return False   # its source is busy, or every source is blocked: ask again later
-        return self._start_session(job, task, view, decision, source, now)
+        project = self._project(job_id, task)
+        need = capacity.learned(self.conn, source.name) + int(project * capacity.COPY)
+        why = self._why_not(need)
+        if why != self._waiting:
+            self._waiting = why
+            if why:
+                log.info("job %s: its next agent waits: %s", job_id, why)
+        if why:
+            return False
+        size = capacity.container(self.room.host() if self.room is not None else None, project, need)
+        return self._start_session(job, task, view, decision, source, now, size, capacity.Usage(need=need))
+
+    def _project(self, job_id: UUID, task: Task) -> int:
+        if job_id not in self._project_bytes:
+            self._project_bytes[job_id] = gate.tree_bytes(grader_mod.repo_path(task), task.base_commit)
+        return self._project_bytes[job_id]
+
+    def _why_not(self, need: int) -> str | None:
+        """Why no further session may start now; None if one may."""
+        limit = self.config.max_parallel_sessions
+        if limit is None and self.room is None:
+            limit = 2
+        if limit is not None and self._busy_sessions() >= limit:
+            return f"{limit} agents are working, the most allowed at once"
+        if self.room is None:
+            return None
+        running = [r for r in self._sessions.values() if not r.future.done()]
+        new = sum(time.monotonic() - r.started < capacity.SETTLING_S for r in running)
+        return self.room.why_not(need, [r.usage for r in running], new)
 
     def _sessions_by_source(self) -> dict[str, int]:
         out: dict[str, int] = {}
@@ -573,7 +611,7 @@ class Runner:
     # ---- sessions ----
 
     def _start_session(self, job: dict, task: Task, view, order: WorkOrder, source: sources.JobSource,
-                       now: datetime) -> bool:
+                       now: datetime, size: capacity.Size, usage: capacity.Usage) -> bool:
         job_id = job["id"]
         faults.point("reserve")
         try:
@@ -615,13 +653,14 @@ class Runner:
                 network=OWNER_NETWORK if owner else self.config.network,
                 session_timeout_s=timeout_s,
                 idle_timeout_s=int(settings.get("idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)),
-                login_volume=logins.volume_name(self.instance, source.agent) if login else None)
+                login_volume=sources.login_volume(self.instance, source.supplier) if login else None,
+                size=size, usage=usage)
         except Exception as e:  # noqa: BLE001 - a session that cannot start is a lost session
             log.exception("job %s: cannot start session", job_id)
             self._fail_attempt(self.conn, d.attempt_id, "session_error", e)
             return True
         r = _Running(Future(), job_id, d.attempt_id, d.epoch, order.parent_digest, owner,
-                     sources.PROVIDERS[source.agent], order.role, source.name, source.supplier if login else "", order.handoff)
+                     sources.PROVIDERS[source.agent], order.role, source.name, source.supplier if login else "", order.handoff, usage)
         self._sessions[d.attempt_id] = r
         r.future = _spawn(f"swarm-session-{d.attempt_id.hex[:8]}", self._session_thread, r, spec)
         r.future.add_done_callback(lambda _f: self._wake.set())
@@ -665,6 +704,8 @@ class Runner:
             self._record_shadow(conn, r, res)
         result = {"ended_by": res.ended_by, "cli_ok": res.cli.ok, "exit_code": res.exit_code,
                   "duration_s": round(res.duration_s, 3), "summary": res.cli.summary[:SUMMARY_CHARS]}
+        if r.usage.programs:
+            result["programs_bytes"] = r.usage.programs      # what the next sessions are planned with
         blocked = sources.block_reason(res.cli, res.ended_by, res.exit_code) if r.throttle else None
         if blocked:
             log.warning("source %s: %s; not used for %ds", r.source, blocked, sources.BLOCK_S)
@@ -839,7 +880,7 @@ class Runner:
                 log.warning("job %s: cannot re-hold the grading reserve (%s)", job_id, e)
                 return store.set_state(self.conn, job_id, "grading", "settling", reason=R_GRADER_UNAVAILABLE)
             faults.point("rehold")
-        if self._in_flight() >= max(1, self.config.check_workers):
+        if self._in_flight() >= self._check_workers():
             return False   # no free check worker: dispatch later (the deadline check above still applies)
         task_id = store.open_grade_task(self.conn, job_id, frozen)
         try:

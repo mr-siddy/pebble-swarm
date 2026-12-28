@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, type Result } from '../data/api';
-import { agentOf, artifactOf, laneOf, plain, resultAt, statusAt, whoName, type Agent, type SwarmModel } from '../data/model';
+import { actName, actOpen, agentOf, artifactOf, doing, laneOf, plain, resultAt, statusAt, whoName, type Agent, type SwarmModel } from '../data/model';
 import type { StepId } from '../data/steps';
 import { clock, usd } from '../lib/format';
 import { useSession } from '../state/session';
@@ -24,15 +24,41 @@ const Facts = ({ rows }: { rows: Row[] }) => (
 );
 const More = ({ name = 'More', children }: { name?: string; children: ReactNode }) => <details className="more"><summary>{name}</summary><div>{children}</div></details>;
 
+/** At the end of the replay everything that is known is shown, also what came after the last message. */
+const atEnd = (m: SwarmModel, msg: number) => msg === m.messages.length - 1;
+
+/** What the agent did up to now, newest at the bottom and in view. */
+function Steps({ a, t }: { a: Agent; t: number }) {
+  const box = useRef<HTMLOListElement>(null);
+  const stay = useRef(true);      // false once the reader scrolls up
+  const seen = (a.acts ?? []).filter((x) => x.at <= t);
+  useEffect(() => { if (stay.current && box.current) box.current.scrollTop = box.current.scrollHeight; });
+  if (!seen.length) return null;
+  return (
+    <ol className="acts" ref={box} tabIndex={0} aria-label="Step by step" onScroll={(e) => { const b = e.currentTarget; stay.current = b.scrollHeight - b.scrollTop - b.clientHeight < 24; }}>
+      {seen.map((x) => {
+        const open = actOpen(x, t);
+        return (
+          <li key={x.id} data-kind={x.kind} className={open ? 'open' : x.ok === false ? 'bad' : undefined}>
+            {x.kind === 'say' ? <p>{x.text}</p> : <><span>{actName(x, t)}</span> <code>{x.text}</code></>}
+            {!open && x.detail && <small>{x.detail}</small>}
+            {!open && x.ok === false && !x.detail && <small>failed</small>}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
 function AgentRow({ a }: { a: Agent }) {
-  const { m, t } = useSwarm();
+  const { m, t, msg } = useSwarm();
   const st = statusAt(m, a, t);
   const made = m.artifacts.filter((k) => k.by === a.id && k.place === 'field' && k.at <= t).at(-1);
   return (
     <li>
       <button className="row" onClick={() => openThing({ kind: 'agent', id: a.id })}>
         <Glyph id={a.id} size={20} status={st === 'absent' ? 'done' : st} />
-        <span><b>{whoName(m, a.id)}</b><small>{laneOf(m, a.lane)?.name}</small></span>
+        <span><b>{whoName(m, a.id)}</b><small>{(st === 'active' && doing(a, atEnd(m, msg) ? Infinity : t)) || laneOf(m, a.lane)?.name}</small></span>
         <small className={st === 'active' ? 't-now' : st === 'fenced' ? 't-bad' : undefined}>{made && st === 'done' && <StepMark state={resultOf(made, t)[1]} />}{st === 'active' ? 'Working' : st === 'fenced' ? 'Stopped' : st === 'absent' ? 'Not started' : made ? whoName(m, made.id) : 'Finished'}</small>
       </button>
     </li>
@@ -138,8 +164,10 @@ function AgentCard({ id }: { id: string }) {
   return (
     <Shell kind={laneOf(m, a.lane)?.name} title={whoName(m, id)} icon={<Glyph id={id} size={24} status={st === 'absent' ? 'done' : st} />}>
       <div className="btnrow"><StatusPill status={st} /><span className="pill"><span>{a.role}</span></span></div>
+      {a.runsOn && <Facts rows={a.runsOn} />}
       {st === 'fenced' && a.stopped && <p className="note">{a.stopped}</p>}
-      {last && <p><b>Latest, {clock(last.at)}:</b> {plain(last.text)}</p>}
+      <Steps a={a} t={atEnd(m, msg) ? Infinity : t} />
+      {last && !a.acts?.length && <p><b>Latest, {clock(last.at)}:</b> {plain(last.text)}</p>}
       {made.length > 0 && <List empty="">{made.map((k) => <PatchRow key={k.id} a={k} />)}</List>}
       {a.note && over && (m.live ? <More name="What it says it did"><Said text={a.note} /></More> : <p>{plain(a.note)}</p>)}
       <More name="Details"><Facts rows={[...(over || a.status === 'active' ? a.facts.map(([k, v]): Row => [k, plain(v)]) : []), ['Charged', usd(a.costMicros)]]} /></More>

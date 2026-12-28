@@ -223,7 +223,11 @@ CREATE TABLE IF NOT EXISTS sources (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK ((kind = 'endpoint') = (base_url IS NOT NULL))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS sources_one_subscription ON sources (agent) WHERE kind = 'subscription';
+-- several logins for one CLI, each with its own supplier (and so its own volume and limits)
+DROP INDEX IF EXISTS sources_one_subscription;
+CREATE UNIQUE INDEX IF NOT EXISTS sources_login ON sources (supplier) WHERE kind = 'subscription';
+-- concurrent sessions must not share one Codex login file
+UPDATE sources SET max_parallel = 1 WHERE kind = 'subscription' AND agent = 'codex' AND max_parallel > 1;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source TEXT;              -- the source an explore task runs on
 -- 'mixed': the job's sources (settings.sources) differ
 ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_agent_check;
@@ -321,6 +325,7 @@ CREATE TABLE IF NOT EXISTS chats (
     left_out    INTEGER     NOT NULL DEFAULT 0, -- files of that folder not copied because they look like secrets
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS too_large INTEGER NOT NULL DEFAULT 0;  -- large files not tracked by git, not copied
 CREATE TABLE IF NOT EXISTS chat_messages (
     chat_id      UUID        NOT NULL REFERENCES chats(id),
     position     INTEGER     NOT NULL,
@@ -329,4 +334,19 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     job_id       UUID        NOT NULL UNIQUE REFERENCES jobs(id),
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (chat_id, position)
+);
+
+-- ---- what each agent did, step by step (swarm.activity) ----
+-- Read from the agent's own output: shown to the user, never used to decide anything.
+CREATE TABLE IF NOT EXISTS activity (
+    id          BIGSERIAL   PRIMARY KEY,
+    attempt_id  UUID        NOT NULL REFERENCES attempts(id),
+    key         TEXT        NOT NULL,
+    kind        TEXT        NOT NULL,
+    text        TEXT        NOT NULL,
+    detail      TEXT        NOT NULL DEFAULT '',
+    ok          BOOLEAN,                                  -- NULL while it runs
+    started_at  TIMESTAMPTZ NOT NULL,
+    ended_at    TIMESTAMPTZ,
+    UNIQUE (attempt_id, key)
 );

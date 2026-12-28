@@ -3,9 +3,12 @@ confirmed gate bypasses (C1-C3) as regression tests."""
 import io
 import subprocess
 import tarfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from swarm import gate as gate_mod
 from swarm.gate import build_candidate, matches, tree_archive
 from tests.task_factory import diff_for, git, make_repo
 
@@ -171,3 +174,28 @@ def test_deleting_an_allowed_file_is_fine(repo):
              "--- a/src/calc.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-def add(a, b):\n-    return a - b\n")
     r = gate(repo, patch)
     assert r.ok and "src/calc.py" not in members(r.archive)
+
+
+def test_agents_that_start_together_share_one_tree(repo, monkeypatch):
+    built, real = [], gate_mod._build_candidate
+    monkeypatch.setattr(gate_mod, "_build_candidate", lambda *a: built.append(a) or time.sleep(0.05) or real(*a))
+    monkeypatch.setattr(gate_mod, "trees", gate_mod._Trees())
+    root, commit = repo
+    with ThreadPoolExecutor(4) as pool:
+        got = list(pool.map(lambda _: build_candidate(root, commit, b"", ALLOWED, PROTECTED), range(4)))
+    assert len(built) == 1 and all(g is got[0] for g in got) and got[0].ok
+    build_candidate(root, commit, b"", ("other/**",), PROTECTED)
+    assert len(built) == 2                               # other rules, another answer
+    monkeypatch.setattr(gate_mod, "KEEP_TREE_S", 0.0)
+    gate_mod.trees.forget_old()
+    assert not gate_mod.trees._kept
+
+
+def test_trouble_with_a_tree_is_not_remembered(repo, monkeypatch):
+    monkeypatch.setattr(gate_mod, "trees", gate_mod._Trees())
+    root, commit = repo
+    with monkeypatch.context() as m:
+        m.setattr(gate_mod, "_build_candidate", lambda *a: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            build_candidate(root, commit, b"", ALLOWED, PROTECTED)
+    assert build_candidate(root, commit, b"", ALLOWED, PROTECTED).ok

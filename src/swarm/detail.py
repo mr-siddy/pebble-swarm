@@ -19,7 +19,7 @@ from uuid import UUID
 
 import psycopg
 
-from swarm import bill, gate
+from swarm import activity, bill, gate, names
 from swarm.grader import repo_path
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.tasks import Task
@@ -110,7 +110,7 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
     agents: dict[UUID, list[dict]] = {i: [] for i in ids}
     for a in found:
         agents[a["job_id"]].append({
-            "id": str(a["id"]), "role": a["role"], "source": a["source"], "state": a["state"],
+            "id": str(a["id"]), "name": names.agent_name(len(agents[a["job_id"]])), "role": a["role"], "source": a["source"], "state": a["state"],
             "started_at": _iso(a["created_at"]), "ended_at": _iso(a["ended_at"]),
             "patch": a["patch"] is not None, "verdict": a["verdict"] if a["patch"] else None,
             "built_on": maker.get((a["job_id"], a["parent_digest"]))})
@@ -157,6 +157,8 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
             "model": r["model"], "started_at": _iso(r["created_at"]), "ended_at": None, "input_tokens": 0,
             "output_tokens": 0, "cost_micros": 0, "estimated": False})
 
+    called = names.of_job(conn, jid)
+    steps = activity.of_attempts(conn, list(called))
     attempts = []
     for a in conn.execute(
             """
@@ -179,7 +181,8 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
             "shadow_micros": line.shadow_micros, "calls": calls.get(a["id"], []),
         }
         if a["kind"] == "explore":   # a grade's result holds hidden-test details: never copied
-            out |= {"patch_digest": (a["output_digest"] or None) if a["state"] == "succeeded" else None,
+            out |= {"name": called[a["id"]], "steps": steps.get(a["id"], []),
+                    "patch_digest": (a["output_digest"] or None) if a["state"] == "succeeded" else None,
                     "ended_by": res.get("ended_by"), "cli_ok": res.get("cli_ok"),
                     "summary": res.get("summary") or "", "error": res.get("error"),
                     "notes": _notes(objects, a["handoff_digest"])}

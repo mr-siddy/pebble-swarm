@@ -7,7 +7,7 @@ import { stepsOf, stepsOfBrief } from '../src/data/steps';
 
 const at = (s: number) => new Date(Date.UTC(2026, 0, 1) + s * 1000).toISOString();
 const attempt = (id: string, over: Partial<Attempt> = {}): Attempt => ({
-  id, kind: 'explore', role: 'work', lane: 0, wave: 0, source: 'claude', state: 'succeeded', started_at: at(10), ended_at: at(60), lost_reason: null,
+  id, steps: [], kind: 'explore', role: 'work', lane: 0, wave: 0, source: 'claude', state: 'succeeded', started_at: at(10), ended_at: at(60), lost_reason: null,
   parent_digest: null, charged_micros: 0, held_micros: 0, shadow_micros: 0, calls: [], patch_digest: null, ended_by: 'completed', summary: '', error: null, notes: '', ...over,
 });
 const check = (digest: string, stage: string, verdict: string, s: number): Evidence => ({ digest, stage, verdict, at: at(s), stages: {} }) as Evidence;

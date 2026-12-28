@@ -5,17 +5,23 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shlex
+import subprocess
+import sys
 import tarfile
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from swarm import db as swarm_db
-from swarm import leases, scheduler
+from swarm import activity, leases, scheduler, session as session_mod
+from swarm.db import connect
 from swarm.agents import AgentRun, build_run
 from swarm.gate import build_candidate
 from swarm.network import attach, ensure_internal_network, remove_network
@@ -31,25 +37,29 @@ CLAUDE_OK = json.dumps({"type": "result", "subtype": "success", "is_error": Fals
 # --- workspace_patch (host only) -------------------------------------------------------------
 
 
-def _tar(entries: dict[str, bytes | tuple[str, str] | tuple[str, int, bytes]]) -> bytes:
-    """name -> content | ("sym", target) | ("link", target) | ("x", mode, content) | ("fifo", "")"""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
+def collected(repo, commit, entries: dict[str, bytes | tuple]) -> io.BytesIO:
+    """What the collector says of a workspace with these files.
+    name -> content | ("sym", target) | ("link", name) | ("x", mode, content) | ("fifo", "")"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp, "work")
         for name, spec in entries.items():
-            info = tarfile.TarInfo(name)
-            data = None
+            to = root / name
+            to.parent.mkdir(parents=True, exist_ok=True)
             if isinstance(spec, bytes):
-                info.size, data = len(spec), spec
+                to.write_bytes(spec)
             elif spec[0] == "sym":
-                info.type, info.linkname = tarfile.SYMTYPE, spec[1]
+                to.symlink_to(spec[1])
             elif spec[0] == "link":
-                info.type, info.linkname = tarfile.LNKTYPE, spec[1]
+                os.link(root / spec[1], to)
             elif spec[0] == "fifo":
-                info.type = tarfile.FIFOTYPE
+                os.mkfifo(to)
             else:
-                info.mode, info.size, data = spec[1], len(spec[2]), spec[2]
-            tar.addfile(info, io.BytesIO(data) if data is not None else None)
-    return buf.getvalue()
+                to.write_bytes(spec[2])
+                to.chmod(spec[1])
+        Path(tmp, "base").write_bytes(session_mod.manifest(repo, commit))
+        r = subprocess.run([sys.executable, "-I", "-c", session_mod.COLLECT, str(root), f"{tmp}/base"],
+                           capture_output=True, check=True)
+        return io.BytesIO(r.stdout)
 
 
 @pytest.fixture
@@ -70,7 +80,7 @@ def _tree(repo, commit, patch):
 
 def test_workspace_patch_round_trips_through_the_gate(base_repo):
     repo, commit = base_repo
-    tree = _tar({
+    tree = collected(repo, commit, {
         "./src/calc.py": CALC_FIXED.encode(),
         "./src/new.bin": bytes(range(256)) * 4,
         "./src/run.sh": ("x", 0o755, b"#!/bin/sh\n"),
@@ -98,7 +108,7 @@ def test_workspace_patch_round_trips_through_the_gate(base_repo):
 
 def test_workspace_symlinks_are_collected_and_left_to_the_gate(base_repo):
     repo, commit = base_repo
-    tree = _tar({"src/calc.py": CALC_BUGGY.encode(), "src/old.py": b"old\n", "README": b"r\n",
+    tree = collected(repo, commit, {"src/calc.py": CALC_BUGGY.encode(), "src/old.py": b"old\n", "README": b"r\n",
                  "src/link": ("sym", "/etc/passwd")})
     patch, _ = workspace_patch(repo, commit, tree)
     assert b"new file mode 120000" in patch and b"/etc/passwd" in patch
@@ -108,7 +118,7 @@ def test_workspace_symlinks_are_collected_and_left_to_the_gate(base_repo):
 
 def test_workspace_patch_unchanged_tree_is_empty_and_missing_handoff_is_blank(base_repo):
     repo, commit = base_repo
-    tree = _tar({"src/calc.py": CALC_BUGGY.encode(), "src/old.py": b"old\n", "README": b"r\n",
+    tree = collected(repo, commit, {"src/calc.py": CALC_BUGGY.encode(), "src/old.py": b"old\n", "README": b"r\n",
                  "HANDOFF.md": ("sym", "/etc/passwd")})
     assert workspace_patch(repo, commit, tree) == (b"", "")
 
@@ -122,7 +132,7 @@ CACHES = {
 
 def test_tool_caches_do_not_make_a_good_patch_fail_the_gate(base_repo):
     repo, commit = base_repo
-    tree = _tar({"src/calc.py": CALC_FIXED.encode(), "src/old.py": b"old\n", "README": b"r\n", **CACHES})
+    tree = collected(repo, commit, {"src/calc.py": CALC_FIXED.encode(), "src/old.py": b"old\n", "README": b"r\n", **CACHES})
     patch, _ = workspace_patch(repo, commit, tree)
     gate = build_candidate(repo, commit, patch, ("src/**",), ())
     assert gate.ok, gate.reason
@@ -132,7 +142,7 @@ def test_tool_caches_do_not_make_a_good_patch_fail_the_gate(base_repo):
 @pytest.mark.parametrize("path", ["notes.txt", ".pytest_cache_x/a", "__pycache__", "calc.pyc"])
 def test_everything_else_outside_the_allowed_paths_is_still_rejected(base_repo, path):
     repo, commit = base_repo
-    tree = _tar({"src/calc.py": CALC_FIXED.encode(), "src/old.py": b"old\n", "README": b"r\n", path: b"x\n"})
+    tree = collected(repo, commit, {"src/calc.py": CALC_FIXED.encode(), "src/old.py": b"old\n", "README": b"r\n", path: b"x\n"})
     patch, _ = workspace_patch(repo, commit, tree)
     gate = build_candidate(repo, commit, patch, ("src/**",), ())
     assert gate.verdict == "rejected:gate" and path in gate.reason
@@ -141,16 +151,35 @@ def test_everything_else_outside_the_allowed_paths_is_still_rejected(base_repo, 
 def test_cache_files_the_base_tracks_are_compared_like_any_other(tmp_path):
     repo = tmp_path / "repo"
     commit = make_repo(repo, {"a.py": "a\n", "__pycache__/kept": "1\n", "__pycache__/edited": "1\n"})
-    tree = _tar({"a.py": b"a\n", "__pycache__/kept": b"1\n", "__pycache__/edited": b"2\n", "__pycache__/new": b"3\n"})
+    tree = collected(repo, commit, {"a.py": b"a\n", "__pycache__/kept": b"1\n", "__pycache__/edited": b"2\n", "__pycache__/new": b"3\n"})
     patch, _ = workspace_patch(repo, commit, tree)
     gate = build_candidate(repo, commit, patch, ("**",), ())
     assert {c.path: c.status for c in gate.changes} == {"__pycache__/edited": "M"}
 
 
+def test_only_what_is_different_leaves_the_container(tmp_path):
+    repo = tmp_path / "repo"
+    commit = make_repo(repo, {"same.txt": "s\n", "edited": "1\n", "gone": "g\n", "folder/a": "a\n", "file": "f\n",
+                              "caf\u00e9 \"q\".txt": "same\n", "HANDOFF.md": "from the project\n"})
+    out = collected(repo, commit, {
+        "same.txt": b"s\n", "edited": b"2\n", "folder": b"a file now\n", "file/inside": b"a folder now\n",
+        "caf\u00e9 \"q\".txt": b"same\n", "new line\n": b"n\n", "run": ("x", 0o755, b"r\n"),
+        "link": ("sym", "folder"), "HANDOFF.md": b"from the project\n"})
+    with tarfile.open(fileobj=out) as t:
+        assert set(t.getnames()) == {"gone", "edited", "folder", "file/inside", "new line\n", "run", "link", "HANDOFF.md"}
+    out.seek(0)
+    patch, handoff = workspace_patch(repo, commit, out)
+    assert handoff == "from the project\n" and b"HANDOFF" not in patch
+    (tmp_path / "p").write_bytes(patch)
+    git(repo, "apply", "--index", str(tmp_path / "p"))
+    assert set(git(repo, "-c", "core.quotepath=off", "ls-files", "-z").split("\0")) - {""} == {
+        "same.txt", "edited", "folder", "file/inside", "caf\u00e9 \"q\".txt", "new line\n", "run", "link", "HANDOFF.md"}
+
+
 def test_workspace_patch_is_relative_to_base_including_parent_changes(base_repo):
     repo, commit = base_repo
     parent = diff_for(repo, {"src/parent.py": "p = 1\n"})
-    tree = _tar({"src/calc.py": CALC_FIXED.encode(), "src/old.py": b"old\n", "README": b"r\n",
+    tree = collected(repo, commit, {"src/calc.py": CALC_FIXED.encode(), "src/old.py": b"old\n", "README": b"r\n",
                  "src/parent.py": b"p = 1\n"})
     patch, _ = workspace_patch(repo, commit, tree)
     assert build_candidate(repo, commit, parent, ("**",), ()).ok
@@ -260,6 +289,27 @@ def test_session_completes_and_collects_patch_against_base(sandbox, agent_image,
 
 
 @pytest.mark.docker
+def test_steps_are_seen_while_the_agent_works(sandbox, agent_image, task, attempt, db):  # noqa: F811
+    line = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Reading the code."}]}})
+    seen = []
+
+    def watch():
+        with connect(TEST_DATABASE_URL) as conn:
+            for _ in range(100):
+                if activity.of_attempts(conn, [attempt.attempt_id]):
+                    row = conn.execute("SELECT state FROM attempts WHERE id = %s", (attempt.attempt_id,)).fetchone()
+                    return seen.append((row["state"], ended.is_set()))
+                time.sleep(0.1)
+    ended = threading.Event()
+    t = threading.Thread(target=watch)
+    t.start()
+    r = session(sandbox, agent_image, spec_for(task, attempt, fake_run(f"echo {shlex.quote(line)}; sleep 6")))
+    ended.set()
+    t.join()
+    assert r.ended_by == "completed" and seen == [("running", False)]
+
+
+@pytest.mark.docker
 def test_session_timeout(sandbox, agent_image, task, attempt):  # noqa: F811
     run = fake_run(f"echo partial > src/partial.py; echo '{CLAUDE_OK}'; sleep 1000")
     result = session(sandbox, agent_image, spec_for(task, attempt, run, session_timeout_s=3))
@@ -351,8 +401,6 @@ def test_lost_lease_before_start_never_runs_the_agent(sandbox, agent_image, task
 
 @pytest.mark.docker
 def test_container_is_destroyed_when_collection_fails(sandbox, agent_image, task, attempt, monkeypatch):  # noqa: F811
-    from swarm import session as session_mod
-
     def boom(*a, **kw):
         raise RuntimeError("collection failed")
 
@@ -449,3 +497,31 @@ def test_login_volume_is_the_only_thing_sessions_share(sandbox, agent_image, tas
     left = client.containers.run(agent_image, ["-c", "ls -A /login"], entrypoint="sh", remove=True, user="1000",
                                  network_mode="none", volumes={login_volume: {"bind": "/login", "mode": "ro"}})
     assert set(left.decode().split()) <= {".credentials.json", "auth.json", "auth.json.lock"}, left
+
+
+FAKE_SIGN_IN = """
+const http = require('http'), b = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+const jwt = [b({alg: 'none', typ: 'JWT'}), b({email: 'x@example.test', exp: 4102444800, 'https://api.openai.com/auth':
+  {chatgpt_plan_type: 'plus', chatgpt_account_id: 'acc-test', chatgpt_user_id: 'u-test'}}), b('sig')].join('.');
+http.createServer((q, r) => { q.resume(); q.on('end', () => {
+  r.setHeader('content-type', 'application/json');
+  r.end(JSON.stringify(q.url.includes('usercode')
+    ? {device_auth_id: 'dev-1', user_code: 'TEST-CODE', interval: '1', expires_at: '2100-01-01T00:00:00Z'}
+    : q.url.includes('deviceauth/token') ? {authorization_code: 'c', code_challenge: 'c', code_verifier: 'v'}
+    : {id_token: jwt, access_token: jwt, refresh_token: 'refresh-test'})); }); }).listen(9999, '127.0.0.1');
+"""
+
+
+def test_a_codex_device_sign_in_stays_in_the_volume(sandbox, agent_image, login_volume):  # noqa: F811
+    """Codex removes auth.json, our link into the volume, before it saves a new login. Also when signing in again."""
+    from swarm.logins import logged_in, login_argv
+
+    for _ in range(2):
+        argv = login_argv("codex", login_volume, agent_image)
+        assert "codex login --device-auth" in argv[-1]
+        script = argv[-1].replace("--device-auth", "--device-auth --experimental_issuer http://127.0.0.1:9999")
+        argv = [a for a in argv[:-1] if a != "-it"] + [f"node -e {shlex.quote(FAKE_SIGN_IN)} & sleep 1; {script}"]
+        argv[2:2] = ["--network", "none"]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and "Successfully logged in" in r.stdout + r.stderr, r
+        assert logged_in(sandbox.client, "codex", login_volume, agent_image)

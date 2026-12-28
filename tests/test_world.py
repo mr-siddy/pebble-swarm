@@ -35,6 +35,7 @@ def test_agents_with_what_they_built_on(client, db, home, now, src):  # noqa: F8
     assert (a["name"], a["outcome"], a["typed"], a["experiment"]) == ("say-hello", "accepted", True, None)
     assert a["chat_id"] == b["chat_id"] == first["id"]
     [agent] = a["agents"]
+    assert agent["name"] == "Flint"
     assert (agent["role"], agent["source"], agent["state"]) == ("work", "claude-api", "succeeded")
     assert (agent["patch"], agent["verdict"], agent["built_on"]) == (True, "pass", None)
     assert agent["started_at"] and agent["ended_at"]

@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from swarm import cli, config, jobs, metering, models, ollama, scheduler, sources, store
 from swarm.agents import CliResult, build_run
+from swarm.db import apply_schema
 from swarm.jobs import JobSpec, create_job
 from swarm.logins import login_argv, volume_name
 from swarm.session import SessionResult
@@ -24,6 +27,7 @@ from tests.test_runner import BAD, FIX, FakeGrader, assert_closed, bugfix, clock
 LOCAL = dict(kind="endpoint", agent="codex", name="ollama", model="qwen", base_url="http://localhost:11434/v1")
 SUB, CODEX = build(kind="subscription", agent="claude", model="m1"), build(kind="subscription", agent="codex", model="m2")
 OLLAMA = build(**LOCAL)
+SUB2 = build(kind="subscription", agent="claude", model="m1", name="claude-2")
 API_SRC = build(kind="api", agent="claude", model="m1")
 
 
@@ -62,12 +66,39 @@ def picks(srcs, turns, role="work", blocked=(), running=None):
     return [s.name if s else None for s in got]
 
 
-def test_choose_rotates_skips_blocked_and_waits_for_busy():
+def test_choose_rotates_and_skips_blocked():
     srcs = select([SUB, CODEX, OLLAMA], None, "independent_branches")
     assert picks(srcs, range(4)) == ["claude", "codex", "ollama", "claude"]
     assert picks(srcs, range(3), blocked=["codex"]) == ["claude", "ollama", "ollama"]
-    assert picks(srcs, [2], running={"ollama": 1}) == [None]
     assert picks(srcs, [0], blocked=["claude", "codex", "ollama"]) == [None]
+
+
+def test_a_busy_source_hands_its_turn_to_the_freest_but_never_to_one_that_costs_money():
+    logins = select([SUB, SUB2, CODEX], None, "independent_branches")
+    assert picks(logins, [0], running={"claude": 2, "claude-2": 1}) == ["codex"]
+    assert picks(logins, [2], running={"codex": 1, "claude": 1}) == ["claude-2"]
+    assert picks(logins, [0], running={"claude": 2, "claude-2": 2, "codex": 1}) == [None]
+    paid = select([SUB, API_SRC], None, "independent_branches")
+    assert picks(paid, [0], running={"claude": 2}) == [None]              # the plan is waited for
+    assert picks(paid, [1], running={"claude-api": 4}) == ["claude"]
+    # and a limit still is not dodged: claude's turn passes to codex, which is busy
+    assert picks(logins, [0], blocked=["claude"], running={"codex": 1}) == [None]
+
+
+def test_a_limit_is_not_dodged_with_another_login_of_the_same_provider():
+    srcs = select([SUB, SUB2, CODEX], None, "independent_branches")
+    assert picks(srcs, range(3)) == ["claude", "claude-2", "codex"]
+    assert picks(srcs, range(3), blocked=["claude"]) == ["codex", "claude-2", "codex"]     # claude-2 keeps its own turns
+    assert picks(select([SUB, SUB2], None, "adaptive_swarm"), [0, 1], blocked=["claude"]) == [None, "claude-2"]
+    paid = select([SUB, API_SRC], None, "adaptive_swarm")          # a key the user chose to pay with is no such login
+    assert picks(paid, [0], blocked=["claude"]) == ["claude-api"]
+
+
+def test_a_codex_login_runs_one_session_at_a_time():
+    assert CODEX.max_parallel == 1 and SUB.max_parallel == 2
+    with pytest.raises(SourceError, match="--name"):
+        build(kind="subscription", agent="codex", model="m", max_parallel=2)
+    assert build(kind="api", agent="codex", model="m", max_parallel=3).max_parallel == 3
 
 
 def test_choose_respects_roles():
@@ -101,16 +132,41 @@ def test_block_reason(text, reason):
 
 # ---- storage ----
 
-def test_save_update_and_one_subscription_per_cli(db, now):
+def test_save_update_and_several_logins(db, now):
     sources.save(db, SUB)
     metering.record_throttle(db, SUB.supplier, now + timedelta(hours=1), None)
     sources.save(db, build(kind="subscription", agent="claude", model="other"))       # logged in again
     assert [s.model for s in sources.list_all(db)] == ["other"]
     assert metering.throttled_until(db, SUB.supplier, now) is None
-    with pytest.raises(SourceConflict):
-        sources.save(db, build(kind="subscription", agent="claude", model="m", name="second"))
+    sources.save(db, SUB2)
+    metering.record_throttle(db, SUB.supplier, now + timedelta(hours=1), None)
+    both = select(sources.list_all(db), None, "independent_branches")
+    assert sources.blocked_names(db, both, now) == {"claude"}                  # each login has its own limit
     with pytest.raises(SourceConflict):
         sources.save(db, build(**{**LOCAL, "name": "claude"}))
+
+
+def test_a_login_from_before_sessions_had_names_is_kept(db):
+    """There was one volume for each CLI, whatever the source was called."""
+    sources.save(db, replace(build(kind="subscription", agent="claude", model="m", name="work"), supplier=SUB.supplier))
+    sources.save(db, build(kind="subscription", agent="claude", model="other", name="work"))
+    s = sources.get(db, "work")
+    assert s.model == "other" and sources.login_volume("abc", s.supplier) == "swarm-login-abc-claude"
+    with pytest.raises(SourceConflict, match="work"):
+        sources.save(db, SUB)                       # its volume is taken
+    sources.save(db, SUB2)
+    assert sources.login_volume("abc", SUB2.supplier) == "swarm-login-abc-claude-claude-2"
+
+
+def test_schema_update_from_one_login_per_cli(db):
+    db.execute("DROP INDEX sources_login")
+    db.execute("CREATE UNIQUE INDEX sources_one_subscription ON sources (agent) WHERE kind = 'subscription'")
+    sources.save(db, CODEX)
+    db.execute("UPDATE sources SET max_parallel = 2")
+    apply_schema(db)
+    apply_schema(db)
+    assert sources.get(db, "codex").max_parallel == 1
+    sources.save(db, build(kind="subscription", agent="codex", model="m", name="codex-2"))
 
 
 def make_job(db, task, now, srcs, strategy="independent_branches", **settings):  # noqa: F811
@@ -174,7 +230,6 @@ def test_api_connect_list_disconnect(client, db):
     assert client.post("/sources", json={"kind": "api", "agent": "claude"}).json()["name"] == "claude-api"
     out = client.get("/sources").json()
     assert [s["name"] for s in out["sources"]] == ["ollama", "claude-api"]
-    assert out["login_volumes"]["codex"] == volume_name("abc", "codex")
     assert client.post("/sources", json={**LOCAL, "key_env": "SWARM_X"}).status_code == 400
     assert client.delete("/sources/ollama").json() == {"name": "ollama", "login_volume": None}
     assert client.delete("/sources/ollama").status_code == 404
@@ -199,6 +254,38 @@ def test_api_subscription_must_be_logged_in(make_client, db, home):  # noqa: F81
     assert models == {"subscription": cfg.subscription_models["codex"], "api": cfg.default_models["codex"]}
     assert len(set(models.values())) == 2       # a ChatGPT plan does not offer the API's default
     assert c.delete("/sources/claude").json()["login_volume"] == "swarm-login-abc-claude"
+
+
+def test_api_several_logins(make_client, db, home):  # noqa: F811
+    from fastapi.testclient import TestClient
+
+    from swarm.api import create_app
+    from swarm.config import Settings
+
+    cfg, stored = make_client(instance="abc").app.state.config, {"swarm-login-abc-codex-codex-2"}
+    app = create_app(Settings(TEST_DATABASE_URL, home), config=cfg, image_exists=lambda i: True,
+                     logged_in=lambda agent, volume, image: volume in stored)
+    c = TestClient(app, base_url="http://127.0.0.1:8700", headers={"Authorization": f"Bearer {cfg.api_token}"})
+    where = c.get("/logins/codex", params={"name": "codex-2"}).json()
+    assert where == {"name": "codex-2", "volume": "swarm-login-abc-codex-codex-2", "image": cfg.agent_image}
+    assert c.get("/logins/codex").json()["volume"] == "swarm-login-abc-codex"
+    two = {"kind": "subscription", "agent": "codex", "name": "codex-2"}
+    assert c.post("/sources", json=two).status_code == 200
+    r = c.post("/sources", json={**two, "name": "codex"})
+    assert r.status_code == 400 and "connect codex`" in r.json()["detail"]
+    r = c.post("/sources", json={**two, "name": "codex-3"})
+    assert "connect codex --name codex-3`" in r.json()["detail"]
+    assert c.post("/sources/codex-2/check").json() == {"name": "codex-2", "logged_in": True}
+    stored.clear()
+    assert c.post("/sources/codex-2/check").json()["logged_in"] is False
+    add(db, OLLAMA)
+    assert c.post("/sources/ollama/check").status_code == 400
+    assert c.post("/sources/nope/check").status_code == 404
+    # refused before the user signs in for nothing
+    assert c.get("/logins/codex", params={"name": "ollama"}).status_code == 409
+    assert c.get("/logins/codex", params={"name": "Bad Name"}).status_code == 400
+    assert c.get("/logins/gemini").status_code == 400
+    assert c.delete("/sources/codex-2").json()["login_volume"] == "swarm-login-abc-codex-codex-2"
 
 
 def submit(client, task, **kw):  # noqa: F811
@@ -346,8 +433,28 @@ def test_cli_subscription_login(api, db, monkeypatch):  # noqa: F811
     assert ran[-1][:3] == ["docker", "volume", "rm"] and ran[-1][3].endswith("-claude")
 
 
+def test_cli_second_login(api, db, monkeypatch):  # noqa: F811
+    ran = []
+    monkeypatch.setattr(cli, "run_command", lambda argv, **kw: ran.append(argv) or subprocess.CompletedProcess(argv, 1))
+    sources.save(db, OLLAMA)
+    r = swarm_cli("connect", "claude", "--name", "ollama")
+    assert r.exit_code == 1 and "already exists" in r.output and ran == []
+    r = swarm_cli("connect", "claude", "--name", "claude-2")
+    assert "claude-2" in r.output and any(x.endswith("-claude-claude-2:/login") for x in ran[0])
+
+
+def test_cli_sources_check(api, db, monkeypatch):  # noqa: F811
+    add(db, SUB, OLLAMA)
+    real = cli._call
+    monkeypatch.setattr(cli, "_call", lambda m, p, **kw: SimpleNamespace(json=lambda: {"logged_in": False})
+                        if p.endswith("/check") else real(m, p, **kw))
+    lines = swarm_cli("sources", "--check").output.splitlines()
+    assert "not signed in" in lines[0] and "connect claude --name claude`" in lines[0] and "ready" in lines[1]
+    assert "not signed in" not in swarm_cli("sources").output
+
+
 def test_login_command_is_the_unmodified_cli():
-    assert login_argv("codex", "v", "img")[-1].endswith("codex login --device-auth")
+    assert login_argv("codex", "v", "img")[-1].count(" && codex login --device-auth && ") == 1
     assert "v:/login" in login_argv("claude", "v", "img")
 
 
@@ -449,6 +556,14 @@ def test_limited_subscription_hands_over_to_the_next_source(db, go, home):  # no
     assert s.order == ["claude", "ollama"]
     lost = db.execute("SELECT result FROM attempts WHERE state = 'lost'").fetchone()
     assert lost["result"]["ended_by"] == "usage_limit"
+
+
+def test_each_session_uses_its_own_login(db, go, home):  # noqa: F811
+    job, runner, s = go([SUB, SUB2], lambda n, i: (BAD, OK, 0))
+    run(db, runner, job)
+    assert_closed(db, job, runner, "no_candidate", home)
+    assert {n: spec.login_volume for n, spec in s.specs} == {
+        "claude": volume_name(runner.instance, "claude"), "claude-2": volume_name(runner.instance, "claude", "claude-2")}
 
 
 def test_work_done_before_the_limit_is_kept(db, go, home):  # noqa: F811

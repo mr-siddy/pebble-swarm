@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api, type JobBrief, type Source, type TaskInfo } from '../data/api';
 import { briefOutcome, STRATEGY, strategyName } from '../data/live';
-import { firstChoice, localView, whereToRun, type LocalView } from '../data/localModels';
+import { firstChoice, localView, loginName, whereToRun, type LocalView } from '../data/localModels';
 import { stepsOfBrief } from '../data/steps';
 import { usd } from '../lib/format';
 import { StepMark } from '../mine/Overlay';
@@ -328,7 +328,7 @@ function ConnectForm({ sources, done, cancel }: { sources: Source[] | null; done
         </select>
       </Field>
       {what === 'endpoint' && <Field label="Name">{text('name', 'my-server')}</Field>}
-      {login && <SubscriptionLogin key={p.agent} agent={p.agent} connected={(sources ?? []).some((s) => s.kind === 'subscription' && s.agent === p.agent)} done={done} />}
+      {login && sources && <SubscriptionLogin key={p.agent} agent={p.agent} sources={sources} done={done} />}
       {local && <LocalModelList />}
       {!login && !local && <Field label="Model" hint={server ? undefined : 'Leave empty for the default in the rate file.'}>{text('model', server ? 'the name your server uses' : '')}</Field>}
       {server && (
@@ -412,16 +412,19 @@ function LocalModelList() {
 }
 
 /** The CLI's own login needs a terminal, so this shows the command and waits for the source to appear. */
-function SubscriptionLogin({ agent, connected, done }: { agent: 'claude' | 'codex'; connected: boolean; done: () => void }) {
-  const command = `${useCommand()} connect ${agent}`;
-  const [already] = useState(connected);
+function SubscriptionLogin({ agent, sources, done }: { agent: 'claude' | 'codex'; sources: Source[]; done: () => void }) {
+  // fixed when the form opens: the list may be read again before `done`
+  const [{ name, have }] = useState(() => ({
+    name: loginName(agent, sources),
+    have: sources.filter((s) => s.kind === 'subscription' && s.agent === agent).map((s) => s.name),
+  }));
+  const command = `${useCommand()} connect ${agent}${name === agent ? '' : ` --name ${name}`}`;
   useEffect(() => {
-    if (already) return;
     const t = setInterval(() => {
-      api.sources().then((all) => { if (all.some((s) => s.kind === 'subscription' && s.agent === agent)) done(); }, () => undefined);
+      api.sources().then((all) => { if (all.some((s) => s.name === name)) done(); }, () => undefined);
     }, 3000);
     return () => clearInterval(t);
-  }, [agent, already]);
+  }, [name]);
   return (
     <div className="signin">
       <ol>
@@ -429,7 +432,8 @@ function SubscriptionLogin({ agent, connected, done }: { agent: 'claude' | 'code
         <li>Open the link it shows and sign in with your {agent === 'claude' ? 'Claude' : 'ChatGPT'} account.</li>
         <li>{agent === 'claude' ? 'If it asks for a code, paste it into the terminal.' : 'Enter the code from the terminal on that page.'}</li>
       </ol>
-      <p className="c-sub" role="status">{already ? `${CLI[agent]} is already connected. Run the command again only to sign in again.` : 'Waiting for your sign-in. This page updates by itself.'}</p>
+      <p className="c-sub" role="status">Waiting for your sign-in. This page updates by itself.</p>
+      {have.length > 0 && <p className="c-sub">You already have {have.join(', ')}. This adds another login, {name}, which can work at the same time.</p>}
       <p className="c-sub">This login is kept in Docker on this machine, separate from the {CLI[agent]} you already use. Agents have internet access and can read it, so use it only with code you trust.</p>
     </div>
   );
