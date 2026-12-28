@@ -10,6 +10,7 @@ import { kindsWith, type Agent, type AgentStatus, type Artifact, type ArtifactNo
  */
 
 export const STRATEGY: Record<string, { name: string; what: string }> = {
+  orchestrated: { name: 'The orchestrator decides', what: 'It reads your message and answers it, or gives the work to one agent or to several. Agents remember what they did before.' },
   restarted_solo: { name: 'Restarted solo', what: 'One agent at a time. Each new one starts from the best patch so far and the notes left behind.' },
   independent_branches: { name: 'Independent branches', what: 'Up to four agents work separately from the original code and are told nothing about each other.' },
   planning_team: { name: 'Planning team', what: 'Up to four agents write plans from different angles; then one agent implements using all of them.' },
@@ -25,6 +26,11 @@ const FINAL = 'final';
 function fields(strategy: string, maxSessions: number | null): { id: string; name: string; idea: string }[] {
   if (strategy === 'independent_branches')
     return Array.from({ length: Math.max(1, Math.min(4, maxSessions ?? 4)) }, (_, i) => ({ id: `branch-${i + 1}`, name: `Branch ${i + 1}`, idea: 'Starts from the original code and is told nothing about the other branches.' }));
+  if (strategy === 'orchestrated')
+    return [
+      { id: 'orchestrator', name: 'Orchestrator', idea: 'Reads each message and decides who does what.' },
+      { id: 'work', name: 'Agents', idea: 'Each does its part. If there are several, another one puts the parts together, and what fails its check is repaired.' },
+    ];
   if (strategy === 'planning_team')
     return [
       { id: 'planning', name: 'Planning', idea: 'Planners investigate from different angles and write plans. Their code changes are thrown away.' },
@@ -40,6 +46,7 @@ function fields(strategy: string, maxSessions: number | null): { id: string; nam
 
 const fieldOf = (strategy: string, a: Attempt): string =>
   strategy === 'independent_branches' ? `branch-${(a.lane % 4) + 1}`
+  : strategy === 'orchestrated' ? (a.role === 'route' ? 'orchestrator' : 'work')
   : strategy === 'planning_team' ? (a.role === 'plan' ? 'planning' : 'building')
   : strategy === 'adaptive_swarm' ? (a.lane === 0 ? 'improve' : 'new')
   : 'solo';
@@ -58,6 +65,7 @@ const ENDED: Record<string, string> = {
   usage_limit: 'Stopped: the subscription reached its usage limit',
   login_expired: 'Stopped: the login has expired',
   session_error: 'Its container failed',
+  conversation_lost: 'Started again: its conversation was gone',
   error: 'Ended with an error',
   orphan: 'Its result came too late to count',
 };
@@ -179,7 +187,13 @@ export function liveSwarm(d: JobDetail): SwarmModel {
   const open = d.state !== 'closed';
   const closedAt = d.events.find((e) => e.topic === 'job.closed')?.at;
   const explores = d.attempts.filter((a) => a.kind === 'explore');
-  const agentId = new Map(explores.map((a) => [a.id, a.name]));
+  // an agent may have more than one turn in a round
+  const turnsBy = new Map<string, number>();
+  const agentId = new Map(explores.map((a) => {
+    const n = (turnsBy.get(a.name) ?? 0) + 1;
+    turnsBy.set(a.name, n);
+    return [a.id, n > 1 ? `${a.name}, turn ${n}` : a.name];
+  }));
   const screens = new Map<string, Evidence>();
   for (const e of d.evidence) if (e.stage === 'screen') screens.set(e.digest, e);
   const typed = d.kind === 'open';
@@ -194,7 +208,13 @@ export function liveSwarm(d: JobDetail): SwarmModel {
       patchId.set(a.patch_digest!, `p${patchId.size + 1}`);
       maker.set(a.patch_digest!, a);
     }
-  const parentId = (digest: string | null) => (digest ? (patchId.get(digest) ?? BASE) : BASE);
+  // what it started from: one patch, the parts that were put together for it, or the original code. An agent may hand in
+  // just what it was given, and a patch is not built on itself
+  const parentsOf = (a: Attempt): string[] => {
+    const from = a.told?.joins ?? (a.parent_digest ? [a.parent_digest] : []);
+    const ids = from.filter((x) => patchId.has(x) && maker.get(x) !== a).map((x) => patchId.get(x)!);
+    return ids.length ? ids : [BASE];
+  };
 
   /* ---- agents ---- */
   const nth = new Map<string, number>();
@@ -216,19 +236,19 @@ export function liveSwarm(d: JobDetail): SwarmModel {
     const screened = a.patch_digest ? screens.has(a.patch_digest) : false;
     const facts: [string, string][] = [];
     if (d.strategy === 'adaptive_swarm') facts.push(['Wave', String(a.wave + 1)]);
-    facts.push(['Started from', a.parent_digest ? parentId(a.parent_digest) : 'original code']);
+    facts.push(['Started from', a.parent_digest && parentsOf(a)[0] !== BASE ? parentsOf(a).join(' and ') : 'original code']);
     if (end !== undefined) facts.push(['Ran for', span(end - start)], ['Ended', endedText(why)]);
     if (a.calls.length) facts.push(['Model calls', String(a.calls.length)]);
     if (a.held_micros > 0) facts.push(['Still held', usd(a.held_micros)]);
     if (a.shadow_micros > 0) facts.push(['At list prices', `${usd(a.shadow_micros)}, not charged`]);
     return {
       id, lane, status, spot, startSec: start, endSec: end,
-      role: a.role === 'plan' ? 'Planner' : a.parent_digest ? 'Improver' : 'Implementer',
-      shape: a.role === 'plan' ? 'triangle' : a.parent_digest ? 'diamond' : 'square',
+      role: a.role === 'route' ? 'Gives out the work' : a.role === 'plan' ? 'Planner' : a.parent_digest ? 'Improver' : 'Implementer',
+      shape: a.role !== 'work' ? 'triangle' : a.parent_digest ? 'diamond' : 'square',
       dashed: src?.kind === 'endpoint',
       machine: src?.name ?? null,
       runsOn: src && [[RUNS_ON[src.kind], src.name], ['Program', CLI[src.agent] ?? src.agent], ['Model', src.model]],
-      cells: { [a.role === 'plan' ? 'plan' : 'explore']: status, ...(a.patch_digest ? { test: screened || d.state !== 'open' ? 'done' : 'active' } : {}) },
+      cells: { [a.role !== 'work' ? 'plan' : 'explore']: status, ...(a.patch_digest ? { test: screened || d.state !== 'open' ? 'done' : 'active' } : {}) },
       turns: turnsOf(a, src, sec, start, end, pid, why, status === 'fenced'),
       acts: a.steps.map((s) => ({ id: s.id, kind: s.kind, text: s.text, detail: s.detail, ok: s.ok, at: sec(s.started_at), endAt: s.ended_at ? sec(s.ended_at) : undefined })),
       costMicros: a.charged_micros,
@@ -256,7 +276,7 @@ export function liveSwarm(d: JobDetail): SwarmModel {
     artifacts.push({
       id, lane: fieldOf(d.strategy, a), by: agentId.get(a.id), status: c.status, ratio: c.ratio, label: c.label, tests: c.tests,
       title: first(a.summary, 60) || `Patch from ${agentId.get(a.id)}`,
-      parents: [parentId(a.parent_digest)], note: c.why ? `Check: ${c.why}.` : '',
+      parents: parentsOf(a), note: c.why ? `Check: ${c.why}.` : '',
       at: Math.max(0, sec(a.ended_at ?? a.started_at) - 0.5), place: 'field', spot: { along: s.along, across: s.across }, patch: digest,
       checkedAt: screens.has(digest) ? sec(screens.get(digest)!.at) : undefined,
     });
@@ -291,7 +311,7 @@ export function liveSwarm(d: JobDetail): SwarmModel {
   const target = d.target_ratio;
   return {
     key: d.job_id, jobId: d.job_id, live: true, open, cancelling: d.cancel_requested && open, hiddenTests: !typed, chatId: d.chat_id ?? undefined,
-    name: d.name, goal: d.goal.replaceAll('`', ''),
+    name: d.project ?? d.name, goal: d.goal.replaceAll('`', ''),
     pills: [open ? stateOf(d) : { tone: outcome?.tone ?? 'muted', text: outcome?.text ?? d.outcome ?? 'Closed' }, { tone: 'public', text: strategyName(d.strategy) }],
     headline: headlineOf(d, outcome?.what),
     job: {
@@ -301,7 +321,7 @@ export function liveSwarm(d: JobDetail): SwarmModel {
     lanes, agents, artifacts, messages, machines,
     hubs: ['ctl', 'board', 'sandbox', 'grader'],
     services: {
-      ctl: { name: 'Coordinator', what: `Decides which agent to start next and holds the one budget for this swarm. Strategy: ${strategyName(d.strategy).toLowerCase()}. ${STRATEGY[d.strategy]?.what ?? ''}`, why: 'It reserves money before an agent starts, so the swarm cannot go over its cap.' },
+      ctl: d.strategy === 'orchestrated' ? { name: 'Swarm', what: 'Starts the agents that the orchestrator asks for, and holds the one budget for this message.', why: 'It reserves money before an agent starts, so the work cannot go over its cap.' } : { name: 'Coordinator', what: `Decides which agent to start next and holds the one budget for this swarm. Strategy: ${strategyName(d.strategy).toLowerCase()}. ${STRATEGY[d.strategy]?.what ?? ''}`, why: 'It reserves money before an agent starts, so the swarm cannot go over its cap.' },
       board: { name: 'Shared results', what: 'Every patch, note and test result is stored here.', why: d.strategy === 'independent_branches' ? 'In this strategy agents are told nothing about each other’s results.' : 'Agents never message each other directly: later ones get the stored patches and notes instead.' },
       sandbox: { name: 'Test runner', what: `Applies each patch to a clean copy in a fresh container, ${typed ? 'checks that changed Python files compile, and runs the project’s own tests, if it has any' : `builds it and runs the visible tests${d.kind === 'perf' ? ' and the benchmark' : ''}`}.`, why: 'An agent’s own claim that the tests pass is never taken as proof.' },
       integ: { name: '', what: '', why: '' },
@@ -435,15 +455,17 @@ function messagesOf(d: JobDetail, sec: (iso: string) => number, agentId: Map<str
     else if (e.topic === 'job.cancel_requested') say(e.at, 'ctl', 'board', 'order', 'You asked to cancel');
     else if (e.topic === 'attempt.start' && a && id) {
       const from = a.parent_digest ? `from ${patchId.get(a.parent_digest) ?? 'an earlier patch'}` : d.kind === 'open' ? 'from the project as it is' : 'from the original code';
-      say(e.at, 'ctl', id, 'order', a.role === 'plan' ? `Write a plan. ${usd(a.held_micros + a.charged_micros || Number(e.payload.hold_micros) || 0)} reserved` : `Work on the task ${from}. ${usd(Number(e.payload.hold_micros) || 0)} reserved`);
-      if (finished > 0 && a.role !== 'plan' && d.strategy !== 'independent_branches') say(e.at, 'board', id, 'notify', 'Notes and results from earlier agents');
+      const lead = a.told?.task ? d.attempts.filter((x) => x.role === 'route' && x.started_at < a.started_at).at(-1) : undefined;
+      const task = a.told?.task || (d.strategy === 'orchestrated' && a.told?.brief);
+      say(e.at, (lead && agentId.get(lead.id)) || 'ctl', id, 'order', a.role === 'route' ? 'Decide who does what' : task ? first(task, 160) : a.role === 'plan' ? `Write a plan. ${usd(a.held_micros + a.charged_micros || Number(e.payload.hold_micros) || 0)} reserved` : `Work on the task ${from}. ${usd(Number(e.payload.hold_micros) || 0)} reserved`);
+      if (finished > 0 && a.role !== 'plan' && !['independent_branches', 'orchestrated'].includes(d.strategy)) say(e.at, 'board', id, 'notify', 'Notes and results from earlier agents');
     } else if (e.topic === 'attempt.succeeded' && a && id) {
       finished++;
       const p = a.patch_digest ? patchId.get(a.patch_digest) : undefined;
       if (p) {
         say(e.at, id, 'board', 'evidence', `Patch ${p}`);
         say(e.at, 'ctl', 'sandbox', 'test', `Check ${p} on a clean copy`);
-      } else say(e.at, id, 'board', 'evidence', a.role === 'plan' ? 'Its plan' : 'Notes, but no patch');
+      } else say(e.at, id, 'board', 'evidence', a.role === 'route' ? 'Decided who does what' : a.role === 'plan' ? 'Its plan' : 'Notes, but no patch');
     } else if (e.topic === 'attempt.lost' && a && id) say(e.at, 'ctl', id, 'fence', endedText(a.lost_reason));
     else if (e.topic === 'job.state' && e.payload.to === 'grading') say(e.at, 'ctl', 'grader', 'merge', `${d.kind === 'open' ? 'Check' : 'Grade'} ${patchId.get(d.frozen_digest ?? '') ?? 'the finalist'} ${d.kind === 'open' ? 'once more, from scratch' : 'against the hidden tests'}`);
     else if (e.topic === 'job.closed') say(e.at, 'ctl', 'board', 'order', `Swarm closed: ${(outcome ?? 'done').toLowerCase()}`);

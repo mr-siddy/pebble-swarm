@@ -31,7 +31,8 @@ export interface Act {
 export interface Attempt {
   id: string;
   kind: 'baseline' | 'explore' | 'grade';
-  role: 'work' | 'plan';
+  /** route: the orchestrator, which gives the work to the others. */
+  role: 'work' | 'plan' | 'route';
   lane: number;
   wave: number;
   source: string | null;
@@ -47,6 +48,10 @@ export interface Attempt {
   /* explore attempts only */
   /** What people call this agent; it says nothing about its login (`source`). */
   name: string;
+  /** The project's agent whose turn this is; null if the job belongs to no project. */
+  agent_id?: string | null;
+  /** What it was told: the task the orchestrator wrote, or the swarm's own words. */
+  told?: { task?: string; brief?: string; joins?: string[] };
   /** The newest ones, oldest first. */
   steps: Act[];
   patch_digest: string | null;
@@ -91,6 +96,8 @@ export interface JobDetail {
   /** open: a task typed in a chat, which has no hidden tests. */
   kind: 'bugfix' | 'perf' | 'open' | null;
   chat_id?: string | null;
+  /** What the project it belongs to is called. */
+  project?: string | null;
   state: 'open' | 'grading' | 'settling' | 'closed';
   outcome: string | null;
   reason: string | null;
@@ -138,11 +145,20 @@ export interface JobBrief {
   /** Asked in a chat, so without hidden tests; and whether any of the project's tests ran. */
   typed?: boolean;
   tested?: boolean | null;
+  /** The project's swarm it belongs to, and what that is called. */
+  chat_id?: string | null;
+  project?: string | null;
 }
 
-/** One agent of a swarm, as the graph of all swarms needs it. */
+/** One agent of a swarm, as the graph of all swarms needs it: how its latest turn went. */
 export interface WorldAgent {
   id: string;
+  /** That turn, and the round it was in. */
+  attempt_id: string;
+  job_id: string;
+  turns: number;
+  /** From when to when it worked, turn by turn. null: it still does, or nobody noted the end. */
+  worked: [string, string | null][];
   name: string;
   role: Attempt['role'];
   source: string | null;
@@ -154,22 +170,35 @@ export interface WorldAgent {
   verdict: string | null;
   /** The agent whose patch it started from. */
   built_on: string | null;
+  /** The agents whose parts were put together for it. */
+  joins: string[];
 }
 
-export interface WorldSwarm {
+/** What came of one message, or of one task. */
+export interface Round {
   job_id: string;
-  name: string;
+  /** The first words of the message. */
+  text: string;
   state: JobDetail['state'];
   outcome: string | null;
   reason: string | null;
   strategy: string;
   created_at: string;
   closed_at: string | null;
-  spent_micros: number;
-  cancel_requested: boolean;
-  typed: boolean;
   tested: boolean | null;
+  cancel_requested: boolean;
+}
+
+/** A project has one swarm; so has a task that belongs to no project. What a round has, too, is about the latest one. */
+export interface WorldSwarm extends Omit<Round, 'text'> {
+  id: string;
+  name: string;
+  folder: string | null;
+  spent_micros: number;
+  typed: boolean;
   chat_id: string | null;
+  /** Oldest first. */
+  rounds: Round[];
   experiment: string | null;
   agents: WorldAgent[];
 }
@@ -184,6 +213,8 @@ export interface World {
 export interface ChatBrief {
   id: string;
   title: string;
+  /** Called like its folder. */
+  name: string;
   /** The folder its files were copied from; null for a new project. */
   folder: string | null;
   /** Files not copied because they look like secrets. */
@@ -199,21 +230,44 @@ export interface ChatBrief {
 export interface Chat {
   id: string;
   title: string;
+  name: string;
   folder: string | null;
   left_out: number;
   /** Large files that git does not track, not copied because there was no room. */
   too_large: number;
   created_at: string;
-  /** What you wrote. Each message is a swarm of its own. */
-  messages: { text: string; job_id: string; at: string }[];
+  /** Messages up to this position are from before you started anew. */
+  fresh_from: number;
+  /** The orchestrator first. */
+  agents: { id: string; name: string; kind: 'orchestrator' | 'worker'; source: string; working: boolean }[];
+  messages: ChatMessage[];
+}
+
+/** What you wrote to a project's swarm, and what became of it. */
+export interface ChatMessage {
+  id: string;
+  position: number;
+  text: string;
+  at: string;
+  /** started: it has a round. waiting: for the round before it. telling, told: it goes to an agent that works. */
+  state: 'started' | 'waiting' | 'telling' | 'told' | 'dropped' | 'failed';
+  job_id: string | null;
+  /** The agent it is for; null is the orchestrator. */
+  to: string | null;
+  to_name: string | null;
+  facts: { failed?: string; changed?: string[]; set_aside?: boolean };
 }
 
 export interface Ask {
   text: string;
   strategy: string;
   sources: string[];
-  max_sessions: number;
+  /** Left out: as many as the strategy needs. */
+  max_sessions?: number;
   cap_usd: number;
+  to?: string | null;
+  /** The same one again is the same message. */
+  message_id: string;
 }
 
 export interface Source {
@@ -392,8 +446,10 @@ export const api = {
   project: async (id: string, digest: string) => (await call('GET', `/jobs/${id}/patches/${digest}/project.zip`)).blob(),
   chats: async () => (await get<{ chats: ChatBrief[] }>('/chats')).chats,
   chat: (id: string) => get<Chat>(`/chats/${id}`),
-  startChat: (id: string, ask: Ask, folder: string | null) => post<{ id: string; job_id: string }>('/chats', { id, ...ask, folder }),
-  sendMessage: (id: string, ask: Ask) => post<{ id: string; job_id: string }>(`/chats/${id}/messages`, ask),
+  startChat: (id: string, ask: Ask, folder: string | null) => post<{ id: string; job_id: string | null }>('/chats', { id, ...ask, folder }),
+  sendMessage: (id: string, ask: Ask) => post<{ id: string; job_id: string | null }>(`/chats/${id}/messages`, ask),
+  takeBack: (id: string, message: string) => call('DELETE', `/chats/${id}/messages/${message}`),
+  startAnew: (id: string) => post(`/chats/${id}/fresh`, {}),
   cancel: (id: string) => call('POST', `/jobs/${id}/cancel`),
   submit: (body: Record<string, unknown>) => post<{ job_id: string }>('/jobs', body),
   tasks: async () => (await get<{ tasks: TaskInfo[] }>('/tasks')).tasks,

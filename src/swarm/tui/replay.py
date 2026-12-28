@@ -1,4 +1,4 @@
-"""A finished swarm once more, as it was at some moment: what was recorded, up to that time and nothing after it."""
+"""A round of a swarm once more, as it was at some moment: what was recorded, up to that time and nothing after it."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -22,7 +22,7 @@ def speed(d: dict) -> float:
 
 
 def at(d: dict, s: dict, t: datetime) -> tuple[dict, dict]:
-    """The swarm `d` and its entry `s` in GET /world as they were at `t`. How many tokens an agent had used by then
+    """The round `d` and the entry `s` of its swarm in GET /world as they were at `t`. How many tokens an agent had used by then
     was not kept, so they come when it is done."""
     def before(iso: str | None) -> bool:
         return bool(iso) and feed.when(iso) <= t        # type: ignore[operator]
@@ -40,8 +40,10 @@ def at(d: dict, s: dict, t: datetime) -> tuple[dict, dict]:
     now = t.isoformat()
     then = d | {"now": now, "attempts": team, "messages": [m for m in d.get("messages", []) if before(m["at"])],
                 "evidence": [e for e in d.get("evidence", []) if over or before(e.get("at"))]}
-    entry = s | {"now": now, "agents": [b | {"state": a["state"], "patch": bool(a["patch_digest"])}
-                                        for b in s["agents"] for a in team if a["id"] == b["id"]]}
+    turn = {a.get("agent_id") or a["id"]: a for a in team}          # the last one that had begun
+    entry = s | {"now": now, "agents": [
+        b if b["job_id"] != s["job_id"] else b | {"attempt_id": a["id"], "state": a["state"], "patch": bool(a["patch_digest"])}
+        for b in s["agents"] if b["job_id"] != s["job_id"] or (a := turn.get(b["id"]))]}
     if not over:
         unknown = {"state": "open", "outcome": None, "reason": None, "cancel_requested": False}
         then, entry = then | unknown | {"frozen_digest": None}, entry | unknown | {"closed_at": None}

@@ -25,10 +25,10 @@ Screen {{ background: ansi_default; color: ansi_default; }}
 #feed > .mine {{ background: #45423a; color: #f4efe2; }}
 #ask {{ height: auto; border-top: solid {LINE}; border-bottom: solid {LINE}; background: ansi_default; }}
 #ask > Static {{ width: 2; background: ansi_default; }}
-#prompt {{ height: auto; max-height: 10; border: none; padding: 0; background: ansi_default; color: ansi_default; }}
-#prompt:focus {{ border: none; }}
-#prompt .text-area--cursor-line {{ background: ansi_default; }}
-#prompt .text-area--placeholder {{ color: {MUTED}; }}
+.prompt {{ height: auto; max-height: 10; border: none; padding: 0; background: ansi_default; color: ansi_default; }}
+.prompt:focus {{ border: none; }}
+.prompt .text-area--cursor-line {{ background: ansi_default; }}
+.prompt .text-area--placeholder {{ color: {MUTED}; }}
 #menu {{ height: auto; max-height: 9; border: none; padding: 0 1; background: ansi_default; display: none; }}
 #menu:focus {{ border: none; }}
 #menu > .option-list--option-highlighted {{ background: ansi_default; color: {GREEN}; text-style: bold; }}
@@ -49,9 +49,13 @@ Agents, Graph, Panel {{ background: ansi_default; }}
                       text-wrap: nowrap; text-overflow: ellipsis; }}
 #columns OptionList > .option-list--option-highlighted {{ background: ansi_default; color: ansi_default; text-style: bold; }}
 #columns OptionList:focus > .option-list--option-highlighted {{ background: #45423a; color: #f4efe2; text-style: none; }}
-Panel VerticalScroll {{ height: 1fr; padding: 1 2; background: ansi_default; }}
-Panel VerticalScroll > Static {{ height: auto; background: ansi_default; }}
-Panel VerticalScroll > .chosen {{ background: #45423a; color: #f4efe2; }}
+Terminal {{ height: 1fr; padding: 0 1; background: ansi_default; }}
+Terminal > Static, #columns Terminal > Static {{ height: auto; padding: 0; margin-bottom: 0; background: ansi_default; }}
+Terminal > .mine, #columns Terminal > .mine {{ background: #45423a; color: #f4efe2; margin: 1 0; }}
+Terminal > .chosen, #columns Terminal > .chosen {{ background: #45423a; color: #f4efe2; }}
+#who {{ height: auto; padding: 1 2; background: ansi_default; border-bottom: solid {LINE}; }}
+#tell {{ height: auto; border-top: solid {LINE}; border-bottom: solid {LINE}; background: ansi_default; }}
+#tell > Static {{ width: 2; background: ansi_default; }}
 #canvas {{ height: 1fr; margin-top: 1; background: ansi_default; }}
 #about {{ height: 3; padding: 0 2; border-top: solid {LINE}; background: ansi_default; }}
 #talk {{ height: 8; padding: 0 2; border-top: solid {LINE}; background: ansi_default; }}

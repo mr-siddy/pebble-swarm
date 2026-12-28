@@ -5,10 +5,11 @@ import type { Policy, Theme } from '../data/types';
 import { ELIGIBLE, POLICY_BANDS, POOL_BANDS } from '../data/world';
 import { count } from '../lib/format';
 import { rng } from '../lib/rng';
-import { HUE, LANE_HUES, type Box, type Graph, type GraphLink, type GraphNode, type Group, type NodeState } from './model';
+import { HUE, type Box, type Graph, type GraphLink, type GraphNode, type Group, type NodeState } from './model';
 
 /*
- * The whole world as a graph: a circle for every swarm, a dot around it for every agent it ran.
+ * The whole world as a graph: a circle for every swarm, a dot around it for every agent it has. A project's swarm works
+ * again with every message you send it.
  * `worldGraph` draws your own, from what swarmd recorded. `networkGraph` draws the invented
  * network of many swarms, which is always labelled as a sample.
  * The time is in milliseconds since 1970.
@@ -23,9 +24,11 @@ const RESULTS: Group[] = [
   { id: 'warn', name: 'Look it over', color: HUE.yellow },
   { id: 'muted', name: 'No result', color: HUE.grey },
 ];
-const STRATEGIES: Group[] = Object.entries(STRATEGY).map(([id, s], i) => ({ id, name: s.name, color: LANE_HUES[i] }));
+const STRATEGY_HUES: Record<string, string> = { orchestrated: HUE.purple, restarted_solo: HUE.red, independent_branches: HUE.blue, planning_team: HUE.green, adaptive_swarm: HUE.yellow };
+const STRATEGIES: Group[] = Object.entries(STRATEGY).map(([id, s]) => ({ id, name: s.name, color: STRATEGY_HUES[id] }));
 
-export const swarmResult = (s: WorldSwarm) =>
+type Shown = Pick<WorldSwarm, 'state' | 'cancel_requested' | 'outcome' | 'reason' | 'tested' | 'typed'>;
+export const swarmResult = (s: Shown) =>
   s.state !== 'closed' ? { text: s.cancel_requested ? 'Cancelling' : s.state === 'grading' ? 'Final check' : 'Working', tone: 'now' } : (briefOutcome(s) ?? { text: s.outcome ?? 'Closed', tone: 'muted' });
 
 const plural = (n: number, one: string, many = one + 's') => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
@@ -34,39 +37,48 @@ export function worldGraph(w: World, by: ColorBy): Graph {
   const nodes: GraphNode[] = [];
   const links: GraphLink[] = [];
   const boxes = new Map<string, Box>();
-  const lastOfChat = new Map<string, string>();
   const lastOfRun = new Map<string, string>();
   for (const s of w.swarms) {
-    const born = Date.parse(s.created_at);
-    const end = s.closed_at ? Date.parse(s.closed_at) : s.state === 'closed' ? born : null;
-    const result = swarmResult(s);
-    const now = by === 'result' ? 'now' : s.strategy;
-    const after = by === 'result' ? (RESULTS.some((g) => g.id === result.tone) ? result.tone : 'muted') : s.strategy;
-    const before = s.chat_id ? lastOfChat.get(s.chat_id) : s.experiment ? lastOfRun.get(s.experiment) : undefined;
-    nodes.push({
-      id: s.job_id, label: s.name, r: 17 + 8 * Math.sqrt(s.agents.length), near: before,
-      about: `${plural(s.agents.length, 'agent')}, ${strategyName(s.strategy).toLowerCase()}`,
-      states: [{ at: born, group: now, busy: true, says: end === null ? result.text : 'Working' }, ...(end !== null ? [{ at: end, group: after, says: result.text }] : [])],
+    const rounds = s.rounds.map((r) => {
+      const at = Date.parse(r.created_at);
+      const result = swarmResult({ ...r, typed: s.typed });
+      return {
+        at, end: r.closed_at ? Date.parse(r.closed_at) : r.state === 'closed' ? at : null, says: result.text,
+        now: by === 'result' ? 'now' : r.strategy, after: by === 'strategy' ? r.strategy : RESULTS.some((g) => g.id === result.tone) ? result.tone : 'muted',
+      };
     });
-    if (before) links.push({ a: before, b: s.job_id, kind: 'talk', times: [born] });
-    if (s.chat_id) lastOfChat.set(s.chat_id, s.job_id);
-    else if (s.experiment) lastOfRun.set(s.experiment, s.job_id);
+    const before = s.experiment ? lastOfRun.get(s.experiment) : undefined;
+    nodes.push({
+      id: s.id, label: s.name, r: 17 + 8 * Math.sqrt(s.agents.length), near: before,
+      about: s.typed ? `${plural(s.agents.length, 'agent')}, ${plural(rounds.length, 'message')}` : `${plural(s.agents.length, 'agent')}, ${strategyName(s.strategy).toLowerCase()}`,
+      states: rounds.flatMap((r) => [{ at: r.at, group: r.now, busy: true, says: r.end === null ? r.says : 'Working' }, ...(r.end !== null ? [{ at: r.end, group: r.after, says: r.says }] : [])]),
+    });
+    if (before) links.push({ a: before, b: s.id, kind: 'talk', times: [rounds[0].at] });
+    if (s.experiment) lastOfRun.set(s.experiment, s.id);
     for (const a of s.agents) {
       const from = Date.parse(a.started_at);
-      const to = a.ended_at ? Date.parse(a.ended_at) : a.state === 'running' ? null : from;
       const failed = a.state === 'lost' || a.state === 'failed';
       const passed = a.verdict === 'pass';
-      const states: NodeState[] = [{ at: from, group: now, busy: true, says: 'Working' }];
-      if (to !== null) states.push({ at: to, group: now, hollow: failed, says: failed ? 'Stopped' : passed ? 'Its patch passed the tests' : a.patch ? 'Handed in a patch' : a.role === 'plan' ? 'Wrote a plan' : 'Finished without a patch' });
-      // the dots take their swarm's colour when it ends
-      if (end !== null && after !== now) states.push({ ...states[states.length - 1], at: Math.max(end, to ?? end), group: after, busy: false });
-      nodes.push({ id: a.id, label: a.name, r: passed ? 8 : 5, dot: true, part: true, near: s.job_id, about: `${a.role === 'plan' ? 'Planner' : 'Agent'} of ${s.name}${a.source ? `, on ${a.source}` : ''}`, states });
-      links.push({ a: s.job_id, b: a.id, kind: 'part', times: [from] });
-      if (a.built_on) links.push({ a: a.built_on, b: a.id, kind: 'built', times: [from] });
+      const how = failed ? 'Stopped' : passed ? 'Its patch passed the checks' : a.patch ? 'Handed in a patch' : a.role === 'route' ? 'Gave out the work' : a.role === 'plan' ? 'Wrote a plan' : 'Finished without a patch';
+      const states: NodeState[] = [];
+      a.worked.forEach(([began, ended], i) => {
+        const start = Date.parse(began);
+        const last = i === a.worked.length - 1;
+        const to = ended ? Date.parse(ended) : last && a.state === 'running' ? null : start;
+        const at = rounds.reduce((k, r, n) => (r.at <= start ? n : k), 0);
+        const { end, now, after } = rounds[at];
+        states.push({ at: start, group: now, busy: true, says: 'Working' });
+        if (to !== null) states.push({ at: to, group: now, hollow: last && failed, says: last ? how : 'Its turn was over' });
+        // the dots take their swarm's colour when the round ends, unless they work again in it
+        if (end !== null && after !== now && !(Date.parse(a.worked[i + 1]?.[0] ?? '') < end)) states.push({ ...states[states.length - 1], at: Math.max(end, to ?? end), group: after, busy: false });
+      });
+      nodes.push({ id: a.id, label: a.name, r: passed ? 8 : 5, dot: true, part: true, near: s.id, about: `${a.role === 'route' ? 'Orchestrator' : a.role === 'plan' ? 'Planner' : 'Agent'} of ${s.name}${a.source ? `, on ${a.source}` : ''}`, states });
+      links.push({ a: s.id, b: a.id, kind: 'part', times: [from] });
+      for (const p of new Set([...a.joins, ...(a.built_on ? [a.built_on] : [])])) links.push({ a: p, b: a.id, kind: 'built', times: [from] });
       if (a.source) {
         const box = boxes.get(a.source) ?? { id: a.source, title: a.source, says: '', links: [] };
-        const seen = box.links.find((l) => l.node === s.job_id);
-        if (!seen) box.links.push({ node: s.job_id, at: from });
+        const seen = box.links.find((l) => l.node === s.id);
+        if (!seen) box.links.push({ node: s.id, at: from });
         boxes.set(a.source, box);
       }
     }
@@ -88,9 +100,11 @@ export function worldFacts(w: World, t: number) {
     for (const a of s.agents) {
       if (Date.parse(a.started_at) > t) continue;
       agents++;
-      const over = a.ended_at ? Date.parse(a.ended_at) <= t : a.state !== 'running';
+      const [began, ended] = a.worked.filter(([x]) => Date.parse(x) <= t).at(-1) ?? [a.started_at, a.ended_at];
+      const last = began === a.worked.at(-1)?.[0];
+      const over = ended ? Date.parse(ended) <= t : !(last && a.state === 'running');
       if (!over) working++;
-      else if (a.verdict === 'pass') passed++;
+      else if (last && a.verdict === 'pass') passed++;
     }
   }
   return { swarms, agents, passed, working };

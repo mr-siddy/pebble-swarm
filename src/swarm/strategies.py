@@ -1,4 +1,5 @@
 """The exploration strategies a job can use. Pure and deterministic, like `swarm.strategy`.
+The one a project's swarm normally uses, `orchestrated`, is in swarm.orchestrator.
 
 `decide(view)` picks the rules by `view.strategy`. Every strategy shares the grader, the cap, the
 deadline, the ranking and the candidate rule of `swarm.strategy`, so they differ only in how they
@@ -34,7 +35,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from swarm import strategy
+from swarm import orchestrator, strategy
+from swarm.orchestrator import ORCHESTRATED
 from swarm.strategy import GRADE_MARGIN_S, MIN_HOLD_MICROS, best_candidate, deadline_guard, next_hold
 from swarm.views import Decision, Freeze, JobView, SessionRecord, Stop, Wait, WorkOrder
 
@@ -42,7 +44,8 @@ RESTARTED_SOLO = "restarted_solo"
 INDEPENDENT = "independent_branches"
 PLANNING = "planning_team"
 ADAPTIVE = "adaptive_swarm"
-STRATEGIES = (RESTARTED_SOLO, INDEPENDENT, PLANNING, ADAPTIVE)
+STRATEGIES = (RESTARTED_SOLO, INDEPENDENT, PLANNING, ADAPTIVE)      # experiments compare these
+ALL = STRATEGIES + (ORCHESTRATED,)      # that one needs a project's swarm (swarm.chats)
 
 BRANCHES = 4
 PLANNERS = 4
@@ -124,11 +127,17 @@ def default_max_sessions(name: str, task_default: int) -> int:
         return PLANNERS + task_default
     if name == ADAPTIVE:
         return max(WAVE * (STALLED_WAVES + 2), task_default)
+    if name == ORCHESTRATED:        # the orchestrator, the parts, each perhaps lost once, and those after them
+        return max(orchestrator.TRIES * (1 + orchestrator.PARTS) + orchestrator.REPAIRS + 2, task_default)
     return task_default
 
 
 def decide(view: JobView, *, grade_margin_s: int = GRADE_MARGIN_S,
            min_hold_micros: int = MIN_HOLD_MICROS) -> Decision:
+    if view.strategy == ORCHESTRATED and view.swarm is not None:
+        def compete(v: JobView) -> Decision:
+            return decide(replace(v, strategy=ADAPTIVE), grade_margin_s=grade_margin_s, min_hold_micros=min_hold_micros)
+        return orchestrator.decide(view, compete, grade_margin_s=grade_margin_s, min_hold_micros=min_hold_micros)
     if view.strategy in STRATEGIES and _answered(view):
         return Stop("answered")
     if view.strategy == RESTARTED_SOLO:

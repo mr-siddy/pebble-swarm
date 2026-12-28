@@ -358,5 +358,75 @@ CREATE TABLE IF NOT EXISTS vitals (
     updated_at  TIMESTAMPTZ NOT NULL
 );
 
--- What an agent was asked to do, in a few words, and whose notes it was given: {"brief": …, "notes_from": [attempt ids]}
+-- What an agent was asked to do, in a few words, and whose notes it was given: {"brief": …, "notes_from": [attempt ids],
+-- "task": what the orchestrator wrote, "joins": [the patches that were put together for it]}
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS told JSONB;
+ALTER TABLE activity ADD COLUMN IF NOT EXISTS output TEXT NOT NULL DEFAULT '';     -- the end of what a command printed
+
+-- ---- one swarm for each project (swarm.chats, swarm.team, swarm.orchestrator) ----
+-- A chat is a project's swarm: its folder, its agents and all that was said. A message starts a round (a job), or is
+-- told to an agent while it works, or waits.
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS fresh_from INTEGER NOT NULL DEFAULT 0;      -- the person started anew after this message
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS merged_into UUID REFERENCES chats(id);      -- one of several for one folder, before there was only one
+CREATE TABLE IF NOT EXISTS agents (
+    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    chat_id     UUID        NOT NULL REFERENCES chats(id),
+    kind        TEXT        NOT NULL CHECK (kind IN ('orchestrator', 'worker')),
+    nth         INTEGER     NOT NULL CHECK (nth >= 0),     -- a worker's name follows from it (swarm.names)
+    source      TEXT        NOT NULL DEFAULT '',           -- the login its conversation is with
+    cli         TEXT        NOT NULL DEFAULT '',
+    session     TEXT        NOT NULL DEFAULT '',           -- the CLI's id of its conversation; '': none that can go on
+    spent       JSONB       NOT NULL DEFAULT '{}',         -- tokens of that conversation so far, for each model
+    retired_at  TIMESTAMPTZ,                               -- the person started anew: it gets no more tasks
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (chat_id, kind, nth)
+);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent_id UUID REFERENCES agents(id);
+CREATE INDEX IF NOT EXISTS tasks_agent ON tasks (agent_id) WHERE agent_id IS NOT NULL;
+ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_role_check;
+ALTER TABLE tasks ADD CONSTRAINT tasks_role_check CHECK (role IN ('work', 'plan', 'route'));
+ALTER TABLE chat_messages ALTER COLUMN base_commit DROP NOT NULL;
+ALTER TABLE chat_messages ALTER COLUMN job_id DROP NOT NULL;                           -- the round it started
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS id UUID NOT NULL DEFAULT gen_random_uuid();
+CREATE UNIQUE INDEX IF NOT EXISTS chat_messages_id ON chat_messages (id);
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS to_agent UUID REFERENCES agents(id);       -- NULL: the orchestrator
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attempt_id UUID REFERENCES attempts(id);   -- the turn it is to be told in
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS told_at TIMESTAMPTZ;
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS dropped_at TIMESTAMPTZ;                    -- taken back, or it could not start
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS request JSONB NOT NULL DEFAULT '{}';       -- strategy, sources, limits
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS facts JSONB NOT NULL DEFAULT '{}';         -- {"changed", "set_aside", "failed"}
+CREATE INDEX IF NOT EXISTS chat_messages_open ON chat_messages (chat_id) WHERE job_id IS NULL AND told_at IS NULL AND dropped_at IS NULL;
+
+-- Until there was one swarm for each project, every start of the app made a chat. They become one: the newest,
+-- with everybody's messages in the order they were written.
+DO $$
+DECLARE g RECORD; keep UUID;
+BEGIN
+    FOR g IN SELECT tenant, folder FROM chats WHERE folder IS NOT NULL AND merged_into IS NULL
+             GROUP BY tenant, folder HAVING count(*) > 1 LOOP
+        SELECT c.id INTO keep FROM chats c LEFT JOIN chat_messages m ON m.chat_id = c.id
+            WHERE c.tenant = g.tenant AND c.folder = g.folder AND c.merged_into IS NULL
+            GROUP BY c.id ORDER BY max(m.created_at) DESC NULLS LAST, c.created_at DESC, c.id LIMIT 1;
+        -- below zero first: two messages must never have the same number, not even for a moment
+        UPDATE chat_messages m SET chat_id = keep, position = -r.n
+            FROM (SELECT x.id, row_number() OVER (ORDER BY x.created_at, x.chat_id, x.position) AS n
+                  FROM chat_messages x JOIN chats c ON c.id = x.chat_id
+                  WHERE c.tenant = g.tenant AND c.folder = g.folder AND c.merged_into IS NULL) r WHERE r.id = m.id;
+        UPDATE chat_messages SET position = -position WHERE chat_id = keep AND position < 0;
+        UPDATE chats SET merged_into = keep WHERE tenant = g.tenant AND folder = g.folder AND merged_into IS NULL AND id <> keep;
+    END LOOP;
+END
+$$;
+CREATE UNIQUE INDEX IF NOT EXISTS chats_one_for_each_folder ON chats (tenant, folder) WHERE folder IS NOT NULL AND merged_into IS NULL;
+
+-- Agents that worked before they were kept: each of them did one task.
+WITH old AS (
+    SELECT t.id AS task_id, gen_random_uuid() AS agent_id, m.chat_id, COALESCE(t.source, '') AS source, t.created_at,
+           row_number() OVER (PARTITION BY m.chat_id ORDER BY t.created_at, t.id)
+           + COALESCE((SELECT max(a.nth) FROM agents a WHERE a.chat_id = m.chat_id AND a.kind = 'worker'), -1) AS nth
+    FROM tasks t JOIN chat_messages m ON m.job_id = t.job_id WHERE t.kind = 'explore' AND t.agent_id IS NULL
+), made AS (
+    INSERT INTO agents (id, chat_id, kind, nth, source, created_at)
+        SELECT agent_id, chat_id, 'worker', nth, source, created_at FROM old RETURNING id
+)
+UPDATE tasks t SET agent_id = old.agent_id FROM old WHERE t.id = old.task_id AND (SELECT count(*) FROM made) > 0;

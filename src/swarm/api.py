@@ -18,10 +18,14 @@ GET  /experiments/{id}     one with its runs and report
 POST /experiments/{id}/pause | resume | cancel
 GET  /jobs/{id}/patches/{digest}/file?path=  a file of the project with that patch applied, as text
 GET  /jobs/{id}/patches/{digest}/project.zip  the whole project with that patch applied
-GET  /chats                conversations, latest first (swarm.chats)
-POST /chats                start one: the first message, and the folder to copy if any
-GET  /chats/{id}           its messages; each is a job
-POST /chats/{id}/messages  the next message (409 while the last one's job is unfinished)
+GET  /chats                the projects' swarms, latest first (swarm.chats)
+POST /chats                the first message to one, with its folder if any; a folder's swarm that exists gets the message
+GET  /chats/{id}           what was said to it, and what became of each message
+POST /chats/{id}/messages  the next message: it starts a round, is told to an agent that works, or waits
+DELETE /chats/{id}/messages/{mid}  take back one that waits
+POST /chats/{id}/folder    look at the folder now: the person took a result, or took one back
+POST /chats/{id}/fresh     start anew: new agents that know nothing of what was said
+GET  /agents/{id}          one agent of a project: its turns, what it did in them, and what was said to it
 GET  /tasks                task folders that can be submitted
 POST /ui/codes, /ui/session  sign a browser in (swarm.webui)
 GET  / and /assets/*       the web UI
@@ -58,6 +62,7 @@ import os
 import random
 import secrets
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -234,9 +239,11 @@ class MessageRequest(BaseModel):
 
     text: str
     sources: list[str] | None = None               # the rest as in SubmitRequest
-    strategy: str = strategies.ADAPTIVE
+    strategy: str = strategies.ORCHESTRATED
     max_sessions: int | None = None
     cap_usd: str | int | float | None = None
+    to: UUID | None = None                         # the agent it is for; None: the orchestrator
+    message_id: UUID | None = None                 # chosen by the client: a repeated request is the same message
 
 
 class ChatRequest(MessageRequest):
@@ -520,8 +527,8 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")   # one snapshot
             return detail.world(conn, config.tenant, t)
 
-    def plan_job(conn: psycopg.Connection, req: SubmitRequest, t: datetime,
-                 roots: tuple[Path, ...] = config.task_roots) -> tuple[jobs.JobSpec, bool]:
+    def plan_job(conn: psycopg.Connection, req: SubmitRequest, t: datetime, roots: tuple[Path, ...] = config.task_roots,
+                 allowed: tuple[str, ...] = strategies.STRATEGIES) -> tuple[jobs.JobSpec, bool]:
         """The job a request means, checked; and whether its idempotency key is still unused."""
         if req.agent is None:
             if req.auth_mode is not None or req.model is not None:
@@ -533,8 +540,8 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         auth_mode = req.auth_mode or "api"
         if auth_mode not in AUTH_MODES:
             raise _bad(f"auth mode must be one of {list(AUTH_MODES)}, got {auth_mode!r}")
-        if req.strategy not in strategies.STRATEGIES:
-            raise _bad(f"strategy must be one of {list(strategies.STRATEGIES)}, got {req.strategy!r}")
+        if req.strategy not in allowed:
+            raise _bad(f"strategy must be one of {list(allowed)}, got {req.strategy!r}")
         task = _load_task(req.task_path, roots)
         model = req.model or _default_model(config, req.agent, auth_mode == "owner_subscription")
         if req.agent and not model:
@@ -594,25 +601,45 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
 
     # ---- chats ----
 
-    def send(req: MessageRequest, chat_id: UUID, t: datetime, folder: Path | None, new: bool) -> dict:
-        def start(conn: psycopg.Connection, task: Path, key: str) -> UUID:
-            job = SubmitRequest(task_path=str(task), sources=req.sources, strategy=req.strategy,
-                                max_sessions=req.max_sessions, cap_usd=req.cap_usd, idempotency_key=key)
+    def start_round(conn: psycopg.Connection, task: Path, key: str, asked: dict) -> UUID:
+        t = app.state.clock()
+        try:
             # swarmd wrote this folder itself, under its home: SWARM_TASK_ROOTS is about other people's
-            return create_job(conn, plan_job(conn, job, t, roots=())[0], t)[0]
+            spec, _ = plan_job(conn, SubmitRequest(task_path=str(task), idempotency_key=key, **asked), t, (), strategies.ALL)
+            return create_job(conn, spec, t)[0]
+        except HTTPException as e:
+            raise chats.Refused(str(e.detail), e.status_code) from None
 
-        with conn_factory() as conn:
+    swarms = chats.Chats(config.home, objects, config.tenant, start_round, lambda: app.state.clock(), project_room)
+    app.state.chat_driver = chats.Driver(conn_factory, swarms)
+
+    @contextmanager
+    def swarm_errors():
+        try:
+            yield
+        except chats.ChatBusy as e:
+            raise HTTPException(status_code=409, detail=str(e)) from None
+        except chats.Refused as e:
+            raise HTTPException(status_code=e.status, detail=str(e)) from None
+        except chats.ChatError as e:
+            raise _bad(str(e)) from None
+        except LookupError:
+            raise HTTPException(status_code=404, detail="no such chat") from None
+
+    def send(req: MessageRequest, chat_id: UUID, folder: Path | None, new: bool) -> dict:
+        asked = {"sources": req.sources, "strategy": req.strategy, "max_sessions": req.max_sessions, "cap_usd": req.cap_usd}
+        with conn_factory() as conn, swarm_errors():
+            if req.strategy not in strategies.ALL:      # now, not when its turn comes
+                raise _bad(f"strategy must be one of {list(strategies.ALL)}, got {req.strategy!r}")
             try:
-                job_id = chats.send(conn, config.home, objects, config.tenant, chat_id, req.text, folder, start, new=new,
-                                    room=project_room() if folder else None)
-                kept = chats.show(conn, config.tenant, chat_id)
-            except chats.ChatBusy as e:
-                raise HTTPException(status_code=409, detail=str(e)) from None
-            except chats.ChatError as e:
+                sources.select(sources.list_all(conn), req.sources, req.strategy)
+            except sources.SourceError as e:
                 raise _bad(str(e)) from None
-            except LookupError:
-                raise HTTPException(status_code=404, detail="no such chat") from None
-        return {"id": str(chat_id), "job_id": str(job_id), "left_out": kept["left_out"], "too_large": kept["too_large"]}
+            sent = swarms.send(conn, chat_id, req.text, new=new, folder=folder, to=req.to,
+                               message_id=req.message_id or (chat_id if new else None), request=asked)
+            kept = chats.show(conn, config.tenant, sent.chat_id)
+        return {"id": str(sent.chat_id), "message_id": str(sent.message_id), "state": sent.state,
+                "job_id": str(sent.job_id) if sent.job_id else None, "left_out": kept["left_out"], "too_large": kept["too_large"]}
 
     @app.get("/chats")
     def list_chats() -> dict:
@@ -620,8 +647,8 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             return {"chats": chats.list_chats(conn, config.tenant)}
 
     @app.post("/chats")
-    def start_chat(req: ChatRequest, request: Request) -> dict:
-        return send(req, req.id, now(request), _project_folder(req.folder, config.task_roots), True)
+    def start_chat(req: ChatRequest) -> dict:
+        return send(req, req.id, _project_folder(req.folder, config.task_roots), True)
 
     @app.get("/chats/{chat_id}")
     def show_chat(chat_id: UUID) -> dict:
@@ -632,8 +659,36 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         return found
 
     @app.post("/chats/{chat_id}/messages")
-    def send_message(chat_id: UUID, req: MessageRequest, request: Request) -> dict:
-        return send(req, chat_id, now(request), None, False)
+    def send_message(chat_id: UUID, req: MessageRequest) -> dict:
+        return send(req, chat_id, None, False)
+
+    @app.delete("/chats/{chat_id}/messages/{message_id}")
+    def drop_message(chat_id: UUID, message_id: UUID) -> dict:
+        with conn_factory() as conn:
+            if not swarms.drop(conn, chat_id, message_id):
+                raise HTTPException(status_code=409, detail="this message is no longer waiting")
+        return {"ok": True}
+
+    @app.post("/chats/{chat_id}/folder")
+    def look_at_folder(chat_id: UUID) -> dict:
+        with conn_factory() as conn, swarm_errors():
+            return {"looked": swarms.look_at_folder(conn, chat_id)}
+
+    @app.post("/chats/{chat_id}/fresh")
+    def start_anew(chat_id: UUID) -> dict:
+        with conn_factory() as conn, swarm_errors():
+            swarms.start_anew(conn, chat_id)
+        return {"ok": True}
+
+    @app.get("/agents/{agent_id}")
+    def show_agent(agent_id: UUID, request: Request) -> dict:
+        t = now(request)
+        with conn_factory() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")   # one snapshot
+            found = detail.agent(conn, config.tenant, agent_id, t)
+        if found is None:
+            raise HTTPException(status_code=404, detail="no such agent")
+        return found
 
     # ---- experiments ----
 

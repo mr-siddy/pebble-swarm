@@ -277,6 +277,9 @@ def _why(s: SessionRecord) -> list[str]:
     return out or [f"screen verdict {s.screen_verdict}"]
 
 
+failure = _why
+
+
 def _session_line(i: int, s: SessionRecord) -> str:
     parts = [f"ended by {s.ended_by}"]
     if s.lost:

@@ -16,9 +16,10 @@ from rich.console import Console, Group
 
 from swarm import cli, service
 from swarm.install import InstallError
-from swarm.tui import feed, graph, logo, patches, replay
+from swarm.tui import feed, graph, logo, patches, replay, terminal
 from swarm.tui.app import COMMANDS, SwarmApp
 from swarm.tui.client import Client
+from swarm.tui.prompt import Prompt
 from swarm.tui.theme import GREEN, agent_colour
 from swarm.tui.views import Agents, DiffScreen, Graph, Panel, Talk
 
@@ -31,7 +32,7 @@ def step(kind, text, ok=True, detail="") -> dict:
 
 
 def agent(name="Flint", state="running", steps=(), **over) -> dict:
-    return {"id": name, "kind": "explore", "role": "work", "name": name, "state": state, "source": "spare",
+    return {"id": name, "agent_id": None, "kind": "explore", "role": "work", "name": name, "state": state, "source": "spare",
             "started_at": T0, "ended_at": None if state == "running" else "2026-12-27T10:01:05+00:00",
             "steps": list(steps), "patch_digest": None, "summary": "", "error": None} | over
 
@@ -46,12 +47,25 @@ def world(*swarms, total=None) -> dict:
     return {"now": "2026-12-27T10:00:42+00:00", "total": total or len(swarms), "swarms": list(swarms)}
 
 
-def in_world(jid, d, name="fix-rounding", chat=None) -> dict:
-    """A job of these tests as GET /world tells it."""
-    return {"job_id": jid, "name": name, "state": d["state"], "outcome": d["outcome"], "reason": d["reason"], "created_at": T0,
-            "closed_at": T0 if d["state"] == "closed" else None, "cancel_requested": False, "chat_id": chat,
-            "agents": [{"id": a["id"], "name": a["name"], "source": a["source"], "state": a["state"], "patch": bool(a["patch_digest"]),
-                        "verdict": None, "built_on": None} for a in d["attempts"]]}
+def in_world(jid, d, name="fix-rounding", folder=None, **over) -> dict:
+    """A swarm with one round, as GET /world tells it. One with a folder has the id s-<name of the folder>."""
+    now = {"job_id": jid, "state": d["state"], "outcome": d["outcome"], "reason": d["reason"], "created_at": T0,
+           "closed_at": T0 if d["state"] == "closed" else None, "cancel_requested": False}
+    return now | {"id": f"s-{name}" if folder else jid, "chat_id": f"s-{name}" if folder else None, "name": name, "folder": folder,
+                  "rounds": [now | {"text": d.get("goal") or "Set x", "agents": [a["id"] for a in d["attempts"]]}],
+                  "agents": [{"id": a["agent_id"] or a["id"], "name": a["name"], "role": a["role"], "source": a["source"], "state": a["state"],
+                              "patch": bool(a["patch_digest"]), "verdict": None, "built_on": None, "attempt_id": a["id"], "job_id": jid, "turns": 1,
+                              "retired": False, "started_at": a["started_at"], "ended_at": a["ended_at"]} for a in d["attempts"]]} | over
+
+
+def person(d, a, jid="new", **over) -> dict:
+    """An agent of a round as GET /agents/{id} tells it."""
+    turn = {k: a.get(k) for k in ("id", "state", "role", "source", "started_at", "ended_at", "summary", "error", "patch_digest", "steps", "lost_reason")}
+    return {"id": a["agent_id"] or a["id"], "chat_id": "c", "project": "chess", "folder": "/chess", "name": a["name"], "source": a["source"],
+            "kind": "orchestrator" if a["role"] == "route" else "worker", "remembers": True, "can_talk": True, "working": a["state"] == "running",
+            "now": d["now"], "messages": [],
+            "turns": [turn | {"job_id": jid, "from": "orchestrator", "task": "Round the total once", "verdict": "pass" if a["patch_digest"] else None,
+                              "ended_by": None, "vitals": a.get("vitals") or {}}]} | over
 
 
 DONE = job("closed", [agent(state="succeeded", steps=[step("edit", "a.py"), step("test", "pytest", True, "4 passed")],
@@ -156,18 +170,59 @@ def test_a_patch_stays_in_the_folder(tmp_path, path):
 
 
 class Swarmd:
-    """Answers like swarmd, and remembers what it was asked."""
+    """Answers like swarmd, and remembers what it was asked. A folder has one swarm; one message of it is worked on at a time."""
 
     def __init__(self) -> None:
         self.sources = [self.source("claude"), self.source("spare")]
         self.asked: list[tuple[str, str, dict | None]] = []
         self.jobs: dict[str, dict] = {}
-        self.next, self.down, self.world = DONE, False, world()
+        self.chats: dict[str, dict] = {}
+        self.people: dict[str, dict] = {}       # answers of GET /agents/{id}; else they are made from the newest job
+        self.next, self.down, self.world, self.ahead = DONE, False, world(), False
 
     @staticmethod
     def source(name: str) -> dict:
         return {"name": name, "kind": "subscription", "agent": "claude", "model": "m", "max_parallel": 2,
                 "blocked_until": None, "key_loaded": True}
+
+    def chat(self, cid: str, folder: str | None, *said: tuple[str, dict], title="Old one") -> dict:
+        """A swarm that is there already, with what was said to it and what came of that."""
+        c = self.chats[cid] = {"id": cid, "title": title, "name": title, "folder": folder, "fresh_from": 0, "agents": [], "messages": []}
+        for text, d in said:
+            self.start(c, self.say(c, text), d)
+        return c
+
+    def say(self, c: dict, text: str, mid: str | None = None, to: str | None = None, state="waiting") -> dict:
+        n = len(c["messages"]) + 1
+        name = next((a["name"] for a in c["agents"] if a["id"] == to), None)
+        c["messages"].append({"id": mid or f"m{n}", "position": n, "text": text, "at": f"2026-12-27T10:{n:02d}:00+00:00", "state": state, "job_id": None,
+                              "attempt_id": None, "to": to, "to_name": name, "told_at": None, "facts": {}})
+        return c["messages"][-1]
+
+    def start(self, c: dict, m: dict, d: dict | None = None) -> None:
+        jid = f"j{len(self.jobs)}"
+        self.jobs[jid] = d or self.next
+        m |= {"state": "started", "job_id": jid, "facts": {"ahead": self.ahead}}
+
+    def working(self, c: dict) -> bool:
+        return any(m["job_id"] and self.jobs[m["job_id"]]["state"] != "closed" for m in c["messages"])
+
+    def message(self, path: str, b: dict) -> httpx.Response:
+        c = next((c for c in self.chats.values() if path == f"/chats/{c['id']}/messages" or path == "/chats" and b["folder"] and c["folder"] == b["folder"]), None)
+        c = c or self.chat(b["id"], b["folder"], title=b["text"])
+        m = next((m for m in c["messages"] if m["id"] == b["message_id"]), None)
+        if m is None:
+            hears = next((a for a in c["agents"] if a["id"] == b["to"] and a["working"]), None)
+            m = self.say(c, b["text"], b["message_id"], b["to"], "telling" if hears else "waiting")
+            if not self.working(c):
+                self.start(c, m)
+        return httpx.Response(200, json={"id": c["id"], "message_id": m["id"], "state": m["state"], "job_id": m["job_id"], "left_out": [], "too_large": 0})
+
+    def about(self, who: str) -> httpx.Response:
+        if who in self.people:
+            return httpx.Response(200, json=self.people[who])
+        jid, d, a = next((j, d, a) for j, d in reversed(self.jobs.items()) for a in d["attempts"] if who in (a["id"], a["agent_id"]))
+        return httpx.Response(200, json=person(d, a, jid))
 
     def __call__(self, r: httpx.Request) -> httpx.Response:
         if self.down:
@@ -180,16 +235,26 @@ class Swarmd:
             return httpx.Response(200, json={"sources": self.sources})
         if path.endswith("/check"):
             return httpx.Response(200, json={"logged_in": path != "/sources/spare/check"})
-        if r.method == "POST" and path.startswith("/chats"):
-            jid = f"j{len(self.jobs)}"
-            self.jobs[jid] = self.next
-            return httpx.Response(200, json={"id": "c", "job_id": jid})
+        if path.startswith("/agents/"):
+            return self.about(path.split("/")[2])
+        if r.method == "POST" and (path == "/chats" or path.endswith("/messages")):
+            return self.message(path, body)
         if path == "/chats":
-            return httpx.Response(200, json={"chats": [{"id": "abcdef0123", "title": "Old one", "folder": self.folder, "working": False,
-                                                            "outcome": "accepted", "job_id": "old"}]})
+            return httpx.Response(200, json={"chats": [{k: c[k] for k in ("id", "title", "folder")} for c in reversed(self.chats.values())]})
         if path.startswith("/chats/"):
-            self.jobs["old"] = DONE
-            return httpx.Response(200, json={"messages": [{"text": "Set x", "job_id": "old"}]})
+            c = self.chats[path.split("/")[2]]
+            if r.method == "DELETE":
+                next(m for m in c["messages"] if m["id"] == path.split("/")[4])["state"] = "dropped"
+            elif path.endswith("/fresh"):
+                if self.working(c):
+                    return httpx.Response(409, json={"detail": "The swarm is still working. Stop it first."})
+                c["fresh_from"] = len(c["messages"])
+            elif r.method == "GET":
+                waiting = next((m for m in c["messages"] if m["state"] == "waiting"), None)
+                if waiting and not self.working(c):
+                    self.start(c, waiting)
+                return httpx.Response(200, json=c)
+            return httpx.Response(200, json={"ok": True, "looked": True})
         if path.endswith("/detail"):
             return httpx.Response(200, json=self.jobs[path.split("/")[2]])
         if "/patches/" in path:
@@ -199,7 +264,10 @@ class Swarmd:
         return httpx.Response(200, json={"ok": True, "code": "abc", "jobs": []})
 
     def sent(self) -> list[tuple[str, dict]]:
-        return [(p, b) for m, p, b in self.asked if m == "POST" and p.startswith("/chats")]
+        return [(p, b) for m, p, b in self.asked if m == "POST" and (p == "/chats" or p.startswith("/chats/") and p.endswith("/messages"))]
+
+    def did(self, method: str, end: str) -> int:
+        return sum(m == method and p.endswith(end) for m, p, _ in self.asked)
 
 
 @pytest.fixture
@@ -213,6 +281,10 @@ def swarmd(monkeypatch, tmp_path):
 
 
 def drive(swarmd, folder: Path, script, **kwargs) -> SwarmApp:
+    return app_drive(swarmd, folder, script, **kwargs)
+
+
+def app_drive(swarmd, folder: Path, script, **kwargs) -> SwarmApp:
     app = SwarmApp(folder / "home", folder, Client(httpx.MockTransport(swarmd)), own_service=kwargs.pop("own_service", False))
 
     size = kwargs.pop("size", (110, 40))
@@ -238,9 +310,9 @@ def test_it_opens_with_the_name_the_logins_and_the_folder(swarmd, tmp_path):
     async def script(app, pilot, type_):
         out = screen(app)
         assert "Pebble Swarm v" in out and "2 logins · claude, spare" in out and "Results that pass go into this folder" in out
-        assert "adaptive swarm (shift+tab to cycle)" in out and "What should the swarm do?" in out
+        assert "the orchestrator decides (shift+tab to cycle)" in out and "What should the swarm do?" in out
         await pilot.press("shift+tab")
-        assert "independent branches" in screen(app)
+        assert "adaptive swarm" in screen(app)
     drive(swarmd, tmp_path, script)
 
 
@@ -265,8 +337,10 @@ def test_a_result_goes_into_the_folder_and_can_be_taken_back(swarmd, tmp_path):
         await type_("Now y")
     app = drive(swarmd, tmp_path, script)
     (p1, b1), (p2, b2) = swarmd.sent()
-    assert p1 == "/chats" and b1 == {"id": app.chat, "text": "Set x to 2", "folder": str(tmp_path), "strategy": "adaptive_swarm", "sources": None}
-    assert p2 == f"/chats/{app.chat}/messages" and b2 == {"text": "Now y", "strategy": "adaptive_swarm", "sources": ["spare"]}
+    assert b1.pop("message_id") != b2.pop("message_id")
+    assert p1 == "/chats" and b1 == {"id": app.chat, "text": "Set x to 2", "folder": str(tmp_path), "strategy": "orchestrated", "sources": None, "to": None}
+    assert p2 == f"/chats/{app.chat}/messages" and b2 == {"text": "Now y", "strategy": "orchestrated", "sources": ["spare"], "to": None}
+    assert swarmd.did("POST", "/folder") >= 3               # after each change of the folder the swarm looks at it again
 
 
 def test_results_wait_if_the_user_wants_to_be_asked(swarmd, tmp_path):
@@ -314,22 +388,94 @@ def test_undo_never_loses_what_the_user_wrote_since(swarmd, tmp_path):
     drive(swarmd, tmp_path, script)
 
 
-def test_a_result_nobody_took_is_pointed_out_until_it_is_applied(swarmd, tmp_path):
+def test_opening_the_folder_again_goes_on_with_its_swarm(swarmd, tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n")
+    c = swarmd.chat("abcdef0123", swarmd.folder, ("Set x", DONE))
+    c["agents"] = [{"id": "o", "name": "Orchestrator", "kind": "orchestrator", "source": "spare", "working": False},
+                   {"id": "f", "name": "Flint", "kind": "worker", "source": "spare", "working": False}]
 
     async def script(app, pilot, type_):
-        assert "may not be in this folder yet: Old one" in screen(app)
-        await type_("/resume abc")
-        assert "not in your folder yet" in screen(app)          # not by itself: the user was away
+        out = screen(app)
+        assert "❯ Set x" in out and "Done, tests pass" in out and "the swarm of this folder, with Flint" in out
+        assert "not in your folder yet" in out                  # not by itself: the user was away
         await type_("/apply")
         assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n"
+        await type_("Go on")
+        assert [p for p, _ in swarmd.sent()] == ["/chats/abcdef0123/messages"] and len(swarmd.chats) == 1
     drive(swarmd, tmp_path, script)
 
     async def again(app, pilot, type_):
-        assert "may not be in this folder" not in screen(app)
-        await type_("/resume abc")
-        assert "in your folder now" in screen(app)
+        assert "in your folder now" in screen(app) and "❯ Go on" in screen(app)
+        await type_("/resume")
+        assert "A folder has one swarm" in screen(app)
     drive(swarmd, tmp_path, again)
+
+
+def test_a_long_conversation_opens_at_its_end(swarmd, tmp_path):
+    swarmd.chat("c", swarmd.folder, *((f"Message {i}.", says_how("ls") | {"evidence": []}) for i in range(1, 8)))
+
+    async def script(app, pilot, type_):
+        assert [t.text for t in app.turns] == [f"Message {i}." for i in (4, 5, 6, 7)] and \
+            any("3 earlier messages" in str(v.render()) for v in app.query("#feed > Static"))
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_swarm_that_works_is_followed_when_its_folder_is_opened(swarmd, tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    c = swarmd.chat("c", swarmd.folder, ("Set x", job(attempts=[agent(steps=[step("run", "ls", None)])])))
+    swarmd.say(c, "And y")
+
+    async def script(app, pilot, type_):
+        assert "Running ls" in screen(app) and "Waits until the swarm is done" in screen(app) and "1 waiting" in screen(app)
+        swarmd.jobs["j0"] = DONE
+        await pilot.pause(0.4)
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and app.turns[1].job == "j1" and "waiting" not in screen(app)
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_history_that_cannot_be_read_does_not_stop_the_app(swarmd, tmp_path):
+    swarmd.chat("c", swarmd.folder, ("Set x", DONE))
+    swarmd.chats["c"]["messages"] = None
+
+    def broken(r):
+        return httpx.Response(500, json={"detail": "no"}) if r.url.path == "/chats/c" and r.method == "GET" else swarmd(r)
+
+    async def script(app, pilot, type_):
+        assert "could not be read" in screen(app) and app.ready
+    app_drive(broken, tmp_path, script)
+
+
+def test_results_that_need_an_earlier_one_go_in_together(swarmd, tmp_path, monkeypatch):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    second = b"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n x = 2\n-y = 3\n+y = 4\n"
+
+    def patched(r):
+        return httpx.Response(200, content=second) if r.url.path.endswith("/patches/d2") else swarmd(r)
+
+    async def script(app, pilot, type_):
+        swarmd.next = DONE | {"outcome": "inconclusive"}
+        await type_("Set x to 2")
+        assert (tmp_path / "a.py").read_text() == "x = 1\n"
+        swarmd.ahead, swarmd.next = True, DONE | {"frozen_digest": "d2", "attempts": [DONE["attempts"][0] | {"patch_digest": "d2"}]}
+        await type_("Set y to 4")
+        assert "not in your folder yet" in screen(app) and (tmp_path / "a.py").read_text() == "x = 1\n"     # it would not fit alone
+        await type_("/apply")
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 4\n" and app.kept.applied() == ["j0", "j1"]
+    app_drive(patched, tmp_path, script)
+
+
+def test_a_result_that_builds_on_nothing_older_goes_in_alone(swarmd, tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+
+    async def script(app, pilot, type_):
+        swarmd.next = DONE | {"outcome": "inconclusive"}
+        await type_("Set x to 2")                               # its result stays outside, and the swarm set it aside
+        swarmd.next = DONE
+        await type_("Set x to 2 again")
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and app.kept.applied() == ["j1"]
+        await type_("/apply")
+        assert "nothing new to apply" in screen(app)
+    drive(swarmd, tmp_path, script)
 
 
 def test_a_broken_memory_is_an_empty_one(tmp_path):
@@ -364,23 +510,99 @@ def test_it_says_why_an_agent_stopped_and_who_checks_whom():
     assert "All there." in out and "stopped" not in out
 
 
-def test_a_message_waits_for_the_swarm_and_esc_stops_it(swarmd, tmp_path):
+def test_a_message_waits_for_the_swarm_and_esc_stops_both(swarmd, tmp_path):
     async def script(app, pilot, type_):
         swarmd.next = job(attempts=[agent(steps=[step("run", "ls", None)])])
         await type_("One")
         assert "Running ls" in screen(app) and "esc to stop" in screen(app)
         await type_("Two")
-        assert len(swarmd.sent()) == 1 and "1 waiting" in screen(app)
-        swarmd.next = DONE
+        assert len(swarmd.sent()) == 2 and "1 waiting" in screen(app) and "Waits until the swarm is done" in screen(app)
         swarmd.jobs["j0"] = DONE
-        await pilot.pause(0.3)
-        assert len(swarmd.sent()) == 2
-        swarmd.next = job(attempts=[agent()])
+        await pilot.pause(0.4)
+        assert app.turns[1].job == "j1" and len(swarmd.chats) == 1
         await type_("Three")
         await pilot.press("escape")
-        await pilot.pause(0.3)
-        assert ("POST", "/jobs/j2/cancel", None) in swarmd.asked and app.working() is None
+        await pilot.pause(0.4)
+        assert ("POST", "/jobs/j1/cancel", None) in swarmd.asked and app.working() is None
+        assert app.turns[2].state == "dropped" and "Taken back" in screen(app) and len(swarmd.jobs) == 2
     drive(swarmd, tmp_path, script)
+
+
+def test_leaving_while_something_is_asked_is_no_error(swarmd, tmp_path):
+    """The widgets go before the work beside them ends."""
+    async def script(app, pilot, type_):
+        await type_("One")
+        app._running = False                    # as when it closes
+        for w in ("#foot", "#feed"):
+            await app.query_one(w).remove()
+        await asyncio.sleep(0.3)
+    swarmd.next = job(attempts=[agent(steps=[step("run", "ls", None)])])
+    drive(swarmd, tmp_path, script)
+
+
+def with_team(swarmd, working=True) -> dict:
+    """A swarm of the folder where Flint works, or has worked."""
+    d = job(attempts=[agent("Orchestrator", "succeeded", role="route", id="r1", agent_id="o", summary="Flint does it."),
+                      agent("Flint", "running", [step("run", "ls", None)], id="a1", agent_id="f")])
+    done = d | {"state": "closed", "outcome": "no_candidate", "reason": "answered"}
+    c = swarmd.chat("c", swarmd.folder, ("Set x", d if working else done))
+    c["agents"] = [{"id": "o", "name": "Orchestrator", "kind": "orchestrator", "source": "spare", "working": False},
+                   {"id": "f", "name": "Flint", "kind": "worker", "source": "spare", "working": working}]
+    swarmd.people = {"o": person(d, d["attempts"][0], "j0"), "f": person(d, d["attempts"][1], "j0", working=working)}
+    swarmd.world = world(in_world("j0", d if working else done, "chess", swarmd.folder))
+    return c
+
+
+def test_one_agent_can_be_written_to_by_name(swarmd, tmp_path):
+    c = with_team(swarmd)
+
+    async def script(app, pilot, type_):
+        await pilot.press("@", "f")
+        assert "@Flint" in screen(app) and "it hears you at once" in screen(app)
+        await pilot.press("tab")
+        assert app.prompt.text == "@Flint "
+        await type_("@flint, use tabs")
+        assert swarmd.sent()[-1][1] | {"message_id": 0} == {"text": "use tabs", "strategy": "orchestrated", "sources": None, "message_id": 0, "to": "f"}
+        assert "❯ @Flint use tabs" in screen(app) and "Flint gets this in a moment" in screen(app)
+        c["messages"][-1] |= {"state": "told", "told_at": T0, "attempt_id": "a1"}
+        await pilot.pause(0.3)
+        assert "Flint was told" in screen(app) and len(swarmd.jobs) == 1
+        await type_("@orchestrator what now")
+        await type_("@nobody what now")
+        assert [(b["to"], b["text"]) for _, b in swarmd.sent()[1:]] == [(None, "what now"), (None, "@nobody what now")]
+        c["messages"][-1] |= {"state": "failed", "facts": {"failed": "The folder is gone"}}
+        await pilot.pause(0.3)
+        assert "The folder is gone" in screen(app)
+    drive(swarmd, tmp_path, script)
+
+
+def test_what_is_written_in_another_window_is_seen_too(swarmd, tmp_path, monkeypatch):
+    c = with_team(swarmd, working=False)
+
+    async def script(app, pilot, type_):
+        swarmd.start(c, swarmd.say(c, "From the other window"), DONE)
+        await pilot.pause(0.6)
+        assert "❯ From the other window" in screen(app) and "Done, tests pass" in screen(app) and swarmd.sent() == []
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_message_is_sent_once_even_if_the_answer_was_lost(swarmd, tmp_path):
+    lost = []
+
+    def flaky(r):
+        answer = swarmd(r)
+        if r.method == "POST" and r.url.path == "/chats" and not lost:
+            lost.append(1)
+            raise httpx.ReadTimeout("gone")
+        return answer
+
+    async def script(app, pilot, type_):
+        await type_("Set x")
+        await pilot.pause(0.5)
+        assert len(app.turns) == 1 and app.turns[0].job == "j0" and len(swarmd.jobs) == 1 and screen(app).count("❯ Set x") == 1
+    app_drive(flaky, tmp_path, script)
+    (_, a), (_, b) = swarmd.sent()
+    assert a == b
 
 
 def test_the_menu_completes_and_runs_commands(swarmd, tmp_path):
@@ -408,8 +630,29 @@ def test_the_menu_completes_and_runs_commands(swarmd, tmp_path):
     assert all(hasattr(SwarmApp, f"do_{c}") for c in COMMANDS) and swarmd.sent() == []
 
 
-def test_resume_brings_back_a_conversation_and_new_forgets_it(swarmd, tmp_path):
+def test_new_starts_anew_in_the_same_swarm(swarmd, tmp_path):
     async def script(app, pilot, type_):
+        swarmd.next = job(attempts=[agent()])
+        await type_("Set x")
+        await type_("/new")
+        assert "still working" in screen(app) and len(app.turns) == 1
+        swarmd.jobs["j0"], swarmd.next = DONE, DONE
+        await pilot.pause(0.3)
+        await type_("/new")
+        assert app.turns == [] and "Set x" not in screen(app) and "new agents" in screen(app)
+        await pilot.pause(0.3)
+        assert app.turns == []                                  # what was said before does not come back
+        await type_("Set z")
+        assert len(swarmd.chats) == 1 and [t.text for t in app.turns] == ["Set z"]
+    drive(swarmd, tmp_path, script)
+
+
+def test_resume_brings_back_a_conversation_without_a_folder(swarmd, tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    swarmd.chat("abcdef0123", None, ("Set x", DONE))
+
+    async def script(app, pilot, type_):
+        assert app.turns == []
         await type_("/resume")
         await pilot.press("enter")
         await pilot.pause(0.3)
@@ -417,7 +660,7 @@ def test_resume_brings_back_a_conversation_and_new_forgets_it(swarmd, tmp_path):
         await type_("Go on")
         assert swarmd.sent()[0][0] == "/chats/abcdef0123/messages"
         await type_("/new")
-        assert app.turns == [] and "Set x" not in screen(app)
+        assert app.turns == [] and "Set x" not in screen(app) and not app.started
     drive(swarmd, tmp_path, script)
 
 
@@ -557,7 +800,7 @@ def two_swarms(swarmd) -> None:
     swarmd.world = world(in_world("old", old, "old-one"), in_world("new", team()))
 
 
-def test_the_agent_view_goes_from_swarm_to_agent_to_its_work(swarmd, tmp_path):
+def test_the_agent_view_goes_from_swarm_to_agent_to_its_terminal(swarmd, tmp_path):
     two_swarms(swarmd)
 
     async def script(app, pilot, type_):
@@ -566,30 +809,143 @@ def test_the_agent_view_goes_from_swarm_to_agent_to_its_work(swarmd, tmp_path):
         await pilot.pause(0.3)
         out = screen(app)
         assert isinstance(app.screen, Agents) and "2 swarms · 1 agent working" in out
-        assert all(x in out for x in ("Fix rounding", "Old one", "Flint", "Opal", "its changes passed", "The total is one cent off"))
-        assert app.job == "new" and "Testing with pytest -q" in out          # the working agent is chosen
-        await pilot.press("enter", "up")
-        await pilot.pause(0.1)
-        assert "Edited a.py  +2 −1" in screen(app)
-        await pilot.press("right", "up", "enter")
-        await pilot.pause(0.4)
+        assert all(x in out for x in ("Fix rounding", "Old one", "Flint", "Opal", "its changes passed"))
+        assert app.project == "new" and app.agent == "Opal" and "$ pytest -q" in out          # the working agent is chosen
+        await pilot.press("up")
+        await pilot.pause(0.2)
+        assert app.agent == "Flint" and "Edited a.py  +2 −1" in screen(app) and "Orchestrator  Round the total once" in screen(app)
+        await pilot.press("enter")
+        await pilot.pause(0.3)
         out = screen(app)
-        assert isinstance(app.screen, Panel) and app.screen.query_one(".chosen") and "I look first" in out
-        assert "Answer" in out and "Rounded once." in out and "a.py  +2 −1" in out
-        await pilot.press("d")
+        assert isinstance(app.screen, Panel) and "I look first" in out and "Rounded once." in out and "its changes passed" in out
+        await pilot.press("ctrl+d")
+        await pilot.pause(0.1)
         assert isinstance(app.screen, DiffScreen) and "+y = 3" in screen(app)
         await pilot.press("escape", "right")
         await pilot.pause(0.3)
-        assert "checks Flint's changes" in screen(app)
-        await pilot.press("d")
+        assert app.agent == "Opal" and "$ pytest -q" in screen(app)
+        await pilot.press("ctrl+d")
         await pilot.pause(0.1)
         assert isinstance(app.screen, Panel) and "no changes to show" in screen(app)
-        await pilot.press("escape", "left", "left", "down")
+        await pilot.press("escape", "left", "down")
         await pilot.pause(0.3)
-        assert app.job == "old" and "Set x" in screen(app)
+        assert app.project == "old" and "I set x to 2." in screen(app)
         await pilot.press("escape")
         assert len(app.screen_stack) == 1 and app.prompt.text == "half a thought"
     drive(swarmd, tmp_path, script)
+
+
+def test_who_starts_to_scroll_up_is_not_pulled_back(swarmd, tmp_path):
+    two_swarms(swarmd)
+    d = swarmd.jobs["new"]
+    d["attempts"][1]["steps"] = [step("run", f"echo {i}", None if i == 99 else True) | {"id": i} for i in range(100)]
+
+    async def script(app, pilot, type_):
+        await type_("/agents")
+        shown = app.screen.query_one(terminal.Terminal)
+        shown.focus()
+        assert shown.scroll_offset.y == shown.max_scroll_y > 40
+        await pilot.press("pageup")
+        for _ in range(8):                      # it is redrawn while the page moves
+            app.screen.draw()
+            await pilot.pause(0.02)
+        await pilot.pause(0.4)
+        assert shown.scroll_offset.y < shown.max_scroll_y - 20
+    drive(swarmd, tmp_path, script)
+
+
+def test_an_agent_is_written_to_on_its_page_while_it_works(swarmd, tmp_path, monkeypatch):
+    monkeypatch.setattr("swarm.tui.views.LOOK_S", 0.05)
+    monkeypatch.setattr("swarm.tui.views.LIVE_S", 0.05)
+    c = with_team(swarmd)
+
+    async def script(app, pilot, type_):
+        await type_("/agents")
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        page = app.screen
+        assert isinstance(page, Panel) and "Tell Flint something: it hears you while it works" in screen(app)
+        await pilot.press(*"use", "space", *"tabs", "enter")
+        await pilot.pause(0.2)
+        assert "You  use tabs" in screen(app) and "Flint gets this in a moment" in screen(app)
+        assert swarmd.sent()[-1] == ("/chats/c/messages", swarmd.sent()[-1][1]) and swarmd.sent()[-1][1]["to"] == "f"
+        m = {k: v for k, v in c["messages"][-1].items() if k not in ("to", "to_name")}
+        swarmd.people["f"]["messages"] = [m | {"state": "told", "told_at": T0, "attempt_id": "a1"}]
+        await pilot.pause(0.2)
+        assert screen(app).count("use tabs") == 1 and "in a moment" not in screen(app) and page.sent == []
+        await pilot.press("up")                                 # what was written before; the terminal scrolls only while nothing was
+        await type_("nothing")                                  # the chat's own prompt is another one
+        for text, said in (("/stop", "Stopping the swarm"), ("/new", "work in the chat")):
+            page.query_one(Prompt).fill(text)
+            page.query_one(Prompt).focus()
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            assert said in screen(app)
+        assert ("POST", "/jobs/j0/cancel", None) in swarmd.asked
+        await pilot.press("escape", "escape")
+        await pilot.pause(0.3)
+        assert "❯ @Flint use tabs" in screen(app)               # the chat knows it, too
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_message_to_an_agent_is_not_lost_if_it_was_refused(swarmd, tmp_path):
+    with_team(swarmd, working=False)
+
+    def refuses(r):
+        return httpx.Response(409, json={"detail": "Flint is gone"}) if r.method == "POST" and r.url.path.endswith("/messages") else swarmd(r)
+
+    async def script(app, pilot, type_):
+        app.agent = "f"
+        app.push_screen(Panel("f"))
+        await pilot.pause(0.2)
+        assert "Give Flint something to do, or ask it" in screen(app)
+        await pilot.press("h", "i", "enter")
+        await pilot.pause(0.2)
+        assert "Flint is gone" in screen(app) and app.screen.query_one(Prompt).text == "hi"
+    app_drive(refuses, tmp_path, script)
+
+
+def test_an_agent_that_takes_no_messages_has_no_prompt(swarmd, tmp_path):
+    with_team(swarmd, working=False)
+    swarmd.people["f"]["can_talk"] = False
+
+    async def script(app, pilot, type_):
+        await type_("/agents")
+        app.push_screen(Panel("f"))
+        await pilot.pause(0.3)
+        assert not app.screen.query_one("#tell").display and "takes no messages any more" in screen(app)
+        await pilot.press("x", "enter", "up", "left")
+        await pilot.pause(0.3)
+        assert app.agent == "o" and swarmd.sent() == [] and app.screen.query_one("#tell").display
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_terminal_shows_commands_with_their_output():
+    long = "\n".join(f"line {i}" for i in range(20))
+    t = {"id": "t1", "job_id": "j", "state": "running", "role": "work", "source": "spare", "started_at": T0, "ended_at": None, "ended_by": None,
+         "lost_reason": None, "from": "you", "task": "Fix it", "summary": "", "error": None, "patch_digest": None, "verdict": None, "vitals": {},
+         "steps": [step("run", "ls -l", True) | {"id": 1, "output": long}, step("test", "pytest", False, "2 failed") | {"id": 2},
+                   step("read", "a.py") | {"id": 3, "output": "secret"}, step("run", "sleep 9", None) | {"id": 4}]}
+    said = {"id": "m1", "position": 1, "text": "Use tabs", "at": T0, "job_id": None, "attempt_id": "t1", "facts": {}, "told_at": T0, "state": "told"}
+    d = {"id": "f", "name": "Flint", "turns": [t], "messages": [said]}
+
+    def out(everything=False, **over):
+        return words(Group(*(e.draw() for e in terminal.entries(d | over, 0, everything))))
+    short, full = out(), out(True)
+    assert "You  Fix it" in short and "$ ls -l" in short and "12 lines before" in short and "line 11" not in short and "line 19" in short
+    assert "$ pytest  2 failed" in short and "Read a.py" in short and "secret" not in short and "secret" in full and "line 0" in full
+    assert short.index("Fix it") < short.index("Use tabs") < short.index("ls -l")
+    done = t | {"state": "succeeded", "ended_at": "2026-12-27T10:01:05+00:00", "summary": "All **good**.", "patch_digest": "d", "verdict": "pass"}
+    assert "All good." in out(turns=[done]) and "its changes passed  1m 05s" in out(turns=[done])
+    lost = t | {"state": "lost", "ended_at": T0, "lost_reason": "usage_limit"}
+    assert "its login reached its limit" in out(turns=[lost])
+    waits = said | {"attempt_id": None, "told_at": None, "state": "waiting"}
+    assert "waits until the swarm is done" in out(messages=[waits])
+    old = said | {"state": "started", "job_id": "long ago", "at": "2026-12-26T10:00:00+00:00"}
+    assert "Use tabs" not in out(messages=[old]) and "starting" in out(messages=[old | {"at": "2026-12-28T10:00:00+00:00"}])
+    evil = "a\x1b]0;owned\x07\x1b[2Jb\r"
+    bad = t | {"task": evil, "summary": evil, "error": evil, "state": "succeeded", "steps": [step(k, evil, detail=evil) | {"id": k, "output": evil} for k in ("say", "run", "edit")]}
+    assert not any(c in out(True, turns=[bad], name=evil, messages=[said | {"text": evil}]) for c in "\x1b\x07\r")
 
 
 def test_a_row_of_a_view_is_not_a_command(swarmd, tmp_path):
@@ -599,7 +955,7 @@ def test_a_row_of_a_view_is_not_a_command(swarmd, tmp_path):
     async def script(app, pilot, type_):
         await pilot.press("/", "escape", "backspace", "tab")
         await pilot.pause(0.3)
-        await pilot.press("right", "enter")
+        await pilot.press("enter")
         await pilot.pause(0.3)
         assert isinstance(app.screen, Panel)
         app.show("chat")
@@ -616,23 +972,29 @@ def test_the_agent_view_follows_new_work_and_keeps_what_was_chosen(swarmd, tmp_p
     async def script(app, pilot, type_):
         await type_("/agents")
         d = team()
-        d["attempts"][1]["steps"] += [step("run", "ls", None) | {"id": 4}]
+        d["attempts"][1]["steps"] += [step("run", f"echo {i}") | {"id": 10 + i} for i in range(60)]
         swarmd.jobs["new"] = d
         swarmd.world = world(*swarmd.world["swarms"], in_world("newer", job(), "newer-one"))
-        await pilot.pause(0.3)
+        await pilot.pause(0.4)
         view = app.screen
-        assert view.column("steps").chosen == "4" and "Running ls" in screen(app)      # at the end, so it goes along
-        assert app.job == "new" and view.column("swarms").chosen == "new" and "Newer one" in screen(app)
-        await pilot.press("right", "right", "up")
-        d["attempts"][1]["steps"] += [step("run", "pwd", None) | {"id": 5}]
+        shown = view.query_one(terminal.Terminal)
+        assert "$ echo 59" in screen(app) and "$ echo 1\n" not in screen(app)          # at the end, so it goes along
+        assert app.project == "new" and view.column("swarms").chosen == "new" and "Newer one" in screen(app)
+        await pilot.press("right", "pageup", "pageup")
         await pilot.pause(0.3)
-        assert view.column("steps").chosen == "3" and "Running pwd" in screen(app)
-        view.column("steps").action_cursor_down()
+        at = shown.scroll_offset.y
+        d["attempts"][1]["steps"] += [step("run", "pwd", None) | {"id": 99}]
+        await pilot.pause(0.3)
+        assert shown.scroll_offset.y == at and "$ pwd" not in screen(app)                  # a reader stays where they are
+        await pilot.press("end")
+        await pilot.pause(0.3)
+        assert "$ pwd" in screen(app)
+        await pilot.press("left", "up")
         view.draw()                     # a redraw right after the key, before any message about it
-        assert view.column("steps").chosen == "4"
+        assert view.column("team").chosen == app.agent == "Flint"
         swarmd.down = True
-        await pilot.pause(0.2)
-        assert "Reconnecting" in screen(app) and "Running pwd" in screen(app)
+        await pilot.pause(0.3)
+        assert "Reconnecting" in screen(app) and "Edited a.py" in screen(app)
     drive(swarmd, tmp_path, script)
 
 
@@ -727,7 +1089,7 @@ def test_an_agent_cannot_send_codes_to_the_views(swarmd, tmp_path):
     swarmd.jobs, swarmd.world = {"j": d}, world(in_world("j", d, evil))
 
     async def script(app, pilot, type_):
-        for keys in (["tab"], ["right", "enter"], ["escape", "g"], ["down", "up", "left", "right"], ["escape"]):
+        for keys in (["tab"], ["enter"], ["escape", "g"], ["down", "up", "left", "right"], ["escape"]):
             await pilot.press(*keys)
             await pilot.pause(0.3)
             assert not any(c in screen(app) for c in "\x1b\x07\r"), keys
@@ -753,7 +1115,7 @@ def drawn(w, details=None, opened=None, size=(150, 40), chosen=None) -> tuple[gr
 
 def many(n) -> dict:
     d = job("closed", [agent(x, "succeeded") for x in ("Flint", "Opal", "Jasper")], outcome="accepted")
-    out = [in_world(f"j{i}", d, f"swarm-{i}", chat="c" if i in (0, 2) else None) for i in range(n)]
+    out = [in_world(f"j{i}", d, f"swarm-{i}") for i in range(n)]
     for i, s in enumerate(out):
         s["agents"] = [a | {"id": f"{i}{a['id']}"} for a in s["agents"]]
         s["agents"][1]["built_on"] = s["agents"][0]["id"]
@@ -807,12 +1169,20 @@ def test_a_tree_says_who_did_what():
     assert "read1.py" not in out and "read2.py" in out
     assert [k.kind for k in layout.nodes["j/Flint"].kids] == ["work"] * 4 + ["agent"]
     assert {k.colour for k in layout.nodes["j/Opal"].all()} == {layout.nodes["j/Opal"].colour, GREEN}       # the test passed
-    names = {n.agent: n.rows[0].parts[1][1] for n in layout.nodes.values() if n.job == "j" and n.kind == "agent"}
+    names = {n.agent: n.rows[0].parts[1][1] for n in layout.nodes.values() if n.swarm == "j" and n.kind == "agent"}
     assert names == {"Flint": agent_colour(0), "Opal": agent_colour(1), "Jasper": agent_colour(2)}
     again, _, same = drawn(busy_world(d), {"j": d}, ALL, size=(170, 200))
     assert same == out
     done = d | {"state": "closed", "outcome": "accepted", "frozen_digest": "d1"}
     assert "✓ the result" in drawn(busy_world(done), {"j": done})[2]
+
+
+def test_an_agent_that_puts_parts_together_names_them():
+    w = many(1)
+    first, second, whole = w["swarms"][0]["agents"]
+    whole |= {"built_on": first["id"], "joins": [first["id"], second["id"]]}
+    out = drawn(w, opened=ALL, size=(150, 60))[2]
+    assert "joins Flint, Opal" in out and "builds on Flint" in out          # Opal builds on Flint; Jasper has both
 
 
 def test_a_column_is_as_wide_as_what_is_in_it():
@@ -826,10 +1196,45 @@ def test_the_newest_swarm_and_those_that_work_are_open_until_told_otherwise():
     w = many(4)
     w["swarms"][1]["state"] = "open"
     layout, _, out = drawn(w)
-    assert [n.id for n in layout.nodes.values() if n.kind == "swarm"] == ["j3", "j0", "j2", "j1"]       # a conversation stays together
-    assert {n.job for n in layout.nodes.values() if n.kind == "agent"} == {"j1", "j3"} and "+3" in out and "┆" not in out
+    assert [n.id for n in layout.nodes.values() if n.kind == "swarm"] == ["j3", "j2", "j1", "j0"]       # the one that was active last comes first
+    assert {n.swarm for n in layout.nodes.values() if n.kind == "agent"} == {"j1", "j3"} and "+3" in out
     layout, _, out = drawn(w, opened={"j3": False, "j0": True, "j1": False, "j2": True}, size=(150, 60))
-    assert {n.job for n in layout.nodes.values() if n.kind == "agent"} == {"j0", "j2"} and "┆" in out
+    assert {n.swarm for n in layout.nodes.values() if n.kind == "agent"} == {"j0", "j2"}
+
+
+def project(rounds=1, workers=2) -> tuple[dict, dict[str, dict]]:
+    """A project's swarm: the orchestrator and its agents, one more in each round."""
+    details, agents = {}, []
+    for i in range(rounds):
+        boss = agent("Orchestrator", "succeeded", role="route", id=f"r{i}", agent_id="o", vitals={"input": 5_000, "output": 200})
+        crew = [agent(feed.NAMES[i + k], "succeeded", id=f"a{i}{k}", agent_id=f"w{i + k}", patch_digest=f"d{i}{k}") for k in range(workers)]
+        details[f"j{i}"] = job("closed", [boss, *crew], outcome="accepted", goal=f"Message {i}", messages=[told(0, "ask", "you", f"r{i}", f"Message {i}")])
+        agents = [a for a in agents if a["id"] not in [x["agent_id"] for x in (boss, *crew)]] + in_world(f"j{i}", details[f"j{i}"])["agents"]
+    one = in_world(f"j{rounds - 1}", details[f"j{rounds - 1}"], "chess", "/chess")
+    now = one["rounds"][0]
+    one |= {"agents": sorted(agents, key=lambda a: a["role"] != "route"), "rounds": [now | {"job_id": f"j{i}", "text": f"Message {i}"} for i in range(rounds)]}
+    return one, details
+
+
+def test_a_project_is_one_box_with_its_orchestrator_and_all_its_agents():
+    s, details = project(rounds=3)
+    layout, _, out = drawn(world(s), details, size=(150, 60))
+    assert [n.id for n in layout.nodes.values() if n.kind in ("swarm", "agent")] == ["s-chess", *(f"s-chess/w{i}" for i in range(4))]
+    assert layout.nodes["s-chess"].agent == "o" and "orchestrator" in out and "Message 2" in out and "↑5k ↓200" in out and "Message 0" not in out
+    assert out.count("Flint") == 1 and "Orchestrator" not in out
+    s, details = project(rounds=9)
+    _, _, out = drawn(world(s), details, size=(150, 90))
+    assert "2 earlier agents" in out and "Flint" not in out and "Quartz" in out
+    before = drawn(world(s), {}, size=(150, 90))[2]                     # nothing was read yet
+    assert "chess" in before and "Quartz" in before and "↑5k" not in before
+
+
+def test_what_is_known_of_a_project_comes_from_all_its_rounds():
+    s, details = project(rounds=2)
+    d = feed.whole(s, details)
+    assert [(a["id"], a["job"]) for a in feed.agents(d)] == [("o", "j1"), ("w0", "j0"), ("w1", "j1"), ("w2", "j1")]
+    assert d["goal"] == "Message 1" and [m["to"] for m in d["messages"]] == ["o", "o"] and len({m["id"] for m in d["messages"]}) == 2
+    assert feed.whole(s, {"j0": details["j0"]}) is None
 
 
 def test_only_the_newest_swarms_are_in_the_tree():
@@ -883,7 +1288,7 @@ def test_the_arrows_go_to_the_parent_the_kids_and_along_a_column():
     assert layout.beside("j2/2Opal", -1, 0) == "j2/2Flint" and layout.beside("j2/2Flint", -1, 0) == "j2"
     assert layout.beside("j2/2Flint", 1, 0) == "j2/2Opal" and layout.beside("j1", 1, 0) == "j1"
     assert layout.beside("j2/2Flint", 0, 1) == "j2/2Jasper" == layout.beside("j2/2Jasper", 0, 1)
-    assert layout.beside(graph.ROOT, -1, 0) == graph.ROOT and layout.beside("j0", 0, -1) == "j0"
+    assert layout.beside(graph.ROOT, -1, 0) == graph.ROOT and layout.beside("j2", 0, -1) == "j2"
 
 
 def test_the_graph_view_opens_branches_and_an_agent(swarmd, tmp_path):
@@ -893,6 +1298,7 @@ def test_the_graph_view_opens_branches_and_an_agent(swarmd, tmp_path):
         await type_("/graph", 1.8)
         out, view = screen(app), app.screen
         assert "2 swarms · 1 agent working" in out and "Old one" in out and "The total is one" in out and "Flint" in out and "+1" in out
+        assert "enter opens its terminal" not in out            # this swarm has no orchestrator
         assert view.chosen == "new" and "Set x" not in out
         await pilot.press("right")
         assert view.chosen == "new/Flint" and "its changes passed" in screen(app)
@@ -924,7 +1330,7 @@ def test_the_graph_view_opens_branches_and_an_agent(swarmd, tmp_path):
         app.screen.choose("old")
         await pilot.press("a")
         await pilot.pause(0.2)
-        assert isinstance(app.screen, Agents) and app.job == "old"
+        assert isinstance(app.screen, Agents) and app.project == "old"
         await pilot.press("g")
         await pilot.pause(0.2)
         assert isinstance(app.screen, Graph) and app.screen.chosen == "old"
@@ -962,7 +1368,7 @@ def test_a_server_runs_here_after_a_yes_and_ends_with_stop(swarmd, tmp_path):
 
     async def script(app, pilot, type_):
         await type_("start local server")
-        assert swarmd.sent()[0][1]["strategy"] == "restarted_solo"          # one agent is enough
+        assert swarmd.sent()[0][1]["strategy"] == "orchestrated"
         out = screen(app)
         assert "Run this on your computer" in out and "serve.py" in out and url in out and "not run in a container" in out
         assert app.program is None and app.query_one("#menu").display
@@ -1029,7 +1435,6 @@ def test_what_was_built_is_offered_but_not_asked_about_and_waits_for_the_files(s
     async def script(app, pilot, type_):
         await type_("/apply ask")
         await type_("build it")
-        assert swarmd.sent()[0][1]["strategy"] == "adaptive_swarm"
         assert "/run starts it on your computer" in screen(app) and not app.query_one("#menu").display
         await type_("/run")
         assert "not in your folder yet" in screen(app) and not app.query_one("#menu").display
@@ -1143,8 +1548,12 @@ def test_a_replay_knows_nothing_of_later():
 
 def test_messages_say_who_told_whom_what():
     out = [feed.message(finished(), m).plain.strip() for m in finished()["messages"]]
-    assert out[2:] == ["1:00  Flint → Swarm  changes", "2:00  Swarm → Flint  your changes passed the check", "2:00  Swarm → Opal  your changes did not pass: too large",
-                       "3:00  Swarm → Jasper  check this", "5:00  Jasper → Swarm  changes", "6:00  Swarm → you  done, with Jasper's changes"]
+    at = [f"{datetime.fromisoformat(m['at']).astimezone():%H:%M}  " for m in finished()["messages"]]
+    assert out[2:] == [f"{t}{x}" for t, x in zip(at[2:], (
+        "Flint → Swarm  changes", "Swarm → Flint  your changes passed the check", "Swarm → Opal  your changes did not pass: too large",
+        "Swarm → Jasper  check this", "Jasper → Swarm  changes", "Swarm → you  done, with Jasper's changes"))]
+    a = {"kind": "answer", "from": "Flint", "to": "you", "text": "A shop.", "of": [], "good": None, "at": T0}
+    assert feed.message(finished(), a).plain.endswith("Flint → you  A shop.")
     d = finished()
     assert feed.given(d, d["attempts"][2]).plain == "from Flint, Opal" and feed.given(d, d["attempts"][0]) is None
     assert feed.reason(d, d["attempts"][1]) == "too large" and feed.reason(d, d["attempts"][0]) == ""
@@ -1179,10 +1588,10 @@ def test_the_graph_shows_a_finished_swarm_once_more(swarmd, tmp_path, monkeypatc
         assert "Swarm → Jasper" in screen(app) and "r replay" in screen(app) and not app.screen.picture.flights        # old messages do not move
         await pilot.press("r")
         await pilot.pause(0.5)
-        assert "Replay of a finished swarm" in screen(app) and "Swarm → Jasper" not in screen(app) and "orchestrator" in screen(app)
+        assert "Replay of the latest round" in screen(app) and "Swarm → Jasper" not in screen(app) and "orchestrator" in screen(app)
         await pilot.press("m")
         await pilot.pause(0.5)
-        assert isinstance(app.screen, Talk) and "do not talk to each other directly" in screen(app)
+        assert isinstance(app.screen, Talk) and "The orchestrator gives the agents their tasks" in screen(app)
         await pilot.press("escape", "r")
         await pilot.pause(0.5)
         assert "Replay" not in screen(app) and "Swarm → Jasper" in screen(app)

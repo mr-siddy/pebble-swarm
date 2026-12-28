@@ -27,9 +27,10 @@ own settings, are connected there too. A Claude Code or Codex subscription is co
 (`pebble-swarm connect claude`; the page shows the exact command). Keys are never typed into the page: swarmd reads them from its
 environment. A running swarm is read again every 2 seconds.
 
-**Chat** (`#chat`) gives a swarm a task in your own words. A chat works on one private copy of a
-project, either new and empty or copied from a folder of yours, which is only read. Each message starts a
-swarm that begins from the last result; a question is answered without changing files. Agents speak
+**Chat** (`#chat`) talks to a project's swarm in your own words. A project is either new and empty or
+copied from a folder of yours, which is only read, and has one swarm. A message goes to its
+orchestrator, or to the agent you choose. One to an agent that is working reaches it at once; any other
+waits for the work in progress. Agents speak
 in their own final messages, when they hand in work (`src/data/chat.ts`). A typed task has no
 hidden tests: results are checked with the project's own tests, and shown as "untested" where
 there are none. The backend side is `src/swarm/chats.py`.
@@ -67,7 +68,8 @@ yet, so real swarms do not show them. Subscription agents only report when they 
 the page says "working" in between and nothing more.
 
 **The graphs** (`src/graph/`) show the same facts flat, as circles and lines. `#graph` (**World**) is
-every swarm you have run: a circle for each, larger with more agents, a dot around it for every agent,
+every swarm you have: a circle for each project, and for each task that belongs to none, larger with
+more agents, a dot around it for every agent,
 coloured by result or by strategy. `#graph-swarm` (**Graph**, beside **Island**) is the swarm that is
 open: its agents, services, patches and model calls, and a line for every pair that exchanged messages.
 `#graph-all` draws the invented network. Drag to move, scroll or pinch to zoom; the **View** panel has a

@@ -293,12 +293,11 @@ def test_parse_claude_takes_result_line_after_noise():
     assert parse_cli_output("claude", raw).ok
 
 
-def test_summary_is_truncated_to_4_kib_on_a_character_boundary():
+def test_summary_is_truncated_on_a_character_boundary():
     doc = json.loads(fixture("claude_success.json"))
-    doc["result"] = "\u00e9" * 5000
+    doc["result"] = "x" + "\u00e9" * SUMMARY_LIMIT
     r = parse_cli_output("claude", json.dumps(doc).encode())
-    assert SUMMARY_LIMIT == 4096
-    assert len(r.summary.encode()) <= 4096 and r.summary.startswith("\u00e9")
+    assert len(r.summary.encode()) == SUMMARY_LIMIT - 1 and r.summary.endswith("\u00e9")
 
 
 def test_parse_negative_or_bogus_usage_does_not_raise():

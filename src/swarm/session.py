@@ -25,6 +25,10 @@ changes count. When the CLI exits on its own the session is `completed` whatever
 which is a `timeout`. `error` means the runner could not report on, or stop, the agent.
 Stopping kills every uid-1000 process; then the workspace is collected.
 
+A conversation that lasts (`spec.talk`): what the CLI kept of it before is put into /work/session, and what is there
+at the end is saved on the host, also when the agent was stopped. Meanwhile messages from `talk.mail` go into an inbox that
+only root can write to; `swarm.talk_script` gives them to the CLI.
+
 Collection never trusts anything the agent controls: the repo's `.git` is ignored. Root compares the
 work tree with a list of the base commit's files that the agent cannot reach, and sends out only what is
 different (`collect_script.py`; symlinks as links, never followed). The patch is computed on the host from
@@ -39,7 +43,9 @@ Paths outside `allowed_paths` are collected too: the grader's gate rejects them 
 """
 from __future__ import annotations
 
+import gzip
 import io
+import json
 import logging
 import os
 import re
@@ -51,13 +57,15 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Callable
+from typing import Any, BinaryIO, Callable
 from uuid import UUID
 
 from swarm import activity, capacity, db, leases, vitals
-from swarm.agents import AGENT_IMAGE, CODEX_HOME, LOGIN_DIR, OUTPUT_PATHS, AgentRun, CliResult, parse_cli_output
+from swarm.agents import (AGENT_IMAGE, CODEX_HOME, INBOX, LOGIN_DIR, OUTPUT_PATHS, TALK_DIR, TALK_SCRIPT, AgentRun, CliResult,
+                          parse_cli_output)
 from swarm.gate import _git, build_candidate, entries, write_blob
 from swarm.grader import repo_path
+from swarm.money import Usage
 from swarm.sandbox import RUNNER_UID, DockerSandbox, Mount, SandboxError, SandboxSpec
 from swarm.tasks import CACHE_DIRS, Task
 
@@ -74,17 +82,32 @@ POLL_S = 15.0
 LOOK_S = 1.0                          # how often the agent's output is read for its steps
 LOOK_BYTES = 1024 * 1024
 STOP_WAIT_S = 30.0                    # how long the runner may take to report after a stop
+END_S = 5.0                           # how long a CLI may take to end when it is asked to
 RUNNER_GRACE_S = 60                   # the runner's own timeout backstop beyond session_timeout_s
 SETUP_TIMEOUT_S = 120
 MAX_HANDOFF_BYTES = 256 * 1024
 BASE = f"{STATE}/base"
 AGENT_SANDBOX = dict(pids_limit=1024, tmp_size="1g", home_size="1g", home_exec=True, background=True)
 COLLECT = Path(__file__).with_name("collect_script.py").read_text()
+TALK = Path(__file__).with_name("talk_script.py").read_text()
+MAX_TALK_BYTES = 128 * 1024 * 1024    # of a conversation; a larger one is not kept
 GIT_IDENTITY = ("swarm", "swarm@localhost")
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+@dataclass(frozen=True)
+class Conversation:
+    """How an agent's conversation is kept, and who says something meanwhile. `file` is written when the session ends,
+    and read first if `resume`. `mail(conn)` gives the messages that are waiting for it, `told(conn, id)` is called for each
+    one that it got."""
+    file: Path
+    resume: bool = False
+    before: dict[str, Usage] = field(default_factory=dict)      # tokens it had used already, for each model
+    mail: Callable[[Any], list[dict]] = lambda conn: []
+    told: Callable[[Any, str], None] = lambda conn, message: None
 
 
 @dataclass(frozen=True)
@@ -100,6 +123,8 @@ class SessionSpec:
     login_volume: str | None = None   # a subscription's login volume, mounted at LOGIN_DIR
     size: capacity.Size = capacity.container(None, 0)
     usage: capacity.Usage = field(default_factory=capacity.Usage)    # written while it runs
+    talk: Conversation | None = None
+    stop: threading.Event = field(default_factory=threading.Event)   # set: end it, and keep only its conversation
 
 
 @dataclass(frozen=True)
@@ -108,8 +133,9 @@ class SessionResult:
     handoff: str                    # updated HANDOFF.md ("" if deleted)
     cli: CliResult
     exit_code: int
-    ended_by: str                   # completed | timeout | idle | lease_lost | error
+    ended_by: str                   # completed | timeout | idle | lease_lost | stopped | error
     duration_s: float
+    kept: bool = False              # its conversation was saved
 
 
 def run_session(sandbox: DockerSandbox, db_url: str, spec: SessionSpec,
@@ -140,13 +166,17 @@ def run_session(sandbox: DockerSandbox, db_url: str, spec: SessionSpec,
             ended_by, exit_code = _run_and_watch(sandbox, handle, conn, spec, clock, poll_s, image)
         else:
             ended_by, exit_code = "lease_lost", -1
-        with tempfile.TemporaryFile() as changed:
-            sandbox.root(handle, ["python3", "-I", "-c", COLLECT, REPO, BASE], out=changed)
-            changed.seek(0)
-            patch, handoff = workspace_patch(repo, spec.task.base_commit, changed)
+        kept = spec.talk is not None and ended_by != "error" and _save(sandbox, handle, spec.talk.file)
+        patch, handoff = b"", ""
+        if ended_by != "stopped":
+            with tempfile.TemporaryFile() as changed:
+                sandbox.root(handle, ["python3", "-I", "-c", COLLECT, REPO, BASE], out=changed)
+                changed.seek(0)
+                patch, handoff = workspace_patch(repo, spec.task.base_commit, changed)
         agent, model = _agent_and_model(spec.run)
-        cli = parse_cli_output(agent, sandbox.read_file(handle, spec.run.output_path), model=model)
-        return SessionResult(patch, handoff, cli, exit_code, ended_by, time.monotonic() - start)
+        cli = parse_cli_output(agent, sandbox.read_file(handle, spec.run.output_path), model=model,
+                               before=spec.talk.before if spec.talk else None)
+        return SessionResult(patch, handoff, cli, exit_code, ended_by, time.monotonic() - start, kept)
     finally:
         try:
             sandbox.destroy(handle)
@@ -161,24 +191,32 @@ def _check(spec: SessionSpec) -> None:
     for path in (*spec.run.files, *spec.run.links):
         if not path.startswith(HOME + "/") or ".." in path.split("/") or os.path.normpath(path) != path:
             raise ValueError(f"run.files paths must be under {HOME}: {path!r}")
+    if spec.run.talks != (spec.talk is not None):
+        raise ValueError("a run with a Talk needs a conversation, and the other way round")
     if spec.session_timeout_s <= 0 or spec.idle_timeout_s <= 0:
         raise ValueError("session_timeout_s and idle_timeout_s must be positive")
 
 
 def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: SessionSpec) -> None:
-    sandbox.put_tree(handle, REPO, base_archive, RUNNER_UID, {HANDOFF: spec.handoff.encode()})
+    sandbox.put_tree(handle, REPO, base_archive, RUNNER_UID, {HANDOFF: spec.handoff.encode()} if spec.handoff else None)
     name, email = GIT_IDENTITY
     init = sandbox.exec(handle, (
         "git init -q -b main && git config user.name " + shlex.quote(name)
         + " && git config user.email " + shlex.quote(email)
-        + " && git add -A && git commit -q --no-verify -m base"), SETUP_TIMEOUT_S, workdir=REPO)
+        + " && git add -A && git commit -q --no-verify --allow-empty -m base"), SETUP_TIMEOUT_S, workdir=REPO)
     if not init.ok:
         raise SandboxError(f"git init in the workspace failed: {init.stderr[-500:]}")
     # After the git step: the runner clears uid-1000 files from HOME when a command ends.
     if spec.run.files:
         sandbox.root(handle, ["tar", "-x", "--numeric-owner", "--no-overwrite-dir", "-C", HOME, "-f", "-"],
                      stdin=_home_tar(spec.run.files))
-    for path, target in spec.run.links.items():   # beside a file above, so the directory exists
+    if spec.talk:
+        kept = gzip.decompress(spec.talk.file.read_bytes()) if spec.talk.resume else _tar({}, 0o600)
+        sandbox.put_tree(handle, TALK_DIR, kept, RUNNER_UID)
+        sandbox.root(handle, ["mkdir", "-m", "755", INBOX])
+        sandbox.root(handle, ["sh", "-c", 'cat > "$1" && chmod 644 "$1"', "sh", TALK_SCRIPT], stdin=TALK.encode())
+    for path, target in spec.run.links.items():
+        sandbox.root(handle, ["install", "-d", "-o", str(RUNNER_UID), "-g", str(RUNNER_UID), "-m", "700", os.path.dirname(path)])
         sandbox.root(handle, ["ln", "-s", target, path])
         sandbox.root(handle, ["chown", "-h", f"{RUNNER_UID}:{RUNNER_UID}", path])
     sandbox.root(handle, ["install", "-o", str(RUNNER_UID), "-g", str(RUNNER_UID), "-m", "600",
@@ -199,13 +237,17 @@ def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
     t0 = last_progress = next_check = time.monotonic()
     next_check += poll_s
     ended_by = None
-    steps, next_look = _Follower(sandbox, handle, conn, spec, clock, image), t0
+    steps, post, next_look = _Follower(sandbox, handle, conn, spec, clock, image), _Post(sandbox, handle, conn, spec), t0
     while not sandbox.finished(ex):
         now = time.monotonic()
         if now >= next_look:
             _note_memory(sandbox, handle, spec)
             steps.look()
+            post.deliver()
             next_look = time.monotonic() + LOOK_S
+        if spec.stop.is_set():
+            ended_by = "stopped"
+            break
         if now - t0 >= spec.session_timeout_s:
             ended_by = "timeout"
             break
@@ -222,6 +264,8 @@ def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
                 break
         time.sleep(max(0.0, min(0.5, poll_s, next_check - time.monotonic())))
     if ended_by is not None:
+        if spec.talk:
+            _ask_to_end(sandbox, handle, ex)
         try:
             sandbox.kill_uid(handle, RUNNER_UID)
         except SandboxError:
@@ -236,6 +280,75 @@ def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
     if ended_by is None:
         ended_by = "timeout" if result.exit_code == 124 or result.timed_out else "completed"
     return ended_by, result.exit_code
+
+
+def _ask_to_end(sandbox: DockerSandbox, handle: str, ex: str) -> None:
+    """Give the CLI a moment to write down the end of its conversation."""
+    try:
+        sandbox.root(handle, ["setpriv", f"--reuid={RUNNER_UID}", f"--regid={RUNNER_UID}", "--clear-groups", "sh", "-c",
+                              "kill -TERM -1; exit 0"])
+    except SandboxError:
+        pass                    # it takes the shell that sends it along
+    until = time.monotonic() + END_S
+    while not sandbox.finished(ex) and time.monotonic() < until:
+        time.sleep(0.1)
+
+
+class _Post:
+    """Puts what is said to the agent into its inbox."""
+
+    def __init__(self, sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec) -> None:
+        self.sandbox, self.handle, self.conn, self.talk = sandbox, handle, conn, spec.talk
+        self.sent: list[str] = []
+
+    def deliver(self) -> None:
+        if self.talk is None:
+            return
+        for m in self.talk.mail(self.conn):
+            if m["id"] in self.sent:
+                continue
+            to = f"{INBOX}/{len(self.sent) + 1}"
+            try:                    # complete or not at all
+                self.sandbox.root(self.handle, ["sh", "-c", 'cat > "$1.new" && chmod 644 "$1.new" && mv "$1.new" "$1.json"', "sh", to],
+                                  stdin=json.dumps({"id": m["id"], "text": m["text"]}).encode())
+            except SandboxError as e:       # it stays waiting, and becomes the agent's next task
+                log.warning("a message could not be delivered: %s", e)
+                return
+            self.sent.append(m["id"])
+
+
+def _save(sandbox: DockerSandbox, handle: str, file: Path) -> bool:
+    """Keep the conversation. The agent could have written anything there, so only plain files with clean names
+    count, and no more than MAX_TALK_BYTES."""
+    try:
+        with tempfile.TemporaryFile() as raw:
+            sandbox.root(handle, ["sh", "-c", 'cd "$1" && find . -type f -size -"$2"c -print0 | head -z -n 2000 | '
+                                  "tar --null -T - --no-recursion --hard-dereference -cf - | head -c \"$2\"", "sh", TALK_DIR,
+                                  str(MAX_TALK_BYTES)], out=raw)
+            if raw.tell() >= MAX_TALK_BYTES:
+                raise SandboxError("it is too large")
+            raw.seek(0)
+            found = {}
+            with tarfile.open(fileobj=raw, mode="r|") as tar:
+                for m in tar:
+                    name = _clean_name(m.name)
+                    if m.isreg() and name is not None:
+                        found[name] = tar.extractfile(m).read()
+        if not found:
+            return False
+        file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(dir=file.parent)         # only the owner can read it
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(gzip.compress(_tar(found, 0o600), 1))
+            os.replace(tmp, file)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+        return True
+    except (SandboxError, OSError, tarfile.TarError) as e:
+        log.warning("%s: its conversation could not be kept: %s", handle, e)
+        return False
 
 
 def _note_memory(sandbox: DockerSandbox, handle: str, spec: SessionSpec) -> None:
@@ -270,12 +383,20 @@ class _Follower:
         self.vitals = vitals.Vitals(model=self.model, box=handle, cpus=spec.size.cpus, memory=spec.size.memory)
         ours = re.search(rb"^model_auto_compact_token_limit = (\d+)$", spec.run.files.get(f"{CODEX_HOME}/config.toml", b""), re.M)
         self.vitals.told_limit = int(ours[1]) if ours else 0
-        listen = self.vitals.claude if self.agent == "claude" else self.vitals.codex
+        listen = self._hear
+        if spec.talk:
+            self.vitals.goes_on(spec.talk.before.values())
         self.reader, self.output = activity.Reader(self.agent, REPO, listen), _Tail(sandbox, handle, spec.run.output_path)
         self.record: _Tail | None = None            # Codex's own record of the session
+        self.known = _sizes(spec.talk.file) if spec.talk and spec.talk.resume and self.agent == "codex" else {}
         self.notes = activity.Reader(self.agent, REPO, listen)
         self.told: dict = {}
         self.broken = False
+
+    def _hear(self, event: dict) -> None:
+        (self.vitals.claude if self.agent == "claude" else self.vitals.codex)(event)
+        if event.get("type") == "swarm.told" and self.spec.talk and isinstance(event.get("id"), str):
+            self.spec.talk.told(self.conn, event["id"])
 
     def look(self) -> int:
         """Read what is new, at most LOOK_BYTES; how much that was."""
@@ -301,11 +422,12 @@ class _Follower:
     def _codex_record(self) -> int:
         """Codex prints its tokens only at the end, but writes them down after every answer."""
         if self.record is None:
-            found = self.sandbox.root(self.handle, ["sh", "-c", 'find "$1/sessions" -type f -name "rollout-*.jsonl" 2>/dev/null | head -n 1',
+            found = self.sandbox.root(self.handle, ["sh", "-c", 'find -H "$1/sessions" -type f -name "rollout-*.jsonl" 2>/dev/null | head -n 1',
                                                     "sh", CODEX_HOME]).decode("utf-8", "replace").strip()
             if not found:
                 return 0
             self.record = _Tail(self.sandbox, self.handle, found)
+            self.record.offset = self.known.get(os.path.basename(found), 0)        # after what earlier turns wrote
         new = self.record.read()
         self.notes.feed(new)
         return len(new)
@@ -314,6 +436,11 @@ class _Follower:
         for _ in range(32):      # the end of the output, up to a bound: the agent may have printed without end
             if self.look() < LOOK_BYTES:
                 return
+
+
+def _sizes(file: Path) -> dict[str, int]:
+    with tarfile.open(file) as tar:
+        return {os.path.basename(m.name): m.size for m in tar if m.isreg()}
 
 
 class _Limits:
@@ -362,7 +489,9 @@ def _workspace_changed(sandbox: DockerSandbox, handle: str) -> bool:
 
 
 def _agent_and_model(run: AgentRun) -> tuple[str, str]:
-    """Which CLI `run` describes (by its output file) and the model it was given."""
+    """Which CLI `run` describes and the model it was given; by its output file and its arguments if it does not say."""
+    if run.agent:
+        return run.agent, run.model
     agent = {path: a for a, path in OUTPUT_PATHS.items()}.get(run.output_path, "claude")
     args = run.argv[: run.argv.index("--")] if "--" in run.argv else run.argv
     for flag in ("--model", "-m"):
@@ -375,18 +504,22 @@ def _agent_and_model(run: AgentRun) -> tuple[str, str]:
 
 
 def _home_tar(files: dict[str, bytes]) -> bytes:
-    """run.files as a tar relative to HOME: owned by uid 1000, files 0600, new dirs 0700."""
-    rel = {p[len(HOME) + 1:]: data for p, data in files.items()}
-    dirs = sorted({"/".join(n.split("/")[:i]) for n in rel for i in range(1, n.count("/") + 1)})
+    """run.files as a tar relative to HOME."""
+    return _tar({p[len(HOME) + 1:]: data for p, data in files.items()}, 0o600)
+
+
+def _tar(files: dict[str, bytes], mode: int) -> bytes:
+    """Owned by uid 1000; new dirs 0700."""
+    dirs = sorted({"/".join(n.split("/")[:i]) for n in files for i in range(1, n.count("/") + 1)})
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
-        for name, data in [(d, None) for d in dirs] + sorted(rel.items()):
+        for name, data in [(d, None) for d in dirs] + sorted(files.items()):
             info = tarfile.TarInfo(name)
             info.uid = info.gid = RUNNER_UID
             if data is None:
                 info.type, info.mode = tarfile.DIRTYPE, 0o700
             else:
-                info.size, info.mode = len(data), 0o600
+                info.size, info.mode = len(data), mode
             tar.addfile(info, io.BytesIO(data) if data is not None else None)
     return buf.getvalue()
 

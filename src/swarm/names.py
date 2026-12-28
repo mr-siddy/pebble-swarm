@@ -1,4 +1,5 @@
-"""What people call an agent: Flint, Opal, Jasper, ... in the order a job's agents started.
+"""What people call an agent: Flint, Opal, Jasper, ... in the order a project's agents came, or those of a job
+that belongs to no project.
 
 A name says nothing about the login or model behind it; that is the agent's `source`. It follows
 from the order, so it is the same everywhere and never changes.
@@ -19,7 +20,16 @@ def agent_name(nth: int) -> str:
     return NAMES[i] + (f"-{again + 1}" if again else "")
 
 
+ORCHESTRATOR = "Orchestrator"
+
+
+def called(kind: str, nth: int) -> str:
+    """The name of one of a project's agents."""
+    return ORCHESTRATOR if kind == "orchestrator" else agent_name(nth)
+
+
 def of_job(conn: psycopg.Connection, job_id: UUID) -> dict[UUID, str]:
-    rows = conn.execute("SELECT a.id FROM attempts a JOIN tasks t ON t.id = a.task_id "
+    rows = conn.execute("SELECT a.id, g.kind, g.nth FROM attempts a JOIN tasks t ON t.id = a.task_id "
+                        "LEFT JOIN agents g ON g.id = t.agent_id "
                         "WHERE a.job_id = %s AND t.kind = 'explore' ORDER BY a.created_at, a.id", (job_id,))
-    return {r["id"]: agent_name(i) for i, r in enumerate(rows.fetchall())}
+    return {r["id"]: agent_name(i) if r["kind"] is None else called(r["kind"], r["nth"]) for i, r in enumerate(rows.fetchall())}

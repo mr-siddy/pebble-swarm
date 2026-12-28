@@ -66,7 +66,7 @@ export interface Graph {
 export const INK = '#1c1a17';
 export const PAPER = '#fcfbf8';
 /** Checked for colour-blind readers, any two side by side. Yellow and grey carry dark text. */
-export const HUE = { red: '#e8431a', blue: '#2f55e8', green: '#0a9374', yellow: '#d99a00', grey: '#b5aea6' };
+export const HUE = { red: '#e8431a', blue: '#2f55e8', green: '#0a9374', yellow: '#d99a00', purple: '#7a2a8f', grey: '#b5aea6' };
 export const LANE_HUES = [HUE.red, HUE.blue, HUE.green, HUE.yellow];
 export const textOn = (color: string) => (color === HUE.yellow || color === HUE.grey ? INK : '#ffffff');
 

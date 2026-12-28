@@ -340,3 +340,31 @@ def test_bad_turns_are_refused_by_the_control_endpoint(standalone):
     assert ok.status_code == 200 and ok.json()["turns"] == TURNS
     for bad in ([{"bogus": 1}], [{"tool_calls": [{"input": {}}]}], "x", [1]):
         assert httpx.put(f"{standalone}/_fake/script", json={"turns": bad}).status_code == 400
+
+
+@pytest.mark.parametrize("supplier", ["anthropic", "openai"])
+def test_cases_answer_by_what_was_said_last(supplier):
+    from swarm.fakeprovider import FakeScript, _turn
+    call = {"tool_calls": [{"name": "Bash", "input": {}}]}
+    s = FakeScript(turns=[{"text": "else"}], cases=[{"when": "Task B", "turns": [call, {"text": "B done"}]}, {"when": "Task A", "turns": [{"text": "A done"}]}])
+
+    def ask(*said):
+        """str: the person; int: that many tool results"""
+        if supplier == "anthropic":
+            return {"messages": [{"role": "user", "content": [{"type": "text", "text": x}] if isinstance(x, str) else [{"type": "tool_result"}] * x} for x in said]}
+        return {"input": [i for x in said for i in ([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": x}]}]
+                                                    if isinstance(x, str) else [{"type": "function_call_output"}] * x)]}
+
+    def answer(*said):
+        return _turn(s, supplier, ask(*said))[1]
+    assert answer("hello")["text"] == "else" and answer("Task A", 3)["text"] == "A done"
+    assert answer("Task A", 3, "Task B") == call and answer("Task A", 3, "Task B", 1)["text"] == "B done"
+    assert answer("Task A after Task B") == call
+
+
+def test_bad_cases_are_refused():
+    from swarm.fakeprovider import check_cases
+    check_cases(None)
+    for bad in ({}, [{"when": "x"}], [{"when": 1, "turns": []}], [{"when": "x", "turns": [{"no": 1}]}]):
+        with pytest.raises(ValueError):
+            check_cases(bad)

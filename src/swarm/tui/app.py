@@ -1,8 +1,9 @@
-"""The terminal app's screen. A message starts a swarm on a copy of the folder it was opened in; the swarm's
-agents show below it while they work."""
+"""The terminal app's screen: the chat with the swarm of the folder it was opened in. The swarm's orchestrator gets each
+message; what it and the agents do shows below the message while they work."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import re
 import signal
@@ -20,23 +21,29 @@ from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
-from textual.message import Message
+from textual.css.query import NoMatches
 from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from swarm import cli, service
 from swarm.install import InstallError
+from swarm.names import ORCHESTRATOR
 from swarm.tui import feed, logo, patches, running
 from swarm.tui.kept import Kept
 from swarm.tui.client import ApiError, Client
+from swarm.tui.prompt import Prompt
 from swarm.tui.running import Program, Suggestion
+from swarm.tui.terminal import stay_at_end
 from swarm.tui.theme import AMBER, CSS, GREEN, MODE, MUTED, PROMPT, RED, UNDER
 from swarm.tui.views import VIEWS, Agents, Bar, DiffScreen, Graph
 
 POLL_S, TICK_S = 1.0, 0.12
+LISTEN = 3              # looks at a quiet swarm: one of so many; a message may come from another window
+SHOWN = 4               # earlier messages when the app opens
 
 # how the agents work together: shift+tab goes to the next one
-MODES = (("adaptive_swarm", "adaptive swarm", "two agents build side by side, then another one checks and finishes the best result"),
+MODES = (("orchestrated", "the orchestrator decides", "it answers you, or gives the work to one agent or to several"),
+         ("adaptive_swarm", "adaptive swarm", "two agents build side by side, then another one checks and finishes the best result"),
          ("independent_branches", "independent branches", "every agent tries alone; the first result that passes wins"),
          ("planning_team", "planning team", "several plan, then one builds"),
          ("restarted_solo", "one at a time", "one agent; a fresh one takes over if needed"))
@@ -51,10 +58,12 @@ COMMANDS = {"login": "sign in with another Claude or Codex account",
             "apply": "put results in your folder; /apply ask waits for this each time, /apply auto does not",
             "undo": "take the last result out of your folder again",
             "run": "start the project on your computer, after asking you; /run npm start runs that",
-            "stop": "stop the working swarm (esc), or what /run started", "new": "start over with the folder as it is now",
-            "resume": "go on with an earlier conversation", "web": "open the web app in the browser",
+            "stop": "stop the working swarm (esc), or what /run started",
+            "new": "start anew: agents that know nothing of what was said; your files stay",
+            "resume": "go on with an earlier conversation that has no folder", "web": "open the web app in the browser",
             "help": "commands and keys", "quit": "leave; a working swarm goes on"}
-KEYS = (("enter", "send"), ("ctrl+j", "new line"), ("tab", "chat, agents, graph"), ("shift+tab", "how the agents work together"),
+KEYS = (("enter", "send"), ("@Flint …", "write to one agent, also while it works; its page in the agents view does the same"),
+        ("ctrl+j", "new line"), ("tab", "chat, agents, graph"), ("shift+tab", "how the agents work together"),
         ("ctrl+o", "show every step"), ("esc", "stop the swarm"), ("↑ ↓", "earlier messages"),
         ("ctrl+c", "clear, then leave"))
 # `pebble-swarm connect codex --name work`, meant for the shell
@@ -65,10 +74,14 @@ LOGINS = {"claude": "Claude Code", "codex": "Codex"}
 
 @dataclass
 class Turn:
-    """One message and its swarm."""
+    """One message, and the round of work it started, if it did."""
     text: str
-    job: str
     view: Static
+    id: str = ""
+    state: str = "started"              # as in GET /chats/{id}: started, waiting, telling, told, dropped or failed
+    to: str | None = None               # the name of the agent it is for; None: the orchestrator
+    job: str | None = None
+    facts: dict = field(default_factory=dict)
     detail: dict = field(default_factory=dict)
     patch: bytes | None = None
     files: list[tuple[str, int, int]] = field(default_factory=list)
@@ -77,56 +90,41 @@ class Turn:
 
     @property
     def working(self) -> bool:
-        return self.detail.get("state") != "closed"
+        return self.job is not None and self.detail.get("state") != "closed"
+
+    @property
+    def pending(self) -> bool:
+        """It is not known yet what becomes of it."""
+        return self.job is None and self.state in ("started", "waiting", "telling")
 
 
-class Prompt(TextArea):
-    """The input: enter sends, ctrl+j makes a new line, and the arrows also walk the menu and the history."""
+class ChatPrompt(Prompt):
+    """The arrows also walk the menu, and tab goes to the next view."""
 
-    class Sent(Message):
-        def __init__(self, text: str) -> None:
-            super().__init__()
-            self.text = text
-
-    BINDINGS = [Binding("ctrl+j", "newline", show=False)]
-
-    def __init__(self, **kwargs) -> None:
-        super().__init__(compact=True, highlight_cursor_line=False, **kwargs)
-        self.sent_before: list[str] = []
-        self.at = 0
-
-    def action_newline(self) -> None:
-        self.insert("\n")
-
-    def remember(self, text: str) -> None:
-        self.sent_before.append(text)
-        self.at = len(self.sent_before)
-
-    def fill(self, text: str) -> None:
-        self.text = text
-        self.move_cursor(self.document.end)
-
-    async def _on_key(self, event: events.Key) -> None:
+    def taken(self, key: str) -> bool:
         menu = self.app.query_one("#menu", OptionList)
-        key = event.key
         if menu.display and key in ("up", "down", "tab", "enter"):
             if key in ("up", "down"):
                 menu.action_cursor_up() if key == "up" else menu.action_cursor_down()
             else:
                 self.app.take(send=key == "enter")
-        elif key == "enter":
-            if text := self.text.strip():
-                self.fill("")
-                self.post_message(self.Sent(text))
-        elif key in ("up", "down") and self.sent_before and self.cursor_location[0] == (0 if key == "up" else self.document.line_count - 1):
-            self.at = min(max(self.at + (-1 if key == "up" else 1), 0), len(self.sent_before))
-            self.fill(self.sent_before[self.at] if self.at < len(self.sent_before) else "")
         elif key == "tab":
             self.app.turn(1)
         else:
-            return await super()._on_key(event)
-        event.stop()
-        event.prevent_default()
+            return False
+        return True
+
+
+def while_open(job):
+    """For what goes on beside the keys: when the app closes, its widgets go first, and that is no error."""
+    @functools.wraps(job)
+    async def run(self, *args) -> None:
+        try:
+            await job(self, *args)
+        except NoMatches:
+            if self.is_running:
+                raise
+    return run
 
 
 class SwarmApp(App[None]):
@@ -141,19 +139,22 @@ class SwarmApp(App[None]):
         self.home, self.folder, self.client, self.own_service = home, folder, client or Client(), own_service
         self.whole_disk = Path.home().is_relative_to(folder)      # never copied for the agents
         self.kept = Kept(home)
-        self.chat, self.started = str(uuid4()), False
+        self.chat, self.started = str(uuid4()), False       # started: swarmd knows it
         self.turns: list[Turn] = []
-        self.queue: list[str] = []
+        self.team: list[dict] = []          # the agents of this swarm, the orchestrator first
+        self.queue: list[tuple[str, str]] = []      # messages that could not be sent yet, with their ids
         self.sources: list[dict] = []
         self.chosen: list[str] = []         # empty: every one
         self.mode = self.tick = 0
         self.everything = self.ready = self.sending = False
         self.note, self.leaving_at = "", 0.0
         self.world: dict | None = None      # what the other views show: GET /world, and swarms in full
-        self.details: dict[str, dict] = {}
+        self.details: dict[str, dict] = {}          # rounds, by the id of their job
+        self.people: dict[str, dict] = {}           # agents, from GET /agents/{id}
         self.opened: dict[str, bool] = {}   # what the person opened or closed in the graph
-        self.job: str | None = None         # the swarm and the agent chosen there
+        self.project: str | None = None     # the swarm and the agent chosen there
         self.agent: str | None = None
+        self.newest = ""                    # when the last message that is shown was written
         self.menu_for: str | None = None    # what the open menu chooses: a command, or its argument
         self.program: Program | None = None         # what runs, or ran last, on this computer
         self.program_view: Static | None = None
@@ -169,7 +170,7 @@ class SwarmApp(App[None]):
             yield Static(self.header(), id="head")
         with Horizontal(id="ask"):
             yield Static(PROMPT)
-            yield Prompt(id="prompt", placeholder="What should the swarm do?")
+            yield ChatPrompt(id="prompt", placeholder="What should the swarm do?")
         yield OptionList(id="menu")
         yield Static(id="foot")
 
@@ -216,8 +217,8 @@ class SwarmApp(App[None]):
             if self.program and self.program.going:
                 line.append(f" · {self.program.url or 'your program'} {'runs' if self.program.url else 'was started'}", GREEN)
             line.append(" · tab for agents and graph", MUTED)
-            if self.queue:
-                line.append(f" · {len(self.queue)} waiting", MUTED)
+            if n := len(self.queue) + sum(t.state == "waiting" and t.pending for t in self.turns):
+                line.append(f" · {n} waiting", MUTED)
         self.query_one("#foot", Static).update(line)
 
     def add(self, what, classes: str = "") -> Static:
@@ -244,12 +245,12 @@ class SwarmApp(App[None]):
 
     # ---------------------------------------------------------------- the views: chat, agents, graph
 
-    def show(self, view: str, job: str | None = None) -> None:
+    def show(self, view: str, project: str | None = None) -> None:
         """Go to a view; the chat is always underneath."""
         while len(self.screen_stack) > 1:
             self.pop_screen()
         if view != "chat":
-            self.push_screen(Agents() if view == "agents" else Graph(job))
+            self.push_screen(Agents() if view == "agents" else Graph(project))
 
     def action_turn(self, by: int) -> None:
         self.turn(by)
@@ -262,14 +263,23 @@ class SwarmApp(App[None]):
     async def load_world(self) -> None:
         self.world = await self.client.get("/world")
 
+    async def load_agent(self, agent: str) -> None:
+        self.people[agent] = await self.client.get(f"/agents/{agent}")
+
+    async def load_swarm(self, project: str) -> None:
+        """All there is to know of a swarm: its latest round, and the last one of each agent."""
+        if s := next((s for s in self.world["swarms"] if s["id"] == project), None) if self.world else None:
+            await asyncio.gather(*(self.load_detail(job) for job in {s["job_id"], *(a["job_id"] for a in s["agents"])}))
+
     async def load_detail(self, job: str) -> None:
-        """One swarm in full; a finished one does not change any more."""
+        """One round in full; a finished one does not change any more."""
         if self.details.get(job, {}).get("state") != "closed":
             self.details[job] = await self.client.get(f"/jobs/{job}/detail")
 
     # ---------------------------------------------------------------- the service
 
     @work(group="service", exclusive=True)
+    @while_open
     async def connect_service(self) -> None:
         view = None
         try:
@@ -283,23 +293,49 @@ class SwarmApp(App[None]):
             return
         if view:
             view.update(Text.assemble((f"  {UNDER} ", MUTED), ("Pebble Swarm is running", GREEN)))
-        self.ready = True
+        try:
+            await self.go_on()
+        except ApiError as e:
+            self.say(f"What this swarm did before could not be read: {e}", AMBER)
+        self.ready = True                   # only now: a message sent before would not find the swarm of this folder
         self.draw_head()
         if not self.sources:
             self.say("Connect your first agent: type /login")
-        await self.tell_waiting()
         await self.send_next()
 
-    async def tell_waiting(self) -> None:
-        """A result that was ready after the window was closed, or that nobody took, is easily missed."""
+    async def go_on(self) -> None:
+        """A folder has one swarm, so opening the app again goes on with it."""
         if self.whole_disk or self.started:
             return
         chats = [c for c in (await self.client.get("/chats"))["chats"] if c["folder"] == str(self.folder.resolve())]
-        if chats and chats[0].get("working"):
-            self.say(f"A swarm is still working here: {feed.clean(chats[0]['title'], 80)}. /resume shows it.", AMBER)
-        elif chats and chats[0].get("outcome") in feed.KEPT and chats[0].get("job_id") not in self.kept.applied():
-            self.say(f"The last result here may not be in this folder yet: {feed.clean(chats[0]['title'], 80)}. "
-                     "/resume shows it, then /apply puts it here.", AMBER)
+        if chats:
+            await self.open_chat(chats[0]["id"])
+
+    async def open_chat(self, chat: str) -> None:
+        kept = await self.client.get(f"/chats/{chat}")
+        said = [m for m in kept["messages"] if m["position"] > kept["fresh_from"] and m["state"] != "dropped"]
+        self.chat, self.started, self.team, self.project = kept["id"], True, kept["agents"], kept["id"]
+        self.newest = max((m["at"] for m in kept["messages"]), default="")
+        first = max(0, len(said) - SHOWN)
+        rounds: list[Turn] = []
+        for at in range(len(said) - 1, -1, -1):
+            # what is not in the folder yet may need the results before it, so those are read too
+            if at < first and not ((t := next((t for t in rounds if t.patch), None)) and not t.applied and t.facts.get("ahead", True)):
+                break
+            turn = self.turn_of(said[at], Static("", markup=False))
+            if turn.job:
+                await self.read(turn)
+            rounds.insert(0, turn)
+        if len(rounds) < len(said):
+            self.say(f"{len(said) - len(rounds)} earlier messages are in the web app: /web", MUTED)
+        for turn in rounds:
+            self.echo(turn)
+            self.turns.append(turn)
+            self.draw(turn)
+        if rounds:
+            others = [a["name"] for a in self.team if a["kind"] == "worker"]
+            self.say("This is the swarm of this folder" + (f", with {', '.join(others[-6:])}" if others else "") + ". /new starts anew.", MUTED)
+        self.draw_foot()
 
     async def start_service(self, view: Static) -> None:
         if await asyncio.to_thread(service.outdated, self.home):        # upgraded while it was running
@@ -331,89 +367,167 @@ class SwarmApp(App[None]):
     def working(self) -> Turn | None:
         return next((t for t in self.turns if t.working), None)
 
+    def turn_of(self, m: dict, view: Static) -> Turn:
+        return Turn(m["text"], view, m["id"], m["state"], m["to_name"], m["job_id"], m["facts"], applied=m["job_id"] in self.kept.applied())
+
+    def echo(self, turn: Turn) -> None:
+        """The message as it was written, and room for what comes of it."""
+        to = f"@{turn.to} " if turn.to else ""
+        self.add(Text.assemble((f"{PROMPT} ", MUTED), (feed.clean(to), f"bold {feed.tint(turn.to)}" if to else ""), feed.clean(turn.text)), "mine")
+        self.query_one("#feed", VerticalScroll).mount(turn.view)
+        self.bottom()
+
+    def addressed(self, text: str) -> tuple[str, dict | None]:
+        """@Flint use tabs: the message, and the agent it is for."""
+        name, _, rest = text.removeprefix("@").partition(" ") if text.startswith("@") else ("", "", "")
+        member = next((a for a in self.team if name and a["name"].lower() == name.strip(",:").lower()), None)
+        return (rest.strip(), None if member["kind"] == "orchestrator" else member) if member and rest.strip() else (text, None)
+
     @on(Prompt.Sent)
     async def sent(self, event: Prompt.Sent) -> None:
         self.prompt.remember(event.text)
-        self.add(Text.assemble((f"{PROMPT} ", MUTED), feed.clean(event.text)), "mine")
         if event.text.startswith("/") and event.text[1:].split(None, 1)[:1] and "/" not in event.text[1:].split(None, 1)[0]:
+            self.add(Text.assemble((f"{PROMPT} ", MUTED), feed.clean(event.text)), "mine")
             await self.command(*event.text[1:].split(None, 1))
             return
         if hint := NOT_HERE.fullmatch(event.text):
             agent, name = hint[1], hint[2]
+            self.add(Text.assemble((f"{PROMPT} ", MUTED), feed.clean(event.text)), "mine")
             self.say("That is a command for a normal terminal, so it was not given to the swarm. "
                      + (f"Here, type /login {agent}{' ' + name if name else ''}" if agent else "Here, type / to see what there is."), AMBER)
             return
         if running.asked_to_run(event.text) and not self.working() and not self.queue and (what := self.suggestion()):
+            self.add(Text.assemble((f"{PROMPT} ", MUTED), feed.clean(event.text)), "mine")
             self.ask_to_run(what, message=event.text)
             return
-        self.queue.append(event.text)
+        self.queue.append((event.text, str(uuid4())))
         if not self.ready and not self.starting():
             self.connect_service()
         await self.send_next()
         self.draw_foot()
 
     async def send_next(self) -> None:
-        if not self.queue or not self.ready or self.sending or self.working():
-            return
-        if not self.sources:
-            self.queue.clear()
-            self.say("No agent is connected yet. Type /login first, then send it again.", AMBER)
+        """Hand the messages to swarmd, which knows whether one starts at once, waits, or reaches an agent at work."""
+        if not self.ready or self.sending:
             return
         self.sending = True
-        text = self.queue.pop(0)
-        # looking up how to start it is not work for a team
-        how = "restarted_solo" if running.asked_to_run(text) else MODES[self.mode][0]
-        body = {"text": text, "strategy": how, "sources": self.chosen or None}
         try:
-            if self.started:
-                r = await self.client.post(f"/chats/{self.chat}/messages", body)
-            else:
-                r = await self.client.post("/chats", body | {"id": self.chat, "folder": None if self.whole_disk else str(self.folder)})
-            if not self.started and (n := r.get("too_large")):
-                self.say(f"{n} large file{'s' * (n != 1)} that git does not track {'are' if n != 1 else 'is'} not in the agents' copy: "
-                         "all together the folder is too large for this computer now", AMBER)
-            self.started = True
-            self.job, self.agent = r["job_id"], None
-            self.turns.append(Turn(text, r["job_id"], self.add(Text("Getting the swarm ready", MUTED))))
-        except ApiError as e:
-            self.say(str(e), RED)
-            self.ready = e.status is not None
+            while self.queue:
+                if not self.sources:
+                    self.queue.clear()
+                    self.say("No agent is connected yet. Type /login first, then send it again.", AMBER)
+                    return
+                (text, mid), (words, to) = self.queue[0], self.addressed(self.queue[0][0])
+                turn = Turn(words, Static(Text("Sending", MUTED), markup=False), mid, "waiting", to["name"] if to else None)
+                if not any(t.id == mid for t in self.turns):
+                    self.echo(turn)
+                    self.turns.append(turn)
+                try:
+                    await self.send(words, mid, to["id"] if to else None)
+                except ApiError as e:
+                    if e.status is None:        # it stays in the queue, and with its id it is never two messages
+                        self.ready = False
+                        self.flash("Pebble Swarm does not answer. Your message is sent when it is back", 4)
+                        return
+                    turn = next(t for t in self.turns if t.id == mid)
+                    turn.state, turn.facts = "failed", {"failed": str(e)}
+                    self.draw(turn)
+                self.queue.pop(0)
         finally:
             self.sending = False
-        self.draw_foot()
+            self.draw_foot()
+
+    async def send(self, text: str, mid: str, to: str | None) -> None:
+        body = {"text": text, "strategy": MODES[self.mode][0], "sources": self.chosen or None, "message_id": mid, "to": to}
+        if self.started:
+            r = await self.client.post(f"/chats/{self.chat}/messages", body)
+        else:
+            r = await self.client.post("/chats", body | {"id": self.chat, "folder": None if self.whole_disk else str(self.folder)})
+            if n := r.get("too_large"):
+                self.say(f"{n} large file{'s' * (n != 1)} that git does not track {'are' if n != 1 else 'is'} not in the agents' copy: "
+                         "all together the folder is too large for this computer now", AMBER)
+        self.chat, self.started, self.project, self.agent = r["id"], True, r["id"], None
+        turn = next(t for t in self.turns if t.id == mid)
+        turn.job, turn.state = r["job_id"], r["state"]
+        self.draw(turn)
 
     @work(group="follow", exclusive=True)
+    @while_open
     async def follow(self) -> None:
-        """Ask how the working swarm is doing, for as long as the app is open."""
+        """Ask how the swarm is doing, for as long as the app is open."""
+        quiet = 0
         while True:
-            if turn := self.working():
-                try:
+            await asyncio.sleep(POLL_S)
+            busy = any(t.working or t.pending for t in self.turns)
+            quiet = 0 if busy else quiet + 1
+            try:
+                if not self.ready and self.queue and not self.starting():
+                    self.ready = await self.client.up()
+                    await self.send_next()
+                if not self.started or self.sending or not busy and quiet % LISTEN:
+                    continue
+                await self.listen()
+                for turn in [t for t in self.turns if t.working]:
                     await self.refresh_turn(turn)
                     if not turn.working:
                         await self.put_in_folder(turn)
                         self.offer(turn)
-                    if self.note == "Reconnecting":
-                        self.note = ""
-                except ApiError:
-                    self.note = "Reconnecting"
-                self.draw_foot()
-                await self.send_next()
-            await asyncio.sleep(POLL_S)
+                if self.note == "Reconnecting":
+                    self.note = ""
+            except ApiError:
+                self.note = "Reconnecting"
+            self.draw_foot()
 
-    async def refresh_turn(self, turn: Turn) -> None:
+    async def listen(self) -> None:
+        """What became of the messages, and those written elsewhere: on an agent's page or in another window."""
+        turns = self.turns
+        kept = await self.client.get(f"/chats/{self.chat}")
+        if turns is not self.turns or self.sending:         # this was asked before /new, or before a message went out
+            return
+        self.team, known = kept["agents"], {t.id: t for t in self.turns}
+        for m in kept["messages"]:
+            if turn := known.get(m["id"]):
+                if (turn.state, turn.job) != (m["state"], m["job_id"]):
+                    turn.state, turn.job, turn.facts = m["state"], m["job_id"], m["facts"]
+                    self.draw(turn)
+                turn.facts = m["facts"] or turn.facts
+            elif m["position"] > kept["fresh_from"] and m["at"] > self.newest and m["state"] != "dropped":
+                turn = self.turn_of(m, Static("", markup=False))
+                self.echo(turn)
+                self.turns.append(turn)
+                self.draw(turn)
+        self.newest = max([self.newest, *(m["at"] for m in kept["messages"])])
+
+    async def read(self, turn: Turn) -> None:
         d = await self.client.get(f"/jobs/{turn.job}/detail")
         digest = feed.result_digest(d)
         if digest and turn.patch is None:
-            turn.patch = await self.client.patch(turn.job, digest)
+            turn.patch = await self.client.patch(turn.job or "", digest)
             turn.files = await asyncio.to_thread(patches.changes, turn.patch)
         turn.detail = d
+
+    async def refresh_turn(self, turn: Turn) -> None:
+        await self.read(turn)
         self.draw(turn)
+
+    def needs(self, turn: Turn) -> list[Turn]:
+        """The earlier results that this one builds on and that are not in the folder, the oldest first."""
+        out: list[Turn] = []
+        while turn.facts.get("ahead", True):
+            before = next((t for t in reversed(self.turns[:self.turns.index(turn)]) if t.patch), None)
+            if before is None or before.applied:
+                break
+            out.insert(0, before)
+            turn = before
+        return out
 
     async def put_in_folder(self, turn: Turn) -> None:
         """A result that passed goes into the folder, unless the user wants to be asked. One whose tests fail,
         or that needs an earlier result they do not have, waits for /apply."""
-        before = [t for t in self.turns[:self.turns.index(turn)] if t.patch and not t.applied]
-        if not turn.patch or turn.detail.get("outcome") != "accepted" or self.whole_disk or before or self.kept.ask:
+        if turn.job in self.kept.applied():         # another window was faster
+            turn.applied = True
+            self.draw(turn)
+        if not turn.patch or turn.applied or turn.detail.get("outcome") != "accepted" or self.whole_disk or self.needs(turn) or self.kept.ask:
             return
         if patches.makes_links(turn.patch):
             turn.problem = "it creates links to other places. Look at /diff first"
@@ -425,28 +539,36 @@ class SwarmApp(App[None]):
         try:
             await asyncio.to_thread(patches.apply, self.folder, [t.patch or b"" for t in turns])
         except (patches.ApplyError, OSError) as e:
-            turns[-1].problem = f"{feed.clean(e, 300)}. Your files are not as they were when this conversation began"
+            turns[-1].problem = f"{feed.clean(e, 300)}. Your files are not as they were when the swarm began with this"
             return False
         for t in turns:
             t.applied, t.problem = True, ""
         self.remember(turns, True)
+        await self.tell_folder()
         return True
+
+    async def tell_folder(self) -> None:
+        """The swarm looks at the folder again, so it knows which results are in it."""
+        try:
+            await self.client.post(f"/chats/{self.chat}/folder")
+        except ApiError:
+            pass            # it looks again before the next round
 
     def remember(self, turns: list[Turn], applied: bool) -> None:
         try:
-            self.kept.mark([t.job for t in turns], applied)
+            self.kept.mark([t.job for t in turns if t.job], applied)
         except OSError as e:
             self.say(f"Pebble Swarm could not note this for the next time: {e.strerror}", AMBER)
 
     def draw(self, turn: Turn) -> None:
-        box = self.query_one("#feed", VerticalScroll)
-        low = box.scroll_offset.y >= box.max_scroll_y - 1       # a reader who scrolled up stays there
-        turn.view.update(feed.swarm(turn.detail, tick=self.tick, everything=self.everything, files=turn.files, applied=turn.applied,
-                                    problem=turn.problem))
-        if low:
-            self.call_after_refresh(self.bottom)
+        stay_at_end(self.query_one("#feed", VerticalScroll))
+        turn.view.update(feed.fate(turn.state, turn.to or ORCHESTRATOR, turn.facts) if turn.job is None else
+                         feed.swarm(turn.detail, tick=self.tick, everything=self.everything, files=turn.files, applied=turn.applied,
+                                    problem=turn.problem, facts=turn.facts))
 
     def animate(self) -> None:
+        if not self.is_running:         # it closes
+            return
         self.tick += 1
         turn = self.working()
         if turn and turn.detail:
@@ -467,12 +589,13 @@ class SwarmApp(App[None]):
         for t in self.turns:
             if t.detail:
                 self.draw(t)
+        self.query_one("#feed").refresh()
         self.flash("Every step is shown" if self.everything else "Only the latest steps are shown")
 
     async def action_stop(self) -> None:
         if self.query_one("#menu").display:
             self.close_menu()
-        elif self.working():
+        elif self.working() or any(t.pending for t in self.turns):
             await self.stop_swarm()
 
     def action_leave(self) -> None:
@@ -494,7 +617,11 @@ class SwarmApp(App[None]):
         text = self.prompt.text
         if text.startswith("/") and not any(c.isspace() for c in text):
             self.open_menu("", [(name, about) for name, about in COMMANDS.items() if name.startswith(text[1:])])
-        elif self.menu_for == "":
+        elif text.startswith("@") and not any(c.isspace() for c in text) and self.team:
+            self.open_menu("@", [(a["name"], "gives the work to the others" if a["kind"] == "orchestrator" else
+                                  "working now: it hears you at once" if a["working"] else feed.clean(a["source"], 60))
+                                 for a in self.team if a["name"].lower().startswith(text[1:].lower())])
+        elif self.menu_for in ("", "@"):
             self.close_menu()
         elif self.menu_for and text:
             self.close_menu()
@@ -504,7 +631,7 @@ class SwarmApp(App[None]):
         menu.clear_options()
         wide = max((len(r[0]) for r in rows), default=0) + 3
         for name, about in rows:
-            shown = f"/{name}" if choosing == "" else name
+            shown = f"/{name}" if choosing == "" else f"@{name}" if choosing == "@" else name
             menu.add_option(Option(Text.assemble(f"{shown:<{wide}}", (about, MUTED), no_wrap=True, overflow="ellipsis"), id=name))
         menu.display, self.menu_for = bool(rows), choosing if rows else None
         menu.highlighted = 0 if rows else None
@@ -526,8 +653,8 @@ class SwarmApp(App[None]):
         if choosing == "approve":
             self.answered(name)
             return
-        if choosing == "" and not send:
-            self.prompt.fill(f"/{name} ")
+        if choosing == "@" or choosing == "" and not send:
+            self.prompt.fill(f"@{name} " if choosing == "@" else f"/{name} ")
             return
         self.prompt.fill("")
         self.prompt.post_message(Prompt.Sent(f"/{name}" if choosing == "" else f"/{choosing} {name}"))
@@ -663,14 +790,15 @@ class SwarmApp(App[None]):
         if rest:
             self.say("Type /apply, /apply ask or /apply auto", RED)
             return
-        todo = [t for t in self.turns if t.patch and not t.applied]
+        last = next((t for t in reversed(self.turns) if t.patch), None)
+        todo = [*self.needs(last), last] if last and not last.applied else []
         if self.whole_disk:
             self.say("This conversation has no folder. /web lets you download the project.", AMBER)
         elif not todo:
             self.say("There is nothing new to apply")
         else:
             if not await self.put(todo):
-                self.say(f"Nothing was changed: {todo[-1].problem}. /new starts from them as they are now.", RED)
+                self.say(f"Nothing was changed: {todo[-1].problem}. Send the message again: the swarm then starts from them as they are now.", RED)
                 return
             for t in todo:
                 self.draw(t)
@@ -689,6 +817,7 @@ class SwarmApp(App[None]):
             return
         turn.applied = False
         self.remember([turn], False)
+        await self.tell_folder()
         self.draw(turn)
         self.say("Your folder is as it was before that result. /apply puts it back.")
 
@@ -708,11 +837,19 @@ class SwarmApp(App[None]):
             await self.stop_swarm()
 
     async def stop_swarm(self) -> None:
+        """The work, and what waits for it."""
         self.queue.clear()
-        if turn := self.working():
+        waiting, turn = [t for t in self.turns if t.pending and t.id], self.working()
+        for t in waiting:
+            try:
+                await self.client.delete(f"/chats/{self.chat}/messages/{t.id}")
+            except ApiError as e:
+                if e.status is None:
+                    raise           # else it has just started or been told
+        if turn:
             await self.client.post(f"/jobs/{turn.job}/cancel")
             self.flash("Stopping the swarm")
-        else:
+        elif not waiting:
             self.say("No swarm is working")
 
     # ---------------------------------------------------------------- running the project on this computer
@@ -749,7 +886,7 @@ class SwarmApp(App[None]):
         if self.whole_disk:
             self.say("This conversation has no folder to run something in. Open Pebble Swarm inside your project.", AMBER)
             return
-        if not own and any(t.patch and not t.applied for t in self.turns):
+        if not own and (last := next((t for t in reversed(self.turns) if t.patch), None)) and not last.applied:
             self.say("The latest changes are not in your folder yet. /apply puts them there, then /run starts it.", AMBER)
             return
         where = feed.clean(str(self.folder).replace(str(Path.home()), "~", 1), 300)
@@ -772,12 +909,13 @@ class SwarmApp(App[None]):
         if choice == "yes" and what:
             self.launch(what)
         elif choice == "ask":
-            self.queue.append(self.asked_with)
-            self.run_worker(self.send_next())
+            self.queue.append((self.asked_with, str(uuid4())))
+            self.run_worker(while_open(SwarmApp.send_next)(self))
         else:
             self.say("It was not run", MUTED)
 
     @work(group="launch")
+    @while_open
     async def launch(self, what: Suggestion) -> None:
         if self.launching:
             return
@@ -802,11 +940,8 @@ class SwarmApp(App[None]):
         p, view = self.program, self.program_view
         if not p or not view or not (p.going or self.program_state[:1] != (False,)):
             return
-        box = self.query_one("#feed", VerticalScroll)
-        low = box.scroll_offset.y >= box.max_scroll_y - 1
+        stay_at_end(self.query_one("#feed", VerticalScroll))
         view.update(running.shown(p, self.tick, self.everything))
-        if low:
-            self.call_after_refresh(self.bottom)
         if self.program_state != (state := (p.going, p.url)):
             self.program_state = state
             self.draw_foot()
@@ -829,39 +964,43 @@ class SwarmApp(App[None]):
                 return
 
     async def do_new(self, _: str) -> None:
-        if self.working():
-            self.say("A swarm is still working. Wait for it, or type /stop.", AMBER)
-            return
-        self.forget(str(uuid4()), started=False)
+        if self.whole_disk:
+            if self.working():
+                self.say("The swarm is still working. Wait for it, or type /stop.", AMBER)
+                return
+            self.forget(str(uuid4()), started=False)
+        else:
+            if self.started:
+                await self.client.post(f"/chats/{self.chat}/fresh")
+            self.forget(self.chat, self.started)
+        self.say("Your next message goes to new agents, who know nothing of what was said. The files stay as they are.", MUTED)
 
     def forget(self, chat: str, started: bool) -> None:
         self.chat, self.started = chat, started
-        self.turns.clear()
+        self.turns = []
         self.queue.clear()
+        self.team, self.agent = [], None
         for view in self.query("#feed > Static").results(Static):
             if view.id != "head" and not (view is self.program_view and self.program and self.program.going):
                 view.remove()
 
     async def do_resume(self, rest: str) -> None:
-        if self.working():
-            self.say("A swarm is still working. Wait for it, or type /stop.", AMBER)
+        if not self.whole_disk:
+            self.say("A folder has one swarm, and that is the one you see. /new starts anew.")
             return
-        folder = None if self.whole_disk else str(self.folder.resolve())
-        chats = [c for c in (await self.client.get("/chats"))["chats"] if c["folder"] == folder]
+        if self.working():
+            self.say("The swarm is still working. Wait for it, or type /stop.", AMBER)
+            return
+        chats = [c for c in (await self.client.get("/chats"))["chats"] if c["folder"] is None]
         if not chats:
-            self.say("There is no earlier conversation about this folder")
+            self.say("There is no earlier conversation without a folder")
         elif not rest:
             self.open_menu("resume", [(c["id"][:8], feed.clean(c["title"], 80)) for c in chats[:20]])
         elif not (found := next((c for c in chats if c["id"].startswith(rest)), None)):
-            self.say(f"There is no conversation {rest} about this folder", RED)
+            self.say(f"There is no conversation {rest}", RED)
         else:
-            messages = (await self.client.get(f"/chats/{found['id']}"))["messages"]
             self.forget(found["id"], started=True)
-            for m in messages:
-                self.add(Text.assemble((f"{PROMPT} ", MUTED), feed.clean(m["text"])), "mine")
-                turn = Turn(m["text"], m["job_id"], self.add(Text("Loading", MUTED)), applied=m["job_id"] in self.kept.applied())
-                self.turns.append(turn)
-                await self.refresh_turn(turn)
+            await self.open_chat(found["id"])
 
     async def do_web(self, _: str) -> None:
         code = (await self.client.post("/ui/codes"))["code"]
@@ -880,4 +1019,4 @@ def run(home: Path, folder: Path) -> None:
         if app.program:
             app.program.kill()
     if app.working():
-        typer.echo("The swarm goes on. Open pebble-swarm here again and type /resume to see it and get its files.")
+        typer.echo("The swarm goes on. Open pebble-swarm here again to see it and get its files.")

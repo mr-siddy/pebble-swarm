@@ -81,17 +81,19 @@ pebble-swarm
 
 This opens the terminal app, and starts the background service if it is not running. Type `/login` to sign in to Claude Code or Codex, then type what you want done. You see each agent's steps while it works.
 
+A folder has one swarm. Every message goes to its **orchestrator**, which answers you or gives the work to one agent or to several. The agents stay: each remembers what it did before, also when you open the app again. To talk to one agent, open it (tab, then enter) and write there, or start your message with its name: `@Flint use cents`. An agent that is working is told at once; it stops what it does and goes on with your words. Other messages wait until the work in progress is done. `/new` starts anew, with agents that know nothing of what was said; your files stay.
+
 Agents work on a copy of the folder, without files that look like secrets. A result that passes its tests is put into your folder, but never over something you changed in the meantime. `/undo` takes it out again and `/diff` shows it. If you would rather decide each time, type `/apply ask` once; then your files change only when you type `/apply`.
 
 To see your project work, ask for it: `start the server`. An agent says how to start it, Pebble Swarm shows you the whole command, and only if you agree it runs in your folder, **on your computer and not in a container**. It says "Running" once the address answers. `/stop` ends it, and so does closing the app. `/run` asks again, and `/run npm start` runs a command of your own.
 
-`/` lists every command, shift+tab chooses how the agents work together, and esc stops the swarm. Closing the app does not stop a swarm; `/resume` brings it back.
+`/` lists every command, shift+tab chooses another way to work together than the orchestrator's, and esc stops the swarm. Closing the app does not stop a swarm: open it in the same folder to see how it went.
 
 Tab goes through three views:
 
 - **Chat**: say what to do, and read the result.
-- **Agents**: your swarms, the agents of one, and each step of their work, live. For each agent: its tokens, how full its context is and when it is compacted, its model, and its container. Enter opens an agent: its task, all its steps, its answer and its changes.
-- **Graph**: everything as a tree that grows from left to right: your swarms, their agents, the agents that went on from another one's changes, and what each one did. While a swarm works you see its messages travel: what each agent was asked to do, what it handed in, and whether that passed. `m` shows all messages with the agents' notes, and `r` plays a finished swarm once more. The arrows move, space opens and closes a box, `+` and `-` open and close whole levels, and enter on an agent shows all of its work.
+- **Agents**: your projects, the agents of one, and the terminal of the chosen one, live: its task, the commands it runs and what they print. Also its tokens, how full its context is and when it is compacted, its model, and its container. Enter opens an agent, with a line to write to it.
+- **Graph**: everything as a tree that grows from left to right: your projects, each with its orchestrator, their agents, the agents that went on from another one's changes, and what each one did. While a swarm works you see its messages travel: what each agent was asked to do, what it handed in, and whether that passed. `m` shows all messages with the agents' notes, and `r` plays a finished swarm once more. The arrows move, space opens and closes a box, `+` and `-` open and close whole levels, and enter on an agent shows all of its work.
 
 `/agents` and `/graph` open them too, and `/logins` lists your logins.
 
@@ -146,7 +148,7 @@ With an OpenAI key, `--model gpt-6.2-sol` chooses a newer model that costs less 
 
 Without `--source`, a job may use everything you have connected, also what costs money.
 
-**More than one agent.** By default one agent works at a time, and the next one starts from the best result and notes so far. `--strategy` chooses another way:
+**More than one agent.** With `submit`, one agent works at a time by default, and the next one starts from the best result and notes so far. `--strategy` chooses another way:
 
 | Strategy | What happens |
 | - | - |
@@ -155,15 +157,17 @@ Without `--source`, a job may use everything you have connected, also what costs
 | `planning_team` | up to four agents write plans, then one builds from them |
 | `adaptive_swarm` | rounds of two agents that share all results. In Chat and the terminal app, both finish; then another agent, of the other kind if you connected Claude and Codex, checks the best result against your request and completes it |
 
+In Chat and the terminal app the orchestrator decides instead, unless you choose one of these.
+
 How many agents run at once depends on your computer: another one starts when Docker has free memory for it and the processors are not busy. To set an upper limit, stop the app and start it with, for example, `SWARM_MAX_PARALLEL_SESSIONS=2 pebble-swarm start`. When one of your logins is busy, a free one takes its turn; work meant for a plan never moves to something that may cost money. A local model serves one at a time.
 
 With an API key, the agents share the job's cap. Use well over $1 for the last three: in our check with a cap of $1, some agents had too little for a single request.
 
 ## Your own task
 
-The quickest way is **Chat** in the web app: say what you want and name a folder. The app works on a private copy and never changes the folder. There are no hidden tests there, so results are checked with the project's own tests only. Files that git ignores and files whose names look like secrets are left out; the agents and the model's provider can read all the others. If the project is too large for the memory your computer can give to agents, large files that git does not track are left out too, and the app tells you.
+The quickest way is **Chat** in the web app: say what you want and name a folder. It has the same swarm there as in the terminal, and you can write to the orchestrator or to one agent. The app works on a private copy and never changes the folder. There are no hidden tests there, so results are checked with the project's own tests only. Files that git ignores and files whose names look like secrets are left out; the agents and the model's provider can read all the others. If the project is too large for the memory your computer can give to agents, large files that git does not track are left out too, and the app tells you.
 
-A message in Chat uses everything you have connected, with up to four agents. If any of it costs money, the line below the message says how much it may cost: $5, unless you change it there.
+A message in Chat may use everything you have connected. If any of it costs money, the line below the message says how much it may cost: $5, unless you change it there.
 
 For a fix that hidden tests must confirm, make a task folder:
 

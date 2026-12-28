@@ -40,20 +40,20 @@ function Own({ world }: { world: World }) {
   const graph = useMemo(() => worldGraph(world, by), [world, by]);
   const clock = useClock(graph);
   const f = worldFacts(world, clock.t);
-  const swarms = useMemo(() => new Map(world.swarms.map((s) => [s.job_id, s])), [world]);
-  const home = useMemo(() => new Map(world.swarms.flatMap((s) => s.agents.map((a) => [a.id, s.job_id] as const))), [world]);
+  const swarms = useMemo(() => new Map(world.swarms.map((s) => [s.id, s])), [world]);
+  const home = useMemo(() => new Map(world.swarms.flatMap((s) => s.agents.map((a) => [a.id, s.id] as const))), [world]);
   return (
     <Picture graph={graph} clock={clock} what="a swarm" name="Every swarm you have run"
       title="Your swarms"
-      lead={`${many(f.swarms, 'swarm')} started ${many(f.agents, 'agent')}. ${f.passed === 1 ? '1 patch' : `${f.passed.toLocaleString('en-US')} patches`} passed the tests${f.working ? `, and ${many(f.working, 'agent')} ${f.working === 1 ? 'is' : 'are'} working` : ''}.`}
-      explain={`Each large circle is a swarm, and bigger ones ran more agents. The dots around it are its agents.${world.total > world.swarms.length ? ` Showing the newest ${world.swarms.length} of ${world.total}.` : ''}`}
+      lead={`${many(f.swarms, 'swarm')} started ${many(f.agents, 'agent')}. ${f.passed === 1 ? '1 patch' : `${f.passed.toLocaleString('en-US')} patches`} passed the checks${f.working ? `, and ${many(f.working, 'agent')} ${f.working === 1 ? 'is' : 'are'} working` : ''}.`}
+      explain={`Each large circle is a swarm: a project has one, and bigger ones have more agents. The dots around it are its agents.${world.total > world.swarms.length ? ` Showing the newest ${world.swarms.length} of ${world.total}.` : ''}`}
       card={(id) => {
         const s = swarms.get(home.get(id) ?? id);
         return s && <SwarmFacts s={s} />;
       }}
       owner={(id) => home.get(id) ?? id}
-      open={(id) => go('graph-job-' + id)}
-      marks={[['solid', 'built on another agent’s patch, or next in the same chat or experiment'], ['fan', 'model it used'], ['big', 'its patch passed'], ['ring', 'stopped or failed'], ['busy', 'working now']]}>
+      open={(id) => go('graph-job-' + swarms.get(id)!.job_id)}
+      marks={[['solid', 'built on another agent’s patch, or next in the same experiment'], ['fan', 'model it used'], ['big', 'its patch passed'], ['ring', 'stopped or failed'], ['busy', 'working now']]}>
       <fieldset className="g-by"><legend>Colour by</legend>
         <div className="seg">{(['result', 'strategy'] as const).map((k) => <button key={k} aria-pressed={by === k} onClick={() => setBy(k)}>{k === 'result' ? 'Result' : 'Strategy'}</button>)}</div>
       </fieldset>
@@ -67,7 +67,7 @@ function SwarmFacts({ s }: { s: WorldSwarm }) {
     <>
       <div><small className="card-kind">{swarmResult(s).text}</small><h2>{s.name}</h2></div>
       <dl className="kv">
-        <dt>Strategy</dt><dd>{strategyName(s.strategy)}</dd>
+        {s.typed ? <><dt>Messages</dt><dd>{s.rounds.length}</dd><dt>The latest</dt><dd>{s.rounds.at(-1)!.text}</dd></> : <><dt>Strategy</dt><dd>{strategyName(s.strategy)}</dd></>}
         <dt>Agents</dt><dd>{s.agents.length}</dd>
         <dt>Patches that passed</dt><dd>{passed}</dd>
         <dt>Charged</dt><dd>{usd(s.spent_micros)}</dd>
@@ -75,8 +75,8 @@ function SwarmFacts({ s }: { s: WorldSwarm }) {
         {s.experiment && <><dt>Experiment</dt><dd>{s.experiment}</dd></>}
       </dl>
       <div className="btnrow">
-        <button className="go" onClick={() => go('graph-job-' + s.job_id)}>Open this swarm</button>
-        {s.chat_id && <button className="go ghost" onClick={() => go('chat-' + s.chat_id)}>Its chat</button>}
+        <button className="go" onClick={() => go('graph-job-' + s.job_id)}>{s.typed ? 'Open its latest work' : 'Open this swarm'}</button>
+        {s.chat_id && <button className="go ghost" onClick={() => go('chat-' + s.chat_id)}>Write to it</button>}
       </div>
     </>
   );

@@ -124,7 +124,7 @@ export function Outputs() {
   const patches = m.artifacts.filter((a) => a.place === 'field' && a.at <= t);
   const final = m.artifacts.find((a) => a.status === 'frozen' && a.at <= t);
   const winner = final && artifactOf(m, final.parents[0]);
-  const words = m.agents.filter((a) => (a.notes || a.note) && ['done', 'fenced'].includes(statusAt(m, a, t)) && !a.patch && !m.artifacts.some((k) => k.by === a.id));
+  const words = m.agents.filter((a) => a.lane !== 'orchestrator' && (a.notes || a.note) && ['done', 'fenced'].includes(statusAt(m, a, t)) && !a.patch && !m.artifacts.some((k) => k.by === a.id));
   const ready = over && winner;
   return (
     <div className="outputs">

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from uuid import UUID
 
-from swarm import detail, experiments, jobs, store
+from swarm import detail, experiments, jobs, store, team
 from swarm.objects import ObjectStore
 from swarm.scheduler import dispatch
 from swarm.views import BaselineRecord
@@ -30,18 +30,20 @@ def test_agents_with_what_they_built_on(client, db, home, now, src):  # noqa: F8
     digest = finish(db, home, first["job_id"], now, diff_for(repo, {"a.py": "x = 1\n"}), "accepted")
     second = client.post(f"/chats/{first['id']}/messages", json={"text": "Again"}).json()
 
-    a, b = swarms(client)                      # oldest first, so a graph can be built up in order
+    [swarm] = swarms(client)                   # one for all that is said to it
+    a, b = swarm["rounds"]
     assert [a["job_id"], b["job_id"]] == [first["job_id"], second["job_id"]]
-    assert (a["name"], a["outcome"], a["typed"], a["experiment"]) == ("say-hello", "accepted", True, None)
-    assert a["chat_id"] == b["chat_id"] == first["id"]
-    [agent] = a["agents"]
+    assert (swarm["id"], swarm["chat_id"], swarm["name"], swarm["typed"], swarm["experiment"]) == (first["id"], first["id"], "Say hello", True, None)
+    assert (a["text"], a["outcome"], b["text"], b["outcome"]) == ("Say hello", "accepted", "Again", None)
+    assert (swarm["job_id"], swarm["state"], swarm["outcome"]) == (second["job_id"], "open", None)      # how the latest round is doing
+    [agent] = swarm["agents"]
+    assert a["agents"] == [agent["id"]] and b["agents"] == []
     assert agent["name"] == "Flint"
     assert (agent["role"], agent["source"], agent["state"]) == ("work", "claude-api", "succeeded")
     assert (agent["patch"], agent["verdict"], agent["built_on"]) == (True, "pass", None)
     assert agent["started_at"] and agent["ended_at"]
-    assert (b["state"], b["outcome"], b["agents"]) == ("open", None, [])
 
-    # an agent that starts from a patch is linked to the agent that made it, in its own swarm only
+    # an agent that starts from a patch is linked to the agent that made it, in its own round only
     jid = UUID(second["job_id"])
     objects = ObjectStore(home / "objects")
     store.record_baseline(db, jid, BaselineRecord(True, 0.1, 0))
@@ -51,10 +53,33 @@ def test_agents_with_what_they_built_on(client, db, home, now, src):  # noqa: F8
     store.finish_session(db, one.attempt_id, one.epoch, None, other, None, {"ended_by": "completed"}, now)
     for parent in (other, digest):
         dispatch(db, jobs.add_task(db, jid, "explore", parent, source="claude-api"), "anthropic", 100_000, now)
-    made, from_own, from_elsewhere = swarms(client)[1]["agents"]
+    _, made, from_own, from_elsewhere = swarms(client)[0]["agents"]
     assert made["id"] == str(one.attempt_id) and (made["patch"], made["verdict"]) == (True, None)
     assert {from_own["built_on"], from_elsewhere["built_on"]} == {made["id"], None}
     assert from_own["state"] == "running" and from_own["ended_at"] is None
+
+
+def test_an_agent_that_comes_back_is_the_same_one(client, db, home, now, src, tmp_path):  # noqa: F811
+    (tmp_path / "shop").mkdir()
+    first = new_chat(client, "Say hello", folder=str(tmp_path / "shop")).json()
+    boss, flint = (team.add(db, UUID(first["id"]), kind, "claude-api", "claude") for kind in (team.ORCHESTRATOR, team.WORKER))
+
+    def turn(job, member, role):
+        t = jobs.add_task(db, UUID(job), "explore", source="claude-api", role=role, agent_id=member.id)
+        return dispatch(db, t, "anthropic", 100_000, now)
+    turn(first["job_id"], flint, "work")
+    db.execute("UPDATE jobs SET state = 'closed', outcome = 'no_candidate'")
+    db.execute("UPDATE attempts SET state = 'lost'")
+    second = client.post(f"/chats/{first['id']}/messages", json={"text": "Again"}).json()
+    turn(second["job_id"], boss, "route")
+    last = turn(second["job_id"], flint, "work")
+    [s] = swarms(client)
+    assert (s["name"], s["folder"]) == ("shop", str(tmp_path / "shop"))
+    assert [(a["name"], a["role"], a["turns"], a["state"]) for a in s["agents"]] == [("Orchestrator", "route", 1, "running"), ("Flint", "work", 2, "running")]
+    boss_, flint_ = s["agents"]
+    assert (len(boss_["worked"]), len(flint_["worked"])) == (1, 2) and flint_["worked"][0][0] == flint_["started_at"]
+    assert flint_["worked"][1][1] is None and boss_["worked"][0][1] is None      # they work
+    assert s["agents"][1]["attempt_id"] == str(last.attempt_id) and [r["agents"] for r in s["rounds"]] == [[str(flint.id)], [str(boss.id), str(flint.id)]]
 
 
 def test_nothing_from_a_hidden_test_or_a_prompt_leaves(client, db, home, now, src):  # noqa: F811

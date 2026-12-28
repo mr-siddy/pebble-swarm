@@ -643,6 +643,12 @@ body.dragging, body.dragging .world, body.dragging button { cursor: grabbing; us
 .you { justify-self: end; max-width: 85%; text-align: right; }
 .you p { margin: 0; text-align: left; background: var(--accent); color: var(--surface); border-radius: 12px 12px 3px 12px; padding: 9px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .you small { color: var(--muted); font-size: 12px; }
+.you-fate { margin: -8px 0 0; text-align: right; color: var(--muted); font-size: var(--t-s); }
+.you-fate.t-ok { color: var(--ok); } .you-fate.t-bad { color: var(--bad); }
+.chat-anew { margin: 0; display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: var(--t-s); }
+.chat-anew::before, .chat-anew::after { content: ''; flex: 1; border-top: 1px solid var(--line); }
+.chat-head > .ag, .chat-head > .confirm { margin-left: auto; }
+.chat-to { display: flex; align-items: center; gap: 6px; font-size: var(--t-s); color: var(--muted); }
 .talk { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .talk-line { color: var(--muted); font-size: var(--t-s); padding-left: 38px; }
 .talk-line b { font-weight: 500; color: var(--ink); }

@@ -18,6 +18,10 @@ tool calls, so retries and side requests never advance the script. A turn withou
 stops there (it answers every later request); past a script that ends in tool calls, or with no
 turns, the reply is `text`.
 
+Several agents at once: `cases` is a list of {"when": text, "turns": [...]}. The case counts whose `when` was said last
+to the agent (of two in the same message the first one), and its turns start there: tool results from before are not
+counted. Without one, `turns` counts.
+
 Test-only control endpoints (for a fake running in a container):
   GET    /_fake/requests   recorded requests (body as text)
   DELETE /_fake/requests   clear them
@@ -66,6 +70,7 @@ class FakeScript:
     cut_stream_after_events: int | None = None   # drop the connection mid-stream
     request_id: str | None = None         # default: random; sent as `request-id` / `x-request-id`
     turns: list[dict] | None = None       # scripted assistant turns (see module docstring)
+    cases: list[dict] | None = None       # the same, by what the agent was told (see module docstring)
 
 
 TURN_KEYS = {"text", "thinking", "tool_calls", "input_tokens", "output_tokens"}
@@ -93,6 +98,36 @@ def check_turns(turns) -> None:
             raise ValueError(f"turns[{n}].tool_calls must be a list of {{name, input}}")
 
 
+def check_cases(cases) -> None:
+    if cases is None:
+        return
+    if not isinstance(cases, list) or not all(isinstance(c, dict) and set(c) == {"when", "turns"} and isinstance(c["when"], str) for c in cases):
+        raise ValueError("cases must be a list of {when, turns}")
+    for c in cases:
+        check_turns(c["turns"])
+
+
+def _said(supplier: str, body: dict) -> list[str]:
+    """What the user side said, one string for each message or item; "" for the others, so that places stay."""
+    out = []
+    for m in body.get("messages" if supplier == "anthropic" else "input") or []:
+        content = m.get("content") if isinstance(m, dict) and m.get("role") == "user" else None
+        out.append(content if isinstance(content, str) else "\n".join(
+            b["text"] for b in content or [] if isinstance(b, dict) and isinstance(b.get("text"), str)))
+    return out
+
+
+def _case(s: FakeScript, supplier: str, body: dict) -> tuple[list[dict], dict]:
+    """The turns that count for this request, and the request from the place on where they start."""
+    said = _said(supplier, body)
+    for i in range(len(said) - 1, -1, -1):
+        for c in s.cases or []:
+            if c["when"] in said[i]:
+                key = "messages" if supplier == "anthropic" else "input"
+                return c["turns"], {key: body[key][i:]}
+    return s.turns or [], body
+
+
 def _tool_results(supplier: str, body: dict) -> int:
     n = 0
     if supplier == "anthropic":
@@ -110,7 +145,8 @@ def _tool_results(supplier: str, body: dict) -> int:
 
 def _turn(s: FakeScript, supplier: str, body: dict) -> tuple[FakeScript, dict]:
     """The script for this request (usage overrides applied) and the turn to answer with."""
-    turns, results, idx, acc = s.turns or [], _tool_results(supplier, body), 0, 0
+    turns, body = _case(s, supplier, body)
+    results, idx, acc = _tool_results(supplier, body), 0, 0
     while idx < len(turns):
         calls = len(turns[idx].get("tool_calls", []))
         if calls == 0 or acc + calls > results:
@@ -323,6 +359,7 @@ def create_app(script: FakeScript | None = None) -> FastAPI:
     app = FastAPI(title="swarm fake provider")
     app.state.script = script or FakeScript()
     check_turns(app.state.script.turns)
+    check_cases(app.state.script.cases)
     app.state.requests = []
 
     async def receive(request: Request) -> tuple[bytes, dict | None]:
@@ -423,6 +460,7 @@ def create_app(script: FakeScript | None = None) -> FastAPI:
             if not isinstance(values, dict) or set(values) - known:
                 raise ValueError(f"unknown fields: {sorted(set(values) - known)}")
             check_turns(values.get("turns"))
+            check_cases(values.get("cases"))
             app.state.script = FakeScript(**values)
         except (ValueError, TypeError) as e:
             return JSONResponse({"error": str(e)}, status_code=400)

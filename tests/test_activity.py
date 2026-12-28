@@ -56,6 +56,18 @@ def test_junk_is_dropped(agent, raw):
     assert read(agent, raw) == []
 
 
+@pytest.mark.parametrize("command", ["sleep 60", "pytest -q"])
+def test_what_claude_code_writes_itself_is_not_output(command):
+    def ran(text, error):
+        call = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": command}}]}}
+        back = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a", "content": text, "is_error": error}]}}
+        return Reader("claude").feed(b"".join(json.dumps(x).encode() + b"\n" for x in (call, back)))[-1]
+    quiet = ran("(Bash completed with no output)", False)
+    assert (quiet.ok, quiet.output) == (True, "")
+    cut = ran("The user doesn't want to proceed with this tool use. The tool use was rejected. STOP what you are doing.", True)
+    assert (cut.ok, cut.detail, cut.output) == (False, "interrupted", "")
+
+
 def said(text: str) -> bytes:
     return json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}).encode() + b"\n"
 

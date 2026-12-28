@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { World, WorldAgent, WorldSwarm } from '../src/data/api';
+import type { Round, World, WorldAgent, WorldSwarm } from '../src/data/api';
 import { statusAt } from '../src/data/model';
 import { generateNetwork } from '../src/data/network';
 import { sampleSwarm } from '../src/data/sample';
@@ -12,11 +12,19 @@ import { swarmFacts, swarmGraph } from '../src/graph/swarm';
 import { moments, networkFacts, networkGraph, worldFacts, worldGraph } from '../src/graph/world';
 
 const at = (min: number) => new Date(Date.UTC(2026, 11, 20, 10, min)).toISOString();
-const agent = (id: string, over: Partial<WorldAgent> = {}): WorldAgent => ({ id, name: 'Flint', role: 'work', source: 'my-api', state: 'succeeded', started_at: at(1), ended_at: at(5), patch: true, verdict: 'pass', built_on: null, ...over });
-const swarm = (id: string, over: Partial<WorldSwarm> = {}): WorldSwarm => ({
-  job_id: id, name: `task-${id}`, state: 'closed', outcome: 'accepted', reason: null, strategy: 'adaptive_swarm', created_at: at(0), closed_at: at(10),
-  spent_micros: 0, cancel_requested: false, typed: false, tested: null, chat_id: null, experiment: null, agents: [], ...over,
+const agent = (id: string, over: Partial<WorldAgent> = {}): WorldAgent => {
+  const a = { id, name: 'Flint', role: 'work' as const, source: 'my-api', state: 'succeeded' as const, started_at: at(1), ended_at: at(5), patch: true, verdict: 'pass', built_on: null, joins: [], attempt_id: id, job_id: '', turns: 1, ...over };
+  return { worked: [[a.started_at, a.ended_at]], ...a };
+};
+const round = (id: string, over: Partial<Round> = {}): Round => ({
+  job_id: id, text: 'Do it', state: 'closed', outcome: 'accepted', reason: null, strategy: 'adaptive_swarm', created_at: at(0), closed_at: at(10), tested: null, cancel_requested: false, ...over,
 });
+/** With one round, unless it is given more. */
+const swarm = (id: string, over: Partial<WorldSwarm> = {}): WorldSwarm => {
+  const { text: _, ...first } = round(id);
+  const s = { id, ...first, name: `task-${id}`, folder: null, spent_micros: 0, typed: false, chat_id: null, experiment: null, agents: [], ...over };
+  return { rounds: [round(s.job_id, { state: s.state, outcome: s.outcome, strategy: s.strategy, created_at: s.created_at, closed_at: s.closed_at })], ...s };
+};
 const world = (...swarms: WorldSwarm[]): World => ({ now: at(30), total: swarms.length, swarms });
 const many = (n: number, agents = 6) => world(...Array.from({ length: n }, (_, i) => swarm(`s${i}`, {
   outcome: i % 3 ? 'accepted' : 'rejected', agents: Array.from({ length: agents }, (_, k) => agent(`s${i}-${k}`, { built_on: k > 1 ? `s${i}-${k - 1}` : null })),
@@ -81,12 +89,29 @@ test('the world: a swarm works first, then takes the colour of its result, and i
 });
 
 test('the world: only recorded links join swarms', () => {
-  const g = worldGraph(world(swarm('a', { chat_id: 'c' }), swarm('x'), swarm('b', { chat_id: 'c' }), swarm('r1', { experiment: 'Night' }), swarm('r2', { experiment: 'Night' })), 'strategy');
+  const g = worldGraph(world(swarm('a', { chat_id: 'c' }), swarm('x'), swarm('b', { chat_id: 'd' }), swarm('r1', { experiment: 'Night' }), swarm('r2', { experiment: 'Night' })), 'strategy');
   whole(g);
-  assert.deepEqual(g.links.map((l) => [l.a, l.b]), [['a', 'b'], ['r1', 'r2']]);
+  assert.deepEqual(g.links.map((l) => [l.a, l.b]), [['r1', 'r2']]);
   // a strategy this page does not know is still drawn
   whole(worldGraph(world(swarm('a', { strategy: 'from_the_future' })), 'strategy'));
   assert.equal(worldGraph(world(), 'result').nodes.length, 0);
+});
+
+test('the world: a project is one circle, which works again with every message', () => {
+  const flint = agent('flint', { state: 'running', ended_at: null, patch: false, verdict: null, turns: 2, worked: [[at(1), at(5)], [at(21), null]] });
+  const opal = agent('opal', { name: 'Opal' });
+  const s = swarm('p', { job_id: 'two', chat_id: 'p', typed: true, strategy: 'orchestrated', state: 'open', outcome: null, closed_at: null, agents: [flint, opal],
+    rounds: [round('one', { strategy: 'orchestrated', tested: true }), round('two', { strategy: 'orchestrated', state: 'open', outcome: null, created_at: at(20), closed_at: null })] });
+  const g = worldGraph(world(s), 'result');
+  whole(g);
+  assert.deepEqual(g.nodes.map((n) => n.id), ['p', 'flint', 'opal'], 'an agent that comes back is the same one');
+  assert.equal(g.nodes[0].about, '2 agents, 2 messages');
+  const get = (id: string, min: number) => stateAt(g.nodes.find((n) => n.id === id)!, Date.parse(at(min)))!;
+  assert.deepEqual([3, 15, 25].map((t) => [get('p', t).group, !!get('p', t).busy]), [['now', true], ['ok', false], ['now', true]]);
+  assert.deepEqual([3, 7, 15, 25].map((t) => [get('flint', t).group, !!get('flint', t).busy]), [['now', true], ['now', false], ['ok', false], ['now', true]]);
+  assert.deepEqual([get('opal', 25).group, !!get('opal', 25).busy], ['ok', false], 'who has nothing to do keeps the colour');
+  assert.deepEqual([3, 15, 25].map((t) => worldFacts(world(s), Date.parse(at(t))).working), [2, 0, 1]);
+  whole(worldGraph(world(s), 'strategy'));
 });
 
 test('no two circles overlap, and the same graph always looks the same', () => {

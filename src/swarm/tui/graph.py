@@ -1,8 +1,8 @@
 """The graph in the terminal: a tree of boxes that grows from left to right.
 
-Pebble Swarm, its swarms, their agents, the agents that went on from another one's changes, and what each agent
-did. Every level is a column, as wide as what is in it. A branch owns its rows, so no line ever crosses a box.
-There is no chance in it: the same swarms always give the same tree."""
+Pebble Swarm, its swarms, each a box that is also its orchestrator, their agents, the agents that went on from another
+one's changes, and what each agent did. Every level is a column, as wide as what is in it. A branch owns its rows, so no
+line ever crosses a box. There is no chance in it: the same swarms always give the same tree."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -15,9 +15,10 @@ from rich.style import Style
 
 from swarm.tui import feed
 from swarm.tui.logo import shade
-from swarm.tui.theme import AMBER, DOT, GREEN, LINE, MUTED, RED, SAND, SPINNER, TEAL, agent_colour
+from swarm.tui.theme import AMBER, DOT, GREEN, LINE, MUTED, PROMPT, RED, SAND, SPINNER, TEAL
 
 SHOWN = 40              # swarms, the newest
+AGENTS = 8              # of one swarm, the last ones that worked
 LIT = 12                # frames
 ITEMS = 3               # files or commands in one box
 ROOT = "pebble-swarm"
@@ -43,14 +44,13 @@ class Node:
     rows: list[Row]
     level: int = 0
     parent: "Node | None" = None
-    job: str = ""
-    agent: str = ""
+    swarm: str = ""
+    agent: str = ""                 # in the box of a swarm: its orchestrator
     step: str | None = None         # the newest one in a box of work
     asked: str = ""                 # what the person wrote, on up to three lines
     above: str = ""                 # words in the upper and the lower edge
     below: str = ""
     busy: bool = False
-    chat: str | None = None
     kids: list["Node"] = field(default_factory=list)
     hidden: int = 0                 # what opening it would show
     # where it is, in rows from the top of the tree
@@ -84,17 +84,13 @@ def _s(n: int, what: str) -> str:
 
 
 def shown(world: dict) -> list[dict]:
-    """The newest swarms first; those of one conversation together, in the order they were asked."""
-    groups: dict[str, list[dict]] = {}
-    for s in world["swarms"][-SHOWN:]:
-        groups.setdefault(s.get("chat_id") or s["job_id"], []).append(s)
-    at = {s["job_id"]: i for i, s in enumerate(world["swarms"])}
-    return [s for g in sorted(groups.values(), key=lambda g: -at[g[-1]["job_id"]]) for s in g]
+    """The swarms, the one that was active last first."""
+    return world["swarms"][-SHOWN:][::-1]
 
 
 def is_open(s: dict, world: dict, opened: dict[str, bool]) -> bool:
     """Swarms that work and the newest one are open, until the person says otherwise."""
-    return opened.get(s["job_id"], s["state"] != "closed" or s is world["swarms"][-1])
+    return opened.get(s["id"], s["state"] != "closed" or s is world["swarms"][-1])
 
 
 def tree(world: dict, details: dict[str, dict], opened: dict[str, bool]) -> Node | None:
@@ -106,7 +102,7 @@ def tree(world: dict, details: dict[str, dict], opened: dict[str, bool]) -> Node
                                      Row([(_s(total, "swarm") if total == len(swarms) else f"newest {len(swarms)} of {total}", MUTED, False)])],
                 busy=busy > 0)
     for s in swarms:
-        _swarm(root, s, world, details.get(s["job_id"]), opened)
+        _swarm(root, s, world, feed.whole(s, details), opened)
     last = 1 + max((n.level for n in root.all() if n.kind == "agent"), default=1)
     for n in root.all():
         if n.kind == "work":
@@ -121,53 +117,68 @@ def _add(parent: Node, n: Node) -> Node:
 
 
 def _swarm(root: Node, s: dict, world: dict, d: dict | None, opened: dict[str, bool]) -> None:
-    job, (mark, colour, words) = s["job_id"], feed.doing(s)
-    busy, team = s["state"] != "closed", s["agents"]
+    busy, (mark, colour, words) = s["state"] != "closed", feed.doing(s)
+    boss = next((a for a in s["agents"] if a["role"] == "route"), None)
+    team = [a for a in s["agents"] if a is not boss]
     live = busy and d is not None
     about = Row([(feed.orchestrator(d) if live else words, colour, False)], feed.age(s, s.get("now") or world["now"]), loose=live)
-    n = _add(root, Node(job, "swarm", colour, [about], job=job, busy=busy, chat=s.get("chat_id"), above="orchestrator" if busy else ""))
+    n = _add(root, Node(s["id"], "swarm", colour, [Row([(f"{mark} ", colour, True), (_one(feed.project(s)), None, True)]), about], swarm=s["id"],
+                        agent=boss["id"] if boss else "", busy=busy, above="orchestrator" if boss or busy else ""))
     if not is_open(s, world, opened):
-        n.rows.insert(0, Row([(f"{mark} ", colour, True), (_one(feed.title(s["name"])), None, True)]))
         n.hidden = len(team)
         return
-    n.asked = _one((d or {}).get("goal")) or _one(feed.title(s["name"]))
+    n.asked = _one(s["rounds"][-1]["text"]) if s.get("chat_id") else _one((d or {}).get("goal"))
     full = {a["id"]: a for a in feed.agents(d)} if d else {}
+    if boss and boss["id"] in full and (used := _tokens(full[boss["id"]])):
+        n.rows.append(used)
+    if len(team) > AGENTS:
+        n.below = f"{len(team) - AGENTS} earlier agents"
+        team = sorted(sorted(team, key=lambda a: a["ended_at"] or "~")[-AGENTS:], key=team.index)       # those that work are the last
     boxes: dict[str, Node] = {}
-    for i, brief in enumerate(team):
+    for brief in team:
         a = full.get(brief["id"])
-        box = _agent(job, d, a, i, opened) if d and a else _brief(job, brief, i)
+        box = _agent(s["id"], d, a, opened, brief["job_id"] == s["job_id"]) if d and a else _brief(s["id"], brief)
         by = boxes.get(brief.get("built_on") or "")
         if by:
             name = _one(next(b["name"] for b in team if b["id"] == brief["built_on"]), 40)
             box.above = f"{'checks' if d and a and feed.checks(d, a) else 'builds on'} {name}"
+        if len(parts := brief.get("joins") or []) > 1:
+            box.above = "joins " + ", ".join(_one(b["name"], 40) for b in s["agents"] if b["id"] in parts)
         boxes[brief["id"]] = _add(by or n, box)
     for box in boxes.values():      # its own work first, then who went on from it
         box.kids.sort(key=lambda k: k.kind != "work")
 
 
-def _brief(job: str, a: dict, nth: int) -> Node:
+def _tokens(a: dict) -> Row | None:
+    v, running = a.get("vitals") or {}, a["state"] == "running"
+    if not (v.get("input") or v.get("output")):
+        return None
+    limit = v.get("compact_at") or v.get("window")
+    return Row([(f"↑{feed.many(v.get('input', 0))} ↓{feed.many(v.get('output', 0))}", MUTED, False)],
+               f"{min(100, 100 * v.get('context', 0) // limit)}% full" if limit and running else "", loose=running)
+
+
+def _brief(swarm: str, a: dict) -> Node:
     """An agent before its swarm was read in full."""
-    colour, state = agent_colour(nth), {"running": "working", "lost": "stopped"}.get(a["state"], "finished")
-    return Node(f"{job}/{a['id']}", "agent", colour, [Row([(f"{DOT} ", colour, True), (_one(a["name"], 40), colour, True)]),
-                Row([(_one(a["source"], 60), MUTED, False)]), Row([(state, MUTED, False)])], job=job, agent=a["id"], busy=a["state"] == "running")
+    colour, state = feed.tint(a["name"]), {"running": "working", "lost": "stopped"}.get(a["state"], "finished")
+    return Node(f"{swarm}/{a['id']}", "agent", colour, [Row([(f"{DOT} ", colour, True), (_one(a["name"], 40), colour, True)]),
+                Row([(_one(a["source"], 60), MUTED, False)]), Row([(state, MUTED, False)])], swarm=swarm, agent=a["id"], busy=a["state"] == "running")
 
 
-def _agent(job: str, d: dict, a: dict, nth: int, opened: dict[str, bool]) -> Node:
-    colour, running, steps = agent_colour(nth), a["state"] == "running", a.get("steps") or []
+def _agent(swarm: str, d: dict, a: dict, opened: dict[str, bool], now_in: bool) -> Node:
+    """`now_in`: it is in the latest round."""
+    colour, running, steps = feed.tint(a.get("name")), a["state"] == "running", a.get("steps") or []
     words, tone = feed.verdict(d, a)
     words = words.removeprefix("its ")
-    taken = bool(a["patch_digest"]) and a["patch_digest"] == feed.result_digest(d)
+    taken = now_in and bool(a["patch_digest"]) and a["patch_digest"] == feed.result_digest(d)
     who = [feed.program(d, a), _one(a["source"], 60), "planning" if a["role"] == "plan" else ""]
     now = Row([(_one(feed.step(steps[-1]).plain), MUTED, False)], loose=True) if running and steps else Row([(words, tone, False)])
-    n = Node(f"{job}/{a['id']}", "agent", colour,
+    n = Node(f"{swarm}/{a['id']}", "agent", colour,
              [Row([(f"{DOT} ", colour, True), (_one(a.get("name") or "Agent", 40), colour, True)], feed.lasted(d, a)),
               Row([(" · ".join(x for x in who if x), MUTED, False)]), now],
-             job=job, agent=a["id"], busy=running, below="the result" if taken else "")
-    v = a.get("vitals") or {}
-    if v.get("input") or v.get("output"):
-        limit = v.get("compact_at") or v.get("window")
-        n.rows.insert(2, Row([(f"↑{feed.many(v.get('input', 0))} ↓{feed.many(v.get('output', 0))}", MUTED, False)],
-                             f"{min(100, 100 * v.get('context', 0) // limit)}% full" if limit and running else "", loose=running))
+             swarm=swarm, agent=a["id"], busy=running, below="the result" if taken else "")
+    if used := _tokens(a):
+        n.rows.insert(2, used)
     work = _work(n, steps)
     if opened.get(n.id, running or taken):
         for w in work:
@@ -198,7 +209,7 @@ def _work(of: Node, steps: list[dict]) -> list[Node]:
         rows = [_item(s) for s in all_[-ITEMS:]]
         if len(all_) > ITEMS:
             rows.insert(0, Row([(f"{len(all_) - ITEMS} earlier", MUTED, False)]))
-        out.append(Node(f"{of.id}/{what}", "work", colour, rows, job=of.job, agent=of.agent, step=str(all_[-1]["id"]), above=title, busy=going))
+        out.append(Node(f"{of.id}/{what}", "work", colour, rows, swarm=of.swarm, agent=of.agent, step=str(all_[-1]["id"]), above=title, busy=going))
     return out
 
 
@@ -288,9 +299,8 @@ class Layout:
         for n in self.nodes.values():
             n.lines = list(n.rows)
             if n.asked:
-                mark, colour = ("●" if n.busy else "❯"), n.colour
                 lines = wrap(n.asked, want[n.level] - 6, 3)
-                n.lines[:0] = [Row([(f"{mark} " if not i else "  ", colour, True), (t, None, True)]) for i, t in enumerate(lines)]
+                n.lines[1:1] = [Row([(f"{PROMPT} " if not i else "  ", MUTED, False), (t, None, False)]) for i, t in enumerate(lines)]
 
     def _place(self, n: Node, top: int) -> None:
         n.top, at = top, top
@@ -510,7 +520,6 @@ class Picture:
                 y = self._stay(n, round(n.at), round(self.y))
                 self.boxes[n.id] = (layout.xs[n.level] - ox, y - oy, layout.widths[n.level], n.h)
             self._rules(layout, ox)
-            self._talks(layout)
             way: set[str] = set()           # from the root to the chosen box
             at = layout.nodes.get(chosen or "")
             while at:
@@ -565,17 +574,6 @@ class Picture:
             self.put(0, 0, "‹", _style(AMBER, None, True), 0)
         if round(self.x) + self.w < layout.w:
             self.put(self.w - 1, 0, "›", _style(AMBER, None, True), 0)
-
-    def _talks(self, layout: Layout) -> None:
-        """A dotted line from one swarm of a conversation to the next."""
-        last: dict[str, Node] = {}
-        for n in layout.root.kids if layout.root else []:
-            if n.chat and (before := last.get(n.chat)):
-                (x, y, _, h), (_, to, _, _) = self.boxes[before.id], self.boxes[n.id]
-                for row in range(y + h, to):
-                    self.put(x + 3, row, "┆", _style(SAND, None, True))
-            if n.chat:
-                last[n.chat] = n
 
     def _branch(self, n: Node, way: set[str], tick: int) -> None:
         x, y, w, h = self.boxes[n.id]
@@ -644,8 +642,9 @@ class Picture:
                 words, colour, _ = self.arrived[n.id]
                 self.put(x + 2, y + h - 1, f" {clip('◆ ' + words, w - 6)} ", _style(_bright(colour), None, True))
             elif n.below:
-                words = f" {clip('✓ ' + n.below, w - 6)} "
-                self.put(x + w - 2 - cell_len(words), y + h - 1, words, _style(TEAL, None, True))
+                result = n.kind == "agent"
+                words = f" {clip(('✓ ' if result else '') + n.below, w - 6)} "
+                self.put(x + w - 2 - cell_len(words), y + h - 1, words, _style(TEAL if result else MUTED, None, result))
 
     def _line(self, x: int, y: int, room: int, r: Row, bg: str | None, spinner: str) -> None:
         right = clip(r.right, room // 2)

@@ -18,11 +18,17 @@ provider (tests/test_agents.py):
   (input INCLUDES cached) but no model name, so the caller passes `model` to the parser.
   Codex has no turn limit: `max_turns` only applies to claude; `timeout_s` bounds both.
 * Both read stdin: run them with stdin closed (`</dev/null`), or codex waits for EOF.
+* A conversation that lasts (`Talk`): claude keeps it in `~/.claude/projects/<folder>/<id>.jsonl` and goes on with
+  `--resume <id>`; codex keeps it in `$CODEX_HOME/sessions/<date>/rollout-*<id>.jsonl` and goes on with
+  `codex exec resume … <id>`. These files are all they need, also in a new container. Both then count the tokens of
+  the whole conversation, so `parse_cli_output` subtracts those that were there `before`.
 """
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
+from uuid import uuid4
 
 from swarm.money import Usage
 
@@ -35,7 +41,7 @@ CODEX_HOME = f"{HOME}/.codex"   # must not be under /tmp (codex refuses to set u
 OUTPUT_PATHS = {"claude": "/work/cli-output.json", "codex": "/work/cli-output.jsonl"}
 LOGIN_DIR = "/login"            # a subscription's login volume (swarm.logins)
 LEASE_ENV = "SWARM_LEASE_TOKEN"
-SUMMARY_LIMIT = 4096
+SUMMARY_LIMIT = 48 * 1024
 MAX_PROMPT_BYTES = 100_000       # one argv entry is capped at 128 KiB by Linux (MAX_ARG_STRLEN)
 # api mode: Claude Code's max_tokens per request (CLAUDE_CODE_MAX_OUTPUT_TOKENS). The gateway
 # reserves max_tokens at worst case against the session's hold, and newer models default to 128k
@@ -44,6 +50,9 @@ MAX_PROMPT_BYTES = 100_000       # one argv entry is capped at 128 KiB by Linux 
 CLAUDE_MAX_OUTPUT_TOKENS = 32_000
 MIN_COMPACT_WINDOW = 16_384
 KILL_GRACE_S = 30                # `timeout` sends SIGTERM, then SIGKILL this much later
+TALK_DIR = "/work/session"       # where the CLI keeps a conversation that lasts (swarm.session saves it)
+INBOX = "/work/inbox"            # what is said to it while it works
+TALK_SCRIPT = "/work/talk.py"    # swarm.talk_script
 
 QUIET_ENV = {  # no autoupdate, telemetry, error reporting or other nonessential traffic
     "DISABLE_AUTOUPDATER": "1",
@@ -54,39 +63,58 @@ QUIET_ENV = {  # no autoupdate, telemetry, error reporting or other nonessential
 
 
 @dataclass(frozen=True)
+class Talk:
+    """A conversation that is kept, so that the agent can go on with it. `session`: the CLI's id of one it had before."""
+    session: str = ""
+
+
+@dataclass(frozen=True)
 class AgentRun:
     argv: list[str]                 # command run inside the container (cwd /work/repo, stdin closed)
     env: dict[str, str]
     files: dict[str, bytes]         # absolute in-container path -> content (config files)
     output_path: str                # where the CLI's JSON output is written (stdout redirect target)
     links: dict[str, str] = field(default_factory=dict)   # symlinks to create: path under HOME -> target
+    agent: str = ""
+    model: str = ""
+    session: str = ""               # the CLI's id of the conversation, if it is known already
+    talks: bool = False             # it was run with a Talk: it takes messages while it works
 
 
 @dataclass(frozen=True)
 class CliResult:
     ok: bool
     usage_by_model: dict[str, Usage]   # for shadow usage in owner_subscription mode
-    summary: str                       # final assistant message, truncated to 4 KiB
+    summary: str                       # final assistant message, truncated to SUMMARY_LIMIT
+    session: str = ""                  # the CLI's id of the conversation
+    total_by_model: dict[str, Usage] = field(default_factory=dict)     # of the whole conversation
 
 
 def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_url: str | None,
               lease_token: str | None, owner_token: str | None, timeout_s: int, max_turns: int,
               max_output_tokens: int = CLAUDE_MAX_OUTPUT_TOKENS, login: bool = False,
-              context_window: int | None = None) -> AgentRun:
+              context_window: int | None = None, talk: Talk | None = None) -> AgentRun:
     """`max_output_tokens`: per request, claude in api mode only (the gateway limits codex).
     `login`: owner_subscription through the login volume at LOGIN_DIR instead of `owner_token`; the
     CLI reads and refreshes its login there, while its config and history stay in the container.
-    `context_window`: for models codex does not know (api mode)."""
+    `context_window`: for models codex does not know (api mode).
+    `talk`: keep the conversation, and go on with the one it names."""
     _check_args(agent, auth_mode, prompt, model, gateway_url, lease_token, owner_token, timeout_s, max_turns, login)
     api = auth_mode == "api"
     base = gateway_url.rstrip("/") if api else ""
     env = {"HOME": HOME, **QUIET_ENV}
     files: dict[str, bytes] = {}
     links: dict[str, str] = {}
+    session, resume = talk.session if talk else "", ()
     if agent == "claude":
         cli = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--thinking-display", "omitted",
                "--include-partial-messages",         # only they count the output of an answer (swarm.vitals)
-               "--model", model, "--max-turns", str(max_turns), "--dangerously-skip-permissions", "--", prompt]
+               "--model", model, "--max-turns", str(max_turns), "--dangerously-skip-permissions"]
+        if talk:
+            resume = (*cli, "--resume", "{session}", "--", "{message}")
+            links[f"{HOME}/.claude/projects"] = TALK_DIR
+            cli += ["--resume", session] if session else ["--session-id", session := str(uuid4())]
+        cli += ["--", prompt]
         # With stream-json it would also ask for updates about the thinking: a beta the gateway refuses, and unused.
         env["CLAUDE_CODE_THINKING_DISPLAY_UPDATES"] = "0"
         if api:
@@ -97,8 +125,11 @@ def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_ur
         else:
             env["CLAUDE_CODE_OAUTH_TOKEN"] = owner_token
     else:
-        cli = ["codex", "exec", "--json", "--strict-config", "--skip-git-repo-check",
-               "--dangerously-bypass-approvals-and-sandbox", "-m", model, "--", prompt]
+        options = ["--json", "--strict-config", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "-m", model]
+        cli = ["codex", "exec", *(["resume"] if session else []), *options, *([session] if session else []), "--", prompt]
+        if talk:
+            resume = ("codex", "exec", "resume", *options, "{session}", "--", "{message}")
+            links[f"{CODEX_HOME}/sessions"] = TALK_DIR
         env["CODEX_HOME"] = CODEX_HOME
         files[f"{CODEX_HOME}/config.toml"] = _codex_config(model, base if api else None, context_window).encode()
         if api:
@@ -107,8 +138,12 @@ def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_ur
             links[f"{CODEX_HOME}/auth.json"] = f"{LOGIN_DIR}/auth.json"
         else:
             files[f"{CODEX_HOME}/auth.json"] = owner_token.encode()
+    if talk:
+        plan = {"inbox": INBOX, "output": OUTPUT_PATHS[agent], "session": session, "resume": resume}
+        cli = ["python3", "-I", TALK_SCRIPT, json.dumps(plan), *cli]
     argv = ["timeout", f"--kill-after={KILL_GRACE_S}", str(timeout_s), *cli]
-    return AgentRun(argv=argv, env=env, files=files, output_path=OUTPUT_PATHS[agent], links=links)
+    return AgentRun(argv=argv, env=env, files=files, output_path=OUTPUT_PATHS[agent], links=links, agent=agent, model=model,
+                    session=session, talks=talk is not None)
 
 
 def _check_args(agent, auth_mode, prompt, model, gateway_url, lease_token, owner_token, timeout_s, max_turns,
@@ -194,17 +229,39 @@ def _codex_config(model: str, gateway_base: str | None, context_window: int | No
 # --- output parsing --------------------------------------------------------------------------
 
 
-def parse_cli_output(agent: str, raw: bytes, *, model: str = "") -> CliResult:
+def parse_cli_output(agent: str, raw: bytes, *, model: str = "", before: dict[str, Usage] | None = None) -> CliResult:
     """Read a CLI's stdout. Never raises on bad output (returns ok=False).
 
     `model` names the codex usage (codex events carry no model name); ignored for claude.
+    `before`: this is a conversation that lasts (`Talk`), and what it had used before; it can be empty.
     """
     if agent not in AGENTS:
         raise ValueError(f"unknown agent {agent!r}")
     text = raw.decode("utf-8", errors="replace")
-    if agent == "claude":
-        return _parse_claude(text)
-    return _parse_codex(text, model or "unknown")
+    found = _parse_claude(text) if agent == "claude" else _parse_codex(text, model or "unknown", lasting=before is not None)
+    if before is None:
+        return found
+    total = found.usage_by_model
+    now = {m: used for m, u in total.items() if any(vars(used := since(u, before.get(m))).values())}
+    return replace(found, usage_by_model=now, total_by_model=before | total, session=_session_of(text))
+
+
+def since(total: Usage, before: Usage | None) -> Usage:
+    """What was used after `before`. A total that became smaller is one that started again."""
+    if before is None or any(getattr(total, k) < v for k, v in vars(before).items()):
+        return total
+    return Usage(**{k: getattr(total, k) - v for k, v in vars(before).items()})
+
+
+def _session_of(text: str) -> str:
+    for o in _json_lines(text):
+        found = o.get("thread_id") if o.get("type") == "thread.started" else o.get("session_id")
+        if isinstance(found, str) and _SESSION.fullmatch(found):
+            return found
+    return ""
+
+
+_SESSION = re.compile(r"[0-9a-fA-F][0-9a-fA-F-]{7,63}")
 
 
 def _json_lines(text: str):
@@ -264,7 +321,8 @@ def _parse_claude(text: str) -> CliResult:
     return CliResult(ok=ok, usage_by_model=usage, summary=_truncate(summary))
 
 
-def _parse_codex(text: str, model: str) -> CliResult:
+def _parse_codex(text: str, model: str, lasting: bool = False) -> CliResult:
+    """`lasting`: each run reports the tokens of the whole conversation, so the last one says it all."""
     totals = [0, 0, 0, 0]   # input (excl. cached), output, cache read, cache write
     completed = failed = False
     message, error = "", ""
@@ -274,12 +332,17 @@ def _parse_codex(text: str, model: str) -> CliResult:
         seen = seen or isinstance(kind, str)
         if kind == "turn.completed":
             completed, failed = True, False
+            if lasting:
+                totals = [0, 0, 0, 0]
             u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
             cached = _int(u.get("cached_input_tokens"))
             totals[0] += max(_int(u.get("input_tokens")) - cached, 0)
             totals[1] += _int(u.get("output_tokens"))
             totals[2] += cached
             totals[3] += _int(u.get("cache_write_input_tokens"))
+        elif kind == "thread.started" and lasting:       # it goes on after a message
+            completed = failed = False
+            error = ""
         elif kind == "turn.failed":
             failed = True
             err = ev.get("error")

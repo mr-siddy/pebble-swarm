@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { api, ApiError, type Ask, type Chat, type ChatBrief, type JobDetail, type Source } from '../data/api';
-import { conversation, workingNow, type Entry } from '../data/chat';
+import { api, ApiError, type Ask, type Chat, type ChatBrief, type ChatMessage, type JobDetail, type Source } from '../data/api';
+import { conversation, fate, lastJob, noticed, onItsWay, workingNow, type Entry } from '../data/chat';
 import { liveSwarm, STRATEGY } from '../data/live';
 import { agentOf, artifactOf, whoName, type Artifact, type SwarmModel } from '../data/model';
 import { OpenPatch, Outputs, PatchRow, Said } from '../mine/Outputs';
@@ -12,8 +12,9 @@ import { Glyph } from './parts';
 import { showPatch } from './PatchDialog';
 
 /*
- * Give the swarm a task in your own words, and read what its agents say. A chat works on one
- * private copy of a project; every message starts a swarm that begins from the last result.
+ * Talk to a project's swarm in your own words, and read what its agents say. A project has one
+ * swarm, which works on a private copy of it. A message goes to its orchestrator, or to the agent
+ * you choose; one that comes while they work waits, or reaches the agent at once.
  */
 export function ChatView({ id }: { id: string | null }) {
   const status = useSession((s) => s.status);
@@ -35,14 +36,14 @@ export function ChatView({ id }: { id: string | null }) {
     );
   return (
     <div className={'chat' + (id ? ' inside' : '')}>
-      <nav className="chat-list" aria-label="Your chats">
-        <a className="go ghost" href="#chat" aria-current={id ? undefined : 'page'}>New chat</a>
+      <nav className="chat-list" aria-label="Your projects">
+        <a className="go ghost" href="#chat" aria-current={id ? undefined : 'page'}>Another project</a>
         <ul>
           {(chats ?? []).map((c) => (
             <li key={c.id}>
               <a href={'#chat-' + c.id} aria-current={c.id === id ? 'page' : undefined}>
-                <b>{c.title}</b>
-                <small>{c.working && <i className="dot live" aria-hidden="true" />}{c.working ? 'Working' : c.folder ? c.folder.split('/').at(-1) : 'New project'}</small>
+                <b>{c.name}</b>
+                <small>{c.working && <i className="dot live" aria-hidden="true" />}{c.working ? 'Working' : `${c.messages} ${c.messages === 1 ? 'message' : 'messages'}`}</small>
               </a>
             </li>
           ))}
@@ -68,7 +69,7 @@ function Start() {
       <div className="chat-scroll">
         <div className="chat-hello">
           <h1>What should the swarm do?</h1>
-          <p>Describe a task, or ask about a project. Agents work on it and hand in files here.</p>
+          <p>Describe a task, or ask about a project. An orchestrator reads it and gives the work to agents, who hand in files here.</p>
           <ul>{IDEAS.map(([x, mine]) => <li key={x}><button onClick={() => { changed(setText)(x); setCopy(mine); }}>{x}</button></li>)}</ul>
         </div>
       </div>
@@ -81,7 +82,7 @@ function Start() {
           <label><input type="radio" name="from" checked={!copy} onChange={() => changed(setCopy)(false)} />A new, empty project</label>
           <label><input type="radio" name="from" checked={copy} onChange={() => changed(setCopy)(true)} />A copy of my folder</label>
           {copy && <input className="mono" autoFocus aria-label="Full path of the folder" placeholder="~/code/my-project" spellCheck={false} value={folder} onChange={(e) => changed(setFolder)(e.target.value)} />}
-          {copy && <small>Your folder is only read, never changed. Files git ignores and files that look like secrets are left out; everything else can be read by the agents and the model provider.</small>}
+          {copy && <small>Your folder is only read, never changed. Files git ignores and files that look like secrets are left out; everything else can be read by the agents and the model provider. If the folder has a swarm already, your message goes to that one.</small>}
         </div>
       </Composer>
     </section>
@@ -93,17 +94,35 @@ function Thread({ id }: { id: string }) {
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState('');
   const status = useSession((s) => s.status);
+  const [to, setTo] = useState<string | null>(null);
+  const seen = useRef('');
   const load = () => api.chat(id).then((c) => {
-    setChat(c);
+    const now = JSON.stringify(c);
+    if (now !== seen.current) setChat(c);
+    seen.current = now;
     setError(null);
-    // the swarm of the last message is the one on screen everywhere: it is kept current while it runs
-    const last = c.messages.at(-1)!.job_id;
-    if (useSession.getState().jobId !== last) void openJob(last);
+    // the latest work is what is on screen everywhere: it is kept current while it runs
+    const last = lastJob(c);
+    if (last && useSession.getState().jobId !== last) void openJob(last);
+    return c;
   }, (e: Error) => (e instanceof ApiError && e.status === 404 ? setError('This chat does not exist.') : e instanceof ApiError && e.status === 401 ? fail(e) : setError(e.message)));
-  useEffect(() => { if (status === 'live') void load(); }, [id, status]);
+  // read again and again: a message that waits starts by itself, and one may come from the terminal
+  useEffect(() => {
+    if (status !== 'live') return;
+    let over = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = async () => {
+      const c = document.hidden ? undefined : await load();
+      if (!over) timer = setTimeout(read, c && onItsWay(c) ? 1000 : 3000);
+    };
+    void read();
+    return () => { over = true; clearTimeout(timer); };
+  }, [id, status]);
 
-  const last = chat?.messages.at(-1)?.job_id;
-  const busy = useSession((s) => s.detail?.job_id !== last || s.detail?.state !== 'closed');
+  const last = chat ? lastJob(chat) : null;
+  const busy = useSession((s) => last !== null && (s.detail?.job_id !== last || s.detail?.state !== 'closed'));
+  const workers = chat?.agents.filter((a) => a.kind === 'worker') ?? [];
+  const agent = workers.find((a) => a.id === to);
   const scroll = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   // stay at the newest message, unless the reader has scrolled up
@@ -121,26 +140,56 @@ function Thread({ id }: { id: string }) {
   return (
     <section className="chat-main">
       <header className="chat-head">
-        <a className="chat-back" href="#chat">‹ Chats</a>
-        <h1>{chat?.title}</h1>
+        <a className="chat-back" href="#chat">‹ Projects</a>
+        <h1>{chat?.name}</h1>
         {chat && <small>{chat.folder ? <>Copy of <span className="mono">{chat.folder}</span>{chat.left_out > 0 && `, without ${chat.left_out} ${chat.left_out === 1 ? 'file that looks' : 'files that look'} like secrets`}{chat.too_large > 0 && `, without ${chat.too_large} large ${chat.too_large === 1 ? 'file' : 'files'} git does not track`}</> : 'New project'}</small>}
+        {chat && !busy && chat.agents.length > 0 && <StartAnew id={chat.id} done={load} />}
       </header>
       <div className="chat-scroll" ref={scroll}>
         <div className="chat-turns" ref={inner}>
           {error && <p className="note" role="alert">{error}</p>}
-          {chat?.messages.map((x) => <Turn key={x.job_id} job={x.job_id} text={x.text} at={x.at} last={x.job_id === last} />)}
+          {chat?.messages.map((x, i) => (
+            <Fragment key={x.id}>
+              {x.position > chat.fresh_from && (chat.messages[i - 1]?.position ?? Infinity) <= chat.fresh_from && <p className="chat-anew">You started anew here</p>}
+              {x.job_id ? <Turn x={x} job={x.job_id} last={x.job_id === last} /> : <Untold x={x} back={() => api.takeBack(chat.id, x.id).then(load, load)} />}
+            </Fragment>
+          ))}
         </div>
       </div>
-      {chat && <Composer text={text} setText={setText} busy={busy} followUp send={async (ask) => {
-        await api.sendMessage(id, ask);
-        setText('');
-        await load();
-      }} />}
+      {chat && <Composer text={text} setText={setText} to={agent?.id ?? null}
+        hint={agent ? (agent.working ? `Tell ${agent.name} something while it works` : `Write to ${agent.name}`) : busy ? 'Write the next message. It waits until this work is done' : 'Ask for a change, or something new'}
+        send={async (ask) => {
+          await api.sendMessage(id, ask);
+          setText('');
+          await load();
+        }}>
+        {workers.length > 0 && <label className="chat-to">To
+          <select value={agent?.id ?? ''} onChange={(e) => setTo(e.target.value || null)}>
+            <option value="">the orchestrator</option>
+            {workers.map((a) => <option key={a.id} value={a.id}>{a.name}{a.working ? ', working now' : ''}</option>)}
+          </select>
+        </label>}
+      </Composer>}
     </section>
   );
 }
 
-/** Finished swarms do not change, so each is read once. */
+/** Asks once more in place: what the agents remember is gone after it. */
+function StartAnew({ id, done }: { id: string; done: () => void }) {
+  const [asking, setAsking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!asking) return <button className="ag plain" onClick={() => setAsking(true)}>Start anew</button>;
+  return (
+    <span className="confirm">
+      New agents, who know nothing of what was said? The project stays as it is.
+      <button className="ag plain" onClick={() => api.startAnew(id).then(() => { setAsking(false); done(); }, (e: Error) => setError(e.message))}>Start anew</button>
+      <button className="ag plain" onClick={() => { setAsking(false); setError(null); }}>Go on with these</button>
+      {error && <small role="alert">{error}</small>}
+    </span>
+  );
+}
+
+/** Finished work does not change, so each is read once. */
 const done = new Map<string, JobDetail>();
 function useDetail(job: string, last: boolean): JobDetail | null {
   const current = useSession((s) => (s.detail?.job_id === job ? s.detail : null));
@@ -152,17 +201,37 @@ function useDetail(job: string, last: boolean): JobDetail | null {
       setRead(d);
     }, () => undefined);
   }, [job, last]);
+  // keep it when the next message takes its place as the current one
+  useEffect(() => {
+    if (!current) return;
+    if (current.state === 'closed') done.set(job, current);
+    setRead(current);
+  }, [current]);
   return current ?? read;
 }
 
 const hour = (iso: string) => new Date(iso).toLocaleTimeString([], { timeStyle: 'short' });
 
-function Turn({ job, text, at, last }: { job: string; text: string; at: string; last: boolean }) {
+const You = ({ x }: { x: ChatMessage }) => <div className="you"><p>{x.text}</p><small>{x.to_name && `to ${x.to_name}, `}{hour(x.at)}</small></div>;
+
+/** A message that started no work of its own: it waits, or an agent was told while it worked. */
+function Untold({ x, back }: { x: ChatMessage; back: () => void }) {
+  const f = fate(x);
+  return (
+    <article className="turn">
+      <You x={x} />
+      {f && <p className={'you-fate' + (f.tone ? ' t-' + f.tone : '')} role="status">{f.text}{x.state === 'waiting' && <> <button className="linkbtn" onClick={back}>Take it back</button></>}</p>}
+    </article>
+  );
+}
+
+function Turn({ x, job, last }: { x: ChatMessage; job: string; last: boolean }) {
   const d = useDetail(job, last);
   const m = useMemo(() => d && liveSwarm(d), [d]);
   return (
     <article className="turn">
-      <div className="you"><p>{text}</p><small>{hour(at)}</small></div>
+      <You x={x} />
+      {noticed(x).map((s) => <p key={s} className="talk-line">{s}</p>)}
       {m ? <ShowSwarm.Provider value={{ m, msg: m.messages.length - 1 }}><Answer m={m} job={job} /></ShowSwarm.Provider> : <p className="c-sub" role="status">Reading what the agents did…</p>}
     </article>
   );
@@ -220,25 +289,29 @@ function Bubble({ e }: { e: Extract<Entry, { k: 'said' }> }) {
   );
 }
 
-const HOW = 'swarm.chat';
+const HOW = 'swarm.how', BEFORE = 'swarm.chat';   // the older one is from when there was no orchestrator
 const CAP = 5;   // USD a message may spend, as in swarm.chats
 const paid = (s: Source) => s.kind === 'api' || !!s.input_micros_per_mtok || !!s.output_micros_per_mtok;
 interface How { strategy: string; agents: number; off: string[]; cap: number }
 const kept = (): How => {
   try {
-    const h = JSON.parse(localStorage.getItem(HOW) ?? '') as How;
+    const now = localStorage.getItem(HOW);
+    const h = JSON.parse(now ?? localStorage.getItem(BEFORE) ?? '') as How;
+    if (!now) h.strategy = 'orchestrated';
     if (STRATEGY[h.strategy] && h.agents >= 1 && Array.isArray(h.off)) return { ...h, cap: h.cap > 0 ? h.cap : CAP };
   } catch { /* nothing kept yet */ }
-  return { strategy: 'adaptive_swarm', agents: 4, off: [], cap: CAP };
+  return { strategy: 'orchestrated', agents: 4, off: [], cap: CAP };
 };
 
-function Composer({ text, setText, send, busy, followUp, children }: { text: string; setText: (s: string) => void; send: (ask: Ask) => Promise<void>; busy?: boolean; followUp?: boolean; children?: ReactNode }) {
+function Composer({ text, setText, send, to = null, hint = 'Describe the task', children }: { text: string; setText: (s: string) => void; send: (ask: Ask) => Promise<void>; to?: string | null; hint?: string; children?: ReactNode }) {
   const [sources, setSources] = useState<Source[] | null>(null);
   const [how, setHow] = useState(kept);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const online = useSession((s) => s.status === 'live');
   const box = useRef<HTMLTextAreaElement>(null);
+  // one id per intended message: sending again after a lost answer is the same one
+  const mid = useRef({ of: '', id: '' });
   useEffect(() => { if (online) api.sources().then(setSources, () => undefined); }, [online]);
   useEffect(() => {
     const el = box.current!;
@@ -252,13 +325,17 @@ function Composer({ text, setText, send, busy, followUp, children }: { text: str
     localStorage.setItem(HOW, JSON.stringify(next));
   };
   const used = (sources ?? []).filter((s) => !how.off.includes(s.name));
-  const can = online && !busy && !sending && text.trim() !== '' && used.length > 0;
+  const lead = how.strategy === 'orchestrated';
+  const can = online && !sending && text.trim() !== '' && used.length > 0;
   const submit = async () => {
     if (!can) return;
     setSending(true);
     setError(null);
+    const of = JSON.stringify([to, text]);
+    if (mid.current.of !== of) mid.current = { of, id: crypto.randomUUID() };
     try {
-      await send({ text, strategy: how.strategy, sources: used.map((s) => s.name), max_sessions: how.agents, cap_usd: how.cap });
+      await send({ text, to, message_id: mid.current.id, strategy: how.strategy, sources: used.map((s) => s.name), ...(lead ? {} : { max_sessions: how.agents }), cap_usd: how.cap });
+      mid.current = { of: '', id: '' };
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -277,18 +354,18 @@ function Composer({ text, setText, send, busy, followUp, children }: { text: str
       {children}
       <div className="composer-box">
         <textarea ref={box} rows={1} value={text} aria-label="Your message" autoFocus onChange={(e) => setText(e.target.value)} onKeyDown={key}
-          placeholder={busy ? 'You can write the next message when this one is finished' : followUp ? 'Ask for a change, or something new' : 'Describe the task'} />
+          placeholder={hint} />
         <button className="go" disabled={!can}>{sending ? 'Sending…' : 'Send'}</button>
       </div>
       <details className="composer-how">
-        <summary>{STRATEGY[how.strategy].name}, up to {how.agents} {how.agents === 1 ? 'agent' : 'agents'}{used.length > 0 && `, on ${used.map((s) => s.name).join(' and ')}`}{used.some(paid) && `. This message may cost up to $${how.cap}`}</summary>
+        <summary>{STRATEGY[how.strategy].name}{!lead && `, up to ${how.agents} ${how.agents === 1 ? 'agent' : 'agents'}`}{used.length > 0 && `, on ${used.map((s) => s.name).join(' and ')}`}{used.some(paid) && `. This message may cost up to $${how.cap}`}</summary>
         <div>
           <label>How they work
             <select value={how.strategy} onChange={(e) => change({ strategy: e.target.value })}>{Object.entries(STRATEGY).map(([k, s]) => <option key={k} value={k}>{s.name}</option>)}</select>
           </label>
-          <label>Most agents
+          {!lead && <label>Most agents
             <input type="number" min={how.strategy === 'restarted_solo' ? 1 : 2} max={20} value={how.agents} onChange={(e) => change({ agents: Math.max(1, Math.min(20, Number(e.target.value) || 1)) })} />
-          </label>
+          </label>}
           {used.some(paid) && <label>Most it may cost, USD
             <input type="number" min={1} max={50} value={how.cap} onChange={(e) => change({ cap: Math.max(1, Math.min(50, Number(e.target.value) || 1)) })} />
           </label>}

@@ -90,7 +90,7 @@ def test_every_kind_of_agent_works_and_another_one_checks(swarmd, fake_stack, tm
     # who told whom what
     who = {a["id"]: "a", b["id"]: "b", check["id"]: "check", None: "swarm", "you": "you"}
     said = [(m["kind"], who[m["from"]], who[m["to"]]) for m in d["messages"]]
-    assert said[:2] == [("task", "swarm", "a"), ("task", "swarm", "b")] and said[-1] == ("result", "swarm", "you")
+    assert said[:3] == [("ask", "you", "swarm"), ("task", "swarm", "a"), ("task", "swarm", "b")] and said[-1] == ("result", "swarm", "you")
     assert ("done", "a", "swarm") in said and ("check", "swarm", "a") in said
     task = next(m for m in d["messages"] if m["to"] == check["id"] and m["kind"] == "task")
     assert task["of"][0] == a["id"] and task["text"].startswith("check this result and finish it, with Flint's changes")

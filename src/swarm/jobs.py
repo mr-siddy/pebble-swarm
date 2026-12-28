@@ -11,7 +11,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from swarm import ledger, outbox
-from swarm.strategies import STRATEGIES
+from swarm.strategies import ALL
 
 AGENTS = ("claude", "codex")
 AUTH_MODES = ("api", "owner_subscription")
@@ -63,8 +63,8 @@ class JobSpec:
             raise InvalidJob(f"agent must be one of {AGENTS}")
         if self.auth_mode not in AUTH_MODES + mixed:
             raise InvalidJob(f"auth_mode must be one of {AUTH_MODES}")
-        if self.strategy not in STRATEGIES:
-            raise InvalidJob(f"strategy must be one of {STRATEGIES}")
+        if self.strategy not in ALL:
+            raise InvalidJob(f"strategy must be one of {ALL}")
         if self.cap_micros <= 0:
             raise InvalidJob("cap must be positive")
         if not 0 < self.grading_reserve_micros < self.cap_micros:
@@ -131,13 +131,14 @@ def add_task(
     lane: int = 0,
     wave: int = 0,
     source: str | None = None,
+    agent_id: UUID | None = None,
 ) -> UUID:
     if kind not in TASK_KINDS:
         raise ValueError(f"task kind must be one of {TASK_KINDS}")
     return conn.execute(
-        "INSERT INTO tasks (job_id, kind, parent_digest, desired_capability, role, lane, wave, source) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
-        (job_id, kind, parent_digest, desired_capability, role, lane, wave, source),
+        "INSERT INTO tasks (job_id, kind, parent_digest, desired_capability, role, lane, wave, source, agent_id) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (job_id, kind, parent_digest, desired_capability, role, lane, wave, source, agent_id),
     ).fetchone()["id"]
 
 

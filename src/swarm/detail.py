@@ -19,10 +19,10 @@ from uuid import UUID
 
 import psycopg
 
-from swarm import activity, bill, gate, names, vitals
+from swarm import activity, bill, chats, gate, names, orchestrator, sources, vitals
 from swarm.grader import repo_path
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
-from swarm.tasks import Task
+from swarm.tasks import Task, TaskError, load_task
 
 LIST_LIMIT = 200
 WORLD_LIMIT = 500
@@ -56,8 +56,9 @@ def list_jobs(conn: psycopg.Connection, tenant: str, limit: int = LIST_LIMIT) ->
                 WHERE e.job_id = j.id AND e.stage = 'final' ORDER BY e.id DESC LIMIT 1) AS graded,
                (SELECT (e.metrics->'visible'->>'tested')::boolean FROM evidence e
                 WHERE e.job_id = j.id AND e.stage = 'final' ORDER BY e.id DESC LIMIT 1) AS tested,
-               EXISTS (SELECT 1 FROM chat_messages m WHERE m.job_id = j.id) AS typed
-        FROM jobs j WHERE j.tenant = %s ORDER BY j.created_at DESC, j.id LIMIT %s
+               m.chat_id, c.title, c.folder
+        FROM jobs j LEFT JOIN chat_messages m ON m.job_id = j.id LEFT JOIN chats c ON c.id = m.chat_id
+        WHERE j.tenant = %s ORDER BY j.created_at DESC, j.id LIMIT %s
         """, (tenant, limit)).fetchall()
     return [{"job_id": str(r["id"]), "name": job_name(r["task_path"]), "state": r["state"],
              "outcome": r["outcome"], "reason": r["outcome_reason"], "strategy": r["strategy"],
@@ -66,18 +67,22 @@ def list_jobs(conn: psycopg.Connection, tenant: str, limit: int = LIST_LIMIT) ->
              "cancel_requested": r["cancel_requested_at"] is not None,
              "sessions": r["sessions"], "running_sessions": r["running"],
              "checked": r["checked"], "passed": r["passed"], "graded": r["graded"],
-             "typed": r["typed"], "tested": r["tested"]} for r in rows]
+             "typed": r["chat_id"] is not None, "tested": r["tested"], "chat_id": str(r["chat_id"]) if r["chat_id"] else None,
+             "project": chats.name_of(r) if r["chat_id"] else None} for r in rows]
 
 
 def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
-    """The newest swarms, oldest first, each with its agents: what the graph is drawn from. Only
-    states, times and links; no prompt, summary, patch or grade detail. Call it in a REPEATABLE
-    READ transaction."""
-    total = conn.execute("SELECT count(*) AS n FROM jobs WHERE tenant = %s", (tenant,)).fetchone()["n"]
+    """The newest swarms, oldest first, each with its agents: what the lists and the graph are drawn from. A project is
+    one swarm, whose rounds are jobs; a job that belongs to no project is one, too, with itself as its only round. Only
+    states, times, links and the first words of a message; no summary, patch or grade detail. Call it in a REPEATABLE READ
+    transaction."""
+    total = conn.execute("SELECT (SELECT count(*) FROM jobs j WHERE j.tenant = %(t)s AND NOT EXISTS (SELECT 1 FROM chat_messages m WHERE m.job_id = j.id)) "
+                         "+ (SELECT count(DISTINCT m.chat_id) FROM jobs j JOIN chat_messages m ON m.job_id = j.id WHERE j.tenant = %(t)s) AS n",
+                         {"t": tenant}).fetchone()["n"]
     rows = conn.execute(
         """
         SELECT j.id, j.task_path, j.state, j.outcome, j.outcome_reason, j.strategy, j.created_at,
-               j.cancel_requested_at, m.chat_id, x.name AS experiment,
+               j.cancel_requested_at, m.chat_id, m.text, m.to_agent, c.title, c.folder, x.name AS experiment,
                COALESCE((SELECT sum(amount_micros) FROM ledger l
                          WHERE l.job_id = j.id AND l.entry_type = 'charge'), 0) AS spent,
                (SELECT (e.metrics->'visible'->>'tested')::boolean FROM evidence e
@@ -86,6 +91,7 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
                 WHERE o.payload->>'job_id' = j.id::text AND o.topic = 'job.closed') AS closed_at
         FROM jobs j
         LEFT JOIN chat_messages m ON m.job_id = j.id
+        LEFT JOIN chats c ON c.id = m.chat_id
         LEFT JOIN experiment_tries t ON t.job_id = j.id
         LEFT JOIN experiment_runs r ON r.id = t.run_id
         LEFT JOIN experiments x ON x.id = r.experiment_id
@@ -94,33 +100,123 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
     ids = [r["id"] for r in rows]
     found = conn.execute(
         """
-        SELECT a.id, a.job_id, a.state, a.created_at, t.role, t.source, t.parent_digest,
+        SELECT a.id, a.job_id, a.state, a.created_at, t.role, t.source, t.parent_digest, t.told, t.agent_id, g.kind, g.nth,
+               g.retired_at IS NOT NULL AS retired,
                CASE WHEN a.state = 'succeeded' THEN NULLIF(a.output_digest, '') END AS patch,
                (SELECT e.verdict FROM evidence e WHERE e.job_id = a.job_id AND e.stage = 'screen'
                 AND e.artifact_digest = a.output_digest ORDER BY e.id DESC LIMIT 1) AS verdict,
                (SELECT max(o.created_at) FROM outbox o WHERE o.payload->>'job_id' = a.job_id::text
                 AND o.payload->>'attempt_id' = a.id::text
                 AND o.topic IN ('attempt.succeeded', 'attempt.lost')) AS ended_at
-        FROM attempts a JOIN tasks t ON t.id = a.task_id
+        FROM attempts a JOIN tasks t ON t.id = a.task_id LEFT JOIN agents g ON g.id = t.agent_id
         WHERE a.job_id = ANY(%s) AND t.kind = 'explore' ORDER BY a.created_at, a.id
         """, (ids,)).fetchall()
-    maker: dict[tuple[UUID, str], str] = {}     # who first handed in a patch, in each swarm
+    maker: dict[tuple[UUID, str], str] = {}     # who first handed in a patch, in each round
     for a in sorted((a for a in found if a["patch"]), key=lambda a: a["ended_at"] or now):
-        maker.setdefault((a["job_id"], a["patch"]), str(a["id"]))
-    agents: dict[UUID, list[dict]] = {i: [] for i in ids}
+        maker.setdefault((a["job_id"], a["patch"]), str(a["agent_id"] or a["id"]))
+    turns: dict[UUID, list[dict]] = {i: [] for i in ids}
     for a in found:
-        agents[a["job_id"]].append({
-            "id": str(a["id"]), "name": names.agent_name(len(agents[a["job_id"]])), "role": a["role"], "source": a["source"], "state": a["state"],
-            "started_at": _iso(a["created_at"]), "ended_at": _iso(a["ended_at"]),
-            "patch": a["patch"] is not None, "verdict": a["verdict"] if a["patch"] else None,
-            "built_on": maker.get((a["job_id"], a["parent_digest"]))})
+        turns[a["job_id"]].append(a)
+    swarms: dict[UUID, dict] = {}
+    for r in rows:
+        key = r["chat_id"] or r["id"]
+        one = {"job_id": str(r["id"]), "text": _first_line(r["text"]) if r["text"] else job_name(r["task_path"]), "state": r["state"],
+               "outcome": r["outcome"], "reason": r["outcome_reason"], "strategy": r["strategy"], "created_at": _iso(r["created_at"]),
+               "closed_at": _iso(r["closed_at"]), "tested": r["tested"], "cancel_requested": r["cancel_requested_at"] is not None,
+               "agents": list(dict.fromkeys(str(a["agent_id"] or a["id"]) for a in turns[r["id"]]))}
+        s = swarms.pop(key, None) or {"created_at": one["created_at"], "spent_micros": 0, "rounds": [], "agents": {}}
+        s |= {k: v for k, v in one.items() if k not in ("text", "agents", "created_at")}         # of the latest round
+        s |= {"id": str(key), "name": chats.name_of(r) if r["chat_id"] else job_name(r["task_path"]), "folder": r["folder"],
+              "typed": r["chat_id"] is not None, "chat_id": str(r["chat_id"]) if r["chat_id"] else None, "experiment": r["experiment"],
+              "spent_micros": s["spent_micros"] + int(r["spent"])}
+        s["rounds"].append(one)
+        for a in turns[r["id"]]:
+            aid = str(a["agent_id"] or a["id"])
+            old = s["agents"].get(aid)
+            parts = [maker[a["job_id"], x] for x in (a["told"] or {}).get("joins", []) if (a["job_id"], x) in maker]
+            by = parts[0] if parts else maker.get((a["job_id"], a["parent_digest"]))
+            s["agents"][aid] = {
+                "id": aid, "name": names.agent_name(len(s["agents"])) if a["kind"] is None else names.called(a["kind"], a["nth"]),
+                "role": a["role"], "source": a["source"], "state": a["state"], "retired": bool(a["retired"]),
+                "started_at": old["started_at"] if old else _iso(a["created_at"]), "ended_at": _iso(a["ended_at"]),
+                "worked": (old["worked"] if old else []) + [[_iso(a["created_at"]), _iso(a["ended_at"])]],       # each turn
+                "patch": a["patch"] is not None, "verdict": a["verdict"] if a["patch"] else None,
+                "built_on": by if by != aid else None, "joins": parts,
+                "attempt_id": str(a["id"]), "job_id": str(a["job_id"]), "turns": (old["turns"] if old else 0) + 1}
+        swarms[key] = s                         # the one that was active last comes last
     return {"now": _iso(now), "total": total, "swarms": [
-        {"job_id": str(r["id"]), "name": job_name(r["task_path"]), "state": r["state"], "outcome": r["outcome"],
-         "reason": r["outcome_reason"], "strategy": r["strategy"], "created_at": _iso(r["created_at"]),
-         "closed_at": _iso(r["closed_at"]), "spent_micros": int(r["spent"]),
-         "cancel_requested": r["cancel_requested_at"] is not None, "typed": r["chat_id"] is not None,
-         "tested": r["tested"], "chat_id": str(r["chat_id"]) if r["chat_id"] else None,
-         "experiment": r["experiment"], "agents": agents[r["id"]]} for r in rows]}
+        s | {"agents": sorted(s["agents"].values(), key=lambda a: a["role"] != "route")} for s in swarms.values()]}
+
+
+def _steps(steps: list[dict], role: str) -> list[dict]:
+    """Without the orchestrator's plan, which is not for people; what it said is in its summary."""
+    return steps if role != "route" else [s for s in steps if s["kind"] != "say" or "```swarm" not in s["text"] + s.get("output", "")]
+
+
+def _goal(task_path: str) -> str:
+    try:
+        return clip(load_task(task_path).prompt, GOAL_CHARS)
+    except (TaskError, OSError):
+        return ""
+
+
+def _first_line(text: str) -> str:
+    return clip(next((x.strip() for x in text.splitlines() if x.strip()), ""), 200)
+
+
+TURNS_SHOWN = 12
+
+
+def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) -> dict | None:
+    """One of a project's agents: what a person sees when they open it. Its last turns, oldest first, each with the task,
+    the steps with what commands printed, and its words at the end; and the person's messages to it."""
+    g = conn.execute("SELECT g.*, c.title, c.folder, c.merged_into, c.fresh_from FROM agents g JOIN chats c ON c.id = g.chat_id WHERE g.id = %s AND c.tenant = %s",
+                     (agent_id, tenant)).fetchone()
+    alone = None if g else conn.execute(        # the agent of a job that belongs to no project: it had this one turn
+        "SELECT a.job_id, t.source, j.task_path FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN jobs j ON j.id = a.job_id "
+        "WHERE a.id = %s AND j.tenant = %s AND t.kind = 'explore'", (agent_id, tenant)).fetchone()
+    if g is None and alone is None:
+        return None
+    rows = conn.execute(
+        """
+        SELECT a.id, a.job_id, a.state, a.created_at, a.output_digest, a.result, t.role, t.source, t.told, m.text AS asked, m.to_agent,
+               j.settings, j.auth_mode, j.agent, j.model,
+               (SELECT e.verdict FROM evidence e WHERE e.job_id = a.job_id AND e.stage = 'screen'
+                AND e.artifact_digest = a.output_digest ORDER BY e.id DESC LIMIT 1) AS verdict,
+               (SELECT max(o.created_at) FROM outbox o WHERE o.payload->>'job_id' = a.job_id::text AND o.payload->>'attempt_id' = a.id::text
+                AND o.topic IN ('attempt.succeeded', 'attempt.lost')) AS ended_at,
+               (SELECT o.payload->>'reason' FROM outbox o WHERE o.payload->>'job_id' = a.job_id::text AND o.topic = 'attempt.lost'
+                AND o.payload->>'attempt_id' = a.id::text ORDER BY o.id LIMIT 1) AS lost_reason
+        FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN jobs j ON j.id = a.job_id LEFT JOIN chat_messages m ON m.job_id = a.job_id
+        WHERE t.agent_id = %(a)s OR (%(one)s AND a.id = %(a)s) ORDER BY a.created_at DESC, a.id LIMIT %(n)s
+        """, {"a": agent_id, "one": g is None, "n": TURNS_SHOWN}).fetchall()[::-1]
+    ids = [r["id"] for r in rows]
+    steps, doing = activity.of_attempts(conn, ids, output=True), vitals.of_attempts(conn, ids)
+    turns = []
+    for r in rows:
+        res, told = r["result"] or {}, r["told"] or {}
+        asked = r["role"] == "route" or r["to_agent"] == agent_id and not told.get("brief", "").startswith("repair")   # their words are its task
+        done = r["state"] == "succeeded"
+        turns.append({
+            "id": str(r["id"]), "job_id": str(r["job_id"]), "state": r["state"], "role": r["role"], "source": r["source"],
+            "cli": next((s.agent for s in sources.job_sources(r) if s.name == r["source"]), ""),
+            "started_at": _iso(r["created_at"]), "ended_at": _iso(r["ended_at"]), "ended_by": res.get("ended_by"), "lost_reason": r["lost_reason"],
+            "from": "you" if asked else "orchestrator" if told.get("task") else "swarm",
+            "task": (r["asked"] or "") if asked else told.get("task") or told.get("brief") or (_goal(alone["task_path"]) if alone else ""),
+            "summary": orchestrator.without_plan(res.get("summary") or ""), "error": res.get("error"),
+            "patch_digest": (r["output_digest"] or None) if done else None, "verdict": r["verdict"] if done else None,
+            "vitals": doing.get(r["id"], {}), "steps": _steps(steps.get(r["id"], []), r["role"])})
+    said = conn.execute(f"SELECT m.*, {chats.WAITS} AS waits, 'worker' AS kind, 0 AS nth FROM chat_messages m WHERE m.to_agent = %(a)s "
+                        "OR (m.to_agent IS NULL AND m.chat_id = %(c)s AND m.position > %(p)s) ORDER BY m.position DESC LIMIT 50",
+                        {"a": agent_id, "c": g["chat_id"] if g and g["kind"] == "orchestrator" else None,
+                         "p": g["fresh_from"] if g and g["retired_at"] is None else 0}).fetchall()[::-1]
+    out = {"id": str(agent_id), "now": _iso(now), "working": any(t["state"] == "running" for t in turns), "turns": turns,
+           "messages": [{k: v for k, v in chats.message(m).items() if k not in ("to", "to_name")} for m in said]}
+    if g is None:
+        return out | {"chat_id": None, "project": job_name(alone["task_path"]), "folder": None, "kind": "worker",
+                      "name": names.of_job(conn, alone["job_id"]).get(agent_id, ""), "source": alone["source"], "remembers": False, "can_talk": False}
+    return out | {"chat_id": str(g["merged_into"] or g["chat_id"]), "project": chats.name_of(g), "folder": g["folder"], "kind": g["kind"],
+                  "name": names.called(g["kind"], g["nth"]), "source": g["source"], "remembers": bool(g["session"]), "can_talk": g["retired_at"] is None}
 
 
 def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: ObjectStore,
@@ -163,7 +259,7 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
     for a in conn.execute(
             """
             SELECT a.id, a.state, a.epoch, a.supplier, a.created_at, a.output_digest, a.result,
-                   t.kind, t.role, t.lane, t.wave, t.source, t.parent_digest, t.told,
+                   t.kind, t.role, t.lane, t.wave, t.source, t.parent_digest, t.told, t.agent_id,
                    (SELECT ja.digest FROM job_artifacts ja WHERE ja.producing_attempt_id = a.id
                     AND ja.kind = 'handoff' ORDER BY ja.created_at DESC LIMIT 1) AS handoff_digest
             FROM attempts a JOIN tasks t ON t.id = a.task_id
@@ -181,11 +277,11 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
             "shadow_micros": line.shadow_micros, "calls": calls.get(a["id"], []),
         }
         if a["kind"] == "explore":   # a grade's result holds hidden-test details: never copied
-            out |= {"name": called[a["id"]], "steps": steps.get(a["id"], []),
+            out |= {"name": called[a["id"]], "agent_id": str(a["agent_id"]) if a["agent_id"] else None, "steps": _steps(steps.get(a["id"], []), a["role"]),
                     "vitals": doing.get(a["id"], {}), "told": a["told"] or {},
                     "patch_digest": (a["output_digest"] or None) if a["state"] == "succeeded" else None,
                     "ended_by": res.get("ended_by"), "cli_ok": res.get("cli_ok"),
-                    "summary": res.get("summary") or "", "error": res.get("error"),
+                    "summary": orchestrator.without_plan(res.get("summary") or ""), "error": res.get("error"),
                     "notes": _notes(objects, a["handoff_digest"])}
         attempts.append(out)
 
@@ -194,13 +290,17 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
     evidence = conn.execute("SELECT artifact_digest, stage, verdict, metrics, created_at FROM evidence "
                             "WHERE job_id = %s ORDER BY id", (jid,)).fetchall()
     base = conn.execute("SELECT created_at FROM job_baselines WHERE job_id = %s", (jid,)).fetchone()
-    typed = conn.execute("SELECT chat_id, text FROM chat_messages WHERE job_id = %s", (jid,)).fetchone()
+    typed = conn.execute("SELECT m.chat_id, m.text, m.facts, m.to_agent, c.title, c.folder FROM chat_messages m JOIN chats c ON c.id = m.chat_id "
+                         "WHERE m.job_id = %s", (jid,)).fetchone()
+    told = conn.execute("SELECT m.text, m.told_at, m.attempt_id FROM chat_messages m JOIN attempts a ON a.id = m.attempt_id "
+                        "WHERE a.job_id = %s AND m.told_at IS NOT NULL ORDER BY m.position", (jid,)).fetchall()
     checks = [_evidence(e) for e in evidence]
     return {
         "name": job_name(job["task_path"]), "kind": task.kind if task else None,
         # a typed task's prompt also repeats the conversation: show only what was asked now
         "goal": clip(typed["text"] if typed else task.prompt if task else "", GOAL_CHARS),
-        "chat_id": str(typed["chat_id"]) if typed else None,
+        "chat_id": str(typed["chat_id"]) if typed else None, "project": chats.name_of(typed) if typed else None,
+        "facts": typed["facts"] if typed else {},
         "target_ratio": task.perf.target_ratio if task and task.perf else None,
         "mem_ratio_max": task.perf.mem_ratio_max if task and task.perf else None,
         "max_sessions": (job["settings"] or {}).get("max_sessions"),
@@ -210,17 +310,19 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
         "shadow_micros": the_bill.shadow_total,
         "attempts": attempts,
         "evidence": checks,
-        "messages": messages(attempts, checks, events, job),
+        "messages": messages(attempts, checks, events, job, typed, told),
         "frozen_digest": frozen["parent_digest"] if frozen else None,
         "events": [{"id": e["id"], "topic": e["topic"], "at": _iso(e["created_at"]),
                     "payload": {k: v for k, v in e["payload"].items() if k != "job_id"}} for e in events],
     }
 
 
-def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: dict) -> list[dict]:
-    """Who told whom what, oldest first. Agents never talk to each other directly: the swarm hands one agent's
-    changes and notes on to the next. `from` and `to` are agents' ids; None is the swarm, "you" the person.
-    `of`: whose changes or notes come along."""
+def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: dict, asked: dict | None = None,
+             told: list[dict] = ()) -> list[dict]:
+    """Who told whom what, oldest first. Agents never talk to each other directly: the orchestrator gives them their tasks, and
+    the swarm hands one agent's changes and notes on to the next. `from` and `to` are attempts' ids; None is the swarm, "you"
+    the person. `of`: whose changes or notes come along. `asked`: the person's message; `told`: what they wrote to
+    agents meanwhile."""
     team = [a for a in attempts if a["kind"] == "explore"]
     names_, passed = {a["id"]: a["name"] for a in team}, {}
     maker: dict[str, str] = {}
@@ -239,13 +341,25 @@ def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: 
             out.append({"id": f"{key}/{times[key]}", "at": at, "kind": kind, "from": a, "to": b, "text": clip(text, 300),
                         "of": list(of), "good": good})
 
+    route = [a for a in team if a["role"] == "route"]
+    if asked:
+        first = route[0]["id"] if route else next((a["id"] for a in team if asked["to_agent"] and a["agent_id"] == str(asked["to_agent"])), None)
+        say(_iso(job["created_at"]), "ask", "you", first, asked["text"])
+    for m in told:
+        say(_iso(m["told_at"]), "ask", "you", str(m["attempt_id"]), m["text"])
+    for a in route:
+        if a["state"] == "lost":
+            say(a["ended_at"], "lost", a["id"], None, a["lost_reason"] or a["ended_by"] or "")
+    giver = next((a["id"] for a in reversed(route) if a["state"] == "succeeded"), None)
     for a in team:
-        start = maker.get(a["parent_digest"] or "")
+        if a["role"] == "route":
+            continue
+        starts = [maker[x] for x in a["told"].get("joins") or [a["parent_digest"]] if x in maker and maker[x] != a["id"]]
         notes = [i for i in a["told"].get("notes_from", []) if i in names_]
-        brief = a["told"].get("brief") or ("only make a plan" if a["role"] == "plan" else "do it" if not start else
+        brief = a["told"].get("brief") or ("only make a plan" if a["role"] == "plan" else "do it" if not starts else
                                            "check this result and finish it" if passed.get(a["parent_digest"]) else "improve this result")
-        along = ([f"{names_[start]}'s changes"] if start else []) + ([f"notes from {_and([names_[i] for i in notes])}"] if notes else [])
-        say(a["started_at"], "task", None, a["id"], brief + (f", with {_and(along)}" if along else ""), [x for x in dict.fromkeys([start, *notes]) if x])
+        along = ([f"{_and([names_[i] + "'s" for i in starts])} changes"] if starts else []) + ([f"notes from {_and([names_[i] for i in notes])}"] if notes else [])
+        say(a["started_at"], "task", giver, a["id"], brief + (f", with {_and(along)}" if along else ""), list(dict.fromkeys([*starts, *notes])))
         if a["state"] == "succeeded":
             what = ("changes and notes" if a["notes"] else "changes") if a["patch_digest"] else \
                 "a plan" if a["role"] == "plan" else "notes, no changes" if a["notes"] else "no changes"
@@ -260,7 +374,11 @@ def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: 
     if end:
         best = next((a["parent_digest"] for a in attempts if a["kind"] == "grade"), None)
         by = maker.get(best or "") if job["outcome"] in ("accepted", "inconclusive") else None
-        say(_iso(end["created_at"]), "result", None, "you", job["outcome"] or "", [by] if by else [], job["outcome"] == "accepted")
+        who = next((a for a in reversed(team) if a["state"] == "succeeded"), None) if job["outcome_reason"] == "answered" else None
+        if who:
+            say(_iso(end["created_at"]), "answer", who["id"], "you", who["summary"])
+        else:
+            say(_iso(end["created_at"]), "result", None, "you", job["outcome"] or "", [by] if by else [], job["outcome"] == "accepted")
     return sorted(out, key=lambda m: datetime.fromisoformat(m["at"]))
 
 

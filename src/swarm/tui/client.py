@@ -44,6 +44,9 @@ class Client:
     async def post(self, path: str, body: dict | None = None) -> dict:
         return (await self.call("POST", path, json=body)).json()
 
+    async def delete(self, path: str) -> dict:
+        return (await self.call("DELETE", path)).json()
+
     async def up(self) -> bool:
         try:
             await self.call("GET", "/healthz")

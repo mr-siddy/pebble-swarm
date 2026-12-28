@@ -192,12 +192,10 @@ def test_chat_from_first_message_to_follow_up(client, db, home, now, src, tmp_pa
     cid, job = r.json()["id"], r.json()["job_id"]
     d = client.get(f"/jobs/{job}/detail").json()
     assert (d["kind"], d["name"], d["goal"], d["chat_id"]) == ("open", "add-a-greeting-please", "Add a greeting\nplease", cid)
-    assert (d["strategy"], d["max_sessions"]) == ("adaptive_swarm", 8)
+    assert (d["strategy"], d["max_sessions"], d["project"]) == ("orchestrated", 14, "mine")
 
     listed = client.get("/chats").json()["chats"]
-    assert [(c["id"], c["title"], c["left_out"], c["working"]) for c in listed] == [(cid, "Add a greeting", 1, True)]
-    busy = client.post(f"/chats/{cid}/messages", json={"text": "and more"})
-    assert busy.status_code == 409 and "still working" in busy.json()["detail"]
+    assert [(c["id"], c["title"], c["name"], c["left_out"], c["working"]) for c in listed] == [(cid, "Add a greeting", "mine", 1, True)]
 
     patch = patch_for(home.resolve() / "chats" / cid / "repo", {"greet.py": "print('hello')\n"})
     digest = finish(db, home, job, now, patch, "accepted", "Added greet.py")
@@ -232,7 +230,7 @@ def test_starting_the_same_chat_twice_starts_one_swarm(client, db, src):  # noqa
     body = {"id": str(uuid4()), "text": "Do it"}
     first, again = client.post("/chats", json=body), client.post("/chats", json=body)
     assert first.json() == again.json()
-    assert client.post("/chats", json={**body, "text": "Other"}).status_code == 409
+    assert client.post("/chats", json={**body, "text": "Other"}).status_code == 409        # not lost without a word
     assert db.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"] == 1
 
 

@@ -23,7 +23,7 @@ const job = (over: Partial<JobDetail> = {}): JobDetail => ({
 });
 
 test('a job with nothing in it yet still makes a world', () => {
-  for (const strategy of ['restarted_solo', 'independent_branches', 'planning_team', 'adaptive_swarm']) {
+  for (const strategy of ['orchestrated', 'restarted_solo', 'independent_branches', 'planning_team', 'adaptive_swarm']) {
     const m = liveSwarm(job({ strategy, baseline: null, baseline_at: null, events: [], sources: [] }));
     assert.equal(m.messages.length, 1);
     assert.ok(m.lanes.length >= 1 && m.lanes.length <= 4);
@@ -52,6 +52,20 @@ test('patches: one per digest, linked to what they started from', () => {
   const nodes = m.lanes.find((l) => l.id === 'improve')!.nodes;
   assert.deepEqual(new Set(nodes.map((n) => n.id)), new Set(['base', 'p1', 'p2', 'p3']));
   assert.equal(new Set(nodes.map((n) => `${n.col},${n.row}`)).size, nodes.length, 'cards never overlap');
+});
+
+test('parts that are put together, by an agent that changes nothing or something', () => {
+  for (const whole of ['whole', 'both']) {
+    const m = liveSwarm(job({ strategy: 'orchestrated', frozen_digest: whole, attempts: [
+      attempt('1', { patch_digest: 'aaa', ended_at: at(50) }), attempt('2', { patch_digest: 'bbb', ended_at: at(55) }),
+      attempt('3', { patch_digest: whole, parent_digest: 'whole', told: { joins: ['aaa', 'bbb'] }, started_at: at(60), ended_at: at(80) }),
+    ] }));
+    assert.deepEqual(artifactOf(m, 'p3')!.parents, ['p1', 'p2']);
+    assert.ok(m.agents[2].facts.some(([k, v]) => k === 'Started from' && v === 'p1 and p2'));
+    layoutOf(m);
+  }
+  // nobody made what it started from but the agent itself
+  assert.deepEqual(artifactOf(liveSwarm(job({ attempts: [attempt('1', { patch_digest: 'aaa', parent_digest: 'aaa' })] })), 'p1')!.parents, ['base']);
 });
 
 test('adding work never moves what already stands', () => {

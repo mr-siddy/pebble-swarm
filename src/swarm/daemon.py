@@ -462,9 +462,9 @@ class Daemon:
         self.remove_sessions = remove_sessions
         self.join_s = join_s
         self._thread = threading.Thread(target=self._run_runner, name="swarm-runner", daemon=True)
-        driver = getattr(app.state, "experiment_driver", None)
-        self._experiments = (threading.Thread(target=driver.run_forever, args=(self.stop,),
-                                              name="swarm-experiments", daemon=True) if driver else None)
+        self._drivers = [threading.Thread(target=d.run_forever, args=(self.stop,), name=f"swarm-{name}", daemon=True)
+                         for name, d in (("experiments", getattr(app.state, "experiment_driver", None)),
+                                         ("chats", getattr(app.state, "chat_driver", None))) if d]
 
     def _run_runner(self) -> None:
         try:
@@ -477,8 +477,8 @@ class Daemon:
 
     def run(self) -> None:
         self._thread.start()
-        if self._experiments is not None:
-            self._experiments.start()
+        for t in self._drivers:
+            t.start()
         restore = self._own_signals()
         try:
             self.server.run()

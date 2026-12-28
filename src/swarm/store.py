@@ -13,9 +13,9 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import jobs, leases, ledger, outbox
+from swarm import chats, jobs, leases, ledger, orchestrator, outbox, team
 from swarm.tasks import Task
-from swarm.views import BaselineRecord, JobView, RunningSession, SessionRecord
+from swarm.views import AgentView, BaselineRecord, JobView, RoundView, RunningSession, SessionRecord, SwarmView
 
 # Job state machine below `closed`; closing is settlement.close's job (it sets the outcome).
 TRANSITIONS = {("open", "grading"), ("open", "settling"), ("grading", "settling")}
@@ -218,7 +218,7 @@ def build_view(conn: psycopg.Connection, job_id: UUID, task: Task, now: datetime
         settings = job["settings"] or {}
         sessions = tuple(_session(conn, job_id, a, objects) for a in conn.execute(
             """
-            SELECT a.id, a.state, a.output_digest, a.result, t.parent_digest, t.role, t.lane, t.wave, t.source
+            SELECT a.id, a.state, a.output_digest, a.result, t.parent_digest, t.role, t.lane, t.wave, t.source, t.agent_id
             FROM attempts a JOIN tasks t ON t.id = a.task_id
             WHERE a.job_id = %s AND t.kind = 'explore' AND a.state = ANY(%s)
             ORDER BY a.created_at, a.id
@@ -226,7 +226,7 @@ def build_view(conn: psycopg.Connection, job_id: UUID, task: Task, now: datetime
             (job_id, list(FINISHED_ATTEMPT_STATES)),
         ).fetchall())
         running = conn.execute(
-            "SELECT t.role, t.lane, t.wave, t.parent_digest, a.created_at FROM attempts a JOIN tasks t ON t.id = a.task_id "
+            "SELECT t.role, t.lane, t.wave, t.parent_digest, a.created_at, t.agent_id FROM attempts a JOIN tasks t ON t.id = a.task_id "
             "WHERE a.job_id = %s AND t.kind = 'explore' AND a.state = 'running' ORDER BY a.created_at, a.id",
             (job_id,),
         ).fetchall()
@@ -247,8 +247,48 @@ def build_view(conn: psycopg.Connection, job_id: UUID, task: Task, now: datetime
             running_attempts=len(running),
             cancel_requested=job["cancel_requested_at"] is not None,
             strategy=job["strategy"],
-            running=tuple(RunningSession(r["role"], r["lane"], r["wave"], r["parent_digest"], r["created_at"]) for r in running),
+            running=tuple(RunningSession(r["role"], r["lane"], r["wave"], r["parent_digest"], r["created_at"], r["agent_id"]) for r in running),
+            swarm=swarm_view(conn, job_id),
         )
+
+
+ROUNDS_KNOWN = 12
+
+
+def swarm_view(conn: psycopg.Connection, job_id: UUID) -> SwarmView | None:
+    """What a round's agents are told about the project's swarm; None for a job that is not a round."""
+    now = conn.execute("SELECT m.*, c.fresh_from FROM chat_messages m JOIN chats c ON c.id = m.chat_id WHERE m.job_id = %s", (job_id,)).fetchone()
+    if now is None:
+        return None
+    members = team.of_chat(conn, now["chat_id"], retired=True)
+    called, seen = {m.id: m.name for m in members}, [m for m in members if not m.retired]
+    known = {m.id: AgentView(m.id, m.name, m.cli, bool(m.session)) for m in seen}
+    # those that came in this round are not there to choose from: the plan would mean somebody else once they are
+    mine = {r["agent_id"] for r in conn.execute("SELECT agent_id FROM tasks WHERE job_id = %s AND agent_id IS NOT NULL", (job_id,)).fetchall()}
+    old = {r["agent_id"] for r in conn.execute("SELECT DISTINCT agent_id FROM tasks WHERE agent_id = ANY(%s) AND job_id <> %s",
+                                               (list(mine), job_id)).fetchall()}
+    rounds = []
+    for r in chats.rounds(conn, now["chat_id"], now["fresh_from"]):
+        if r["position"] >= now["position"]:
+            break
+        work = conn.execute(
+            "SELECT t.agent_id, a.result->>'summary' AS said, t.role FROM attempts a JOIN tasks t ON t.id = a.task_id "
+            "WHERE a.job_id = %s AND t.kind = 'explore' AND t.agent_id IS NOT NULL ORDER BY a.created_at, a.id", (r["job_id"],)).fetchall()
+        rounds.append(RoundView(r["text"], called.get(r["to_agent"], ""),
+                                tuple((called[w["agent_id"]], orchestrator.without_plan(w["said"] or "")) for w in work),
+                                _told(conn, r["job_id"], called), r["ended"]))
+    facts = now["facts"]
+    return SwarmView(now["text"], known.get(now["to_agent"]), next((known[m.id] for m in seen if m.kind == team.ORCHESTRATOR), None),
+                     tuple(known[m.id] for m in seen if m.kind == team.WORKER and m.id not in mine - old), tuple(rounds[-ROUNDS_KNOWN:]),
+                     tuple(facts.get("changed", ())[:chats.CHANGED_SHOWN]), bool(facts.get("set_aside")), _told(conn, job_id, called))
+
+
+def _told(conn: psycopg.Connection, job_id: UUID, called: dict[UUID, str]) -> tuple[tuple[str, str], ...]:
+    rows = conn.execute("SELECT t.agent_id, m.text FROM chat_messages m JOIN attempts a ON a.id = m.attempt_id JOIN tasks t ON t.id = a.task_id "
+                        "WHERE a.job_id = %s AND m.told_at IS NOT NULL ORDER BY m.position", (job_id,)).fetchall()
+    return tuple((called.get(r["agent_id"], ""), r["text"]) for r in rows)
+
+
 
 
 def _session(conn: psycopg.Connection, job_id: UUID, a: dict, objects: Objects | None) -> SessionRecord:
@@ -285,6 +325,8 @@ def _session(conn: psycopg.Connection, job_id: UUID, a: dict, objects: Objects |
         wave=a["wave"],
         source=a["source"],
         duration_s=float(result.get("duration_s") or 0),
+        said=result.get("summary") or "",
+        agent=a["agent_id"],
     )
 
 

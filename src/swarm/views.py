@@ -24,11 +24,13 @@ class SessionRecord:
     screen_verdict: str | None       # grader screen verdict, None if not screened
     screen_metrics: dict[str, Any] = field(default_factory=dict)   # public screen stage details
     lost: bool = False               # attempt fenced / lost (crash, lease expiry)
-    role: str = "work"               # work | plan (a plan session's patch is never kept)
+    role: str = "work"               # work | plan | route (only a work session's patch is kept)
     lane: int = 0                    # branch / planner / position in the wave
     wave: int = 0                    # adaptive_swarm: which wave
     source: str | None = None        # the connected source it ran on (swarm.sources)
     duration_s: float = 0.0
+    said: str = ""                   # its final message
+    agent: UUID | None = None        # the one of the project's agents whose turn it was (swarm.team)
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,39 @@ class RunningSession:
     wave: int = 0
     parent_digest: str | None = None
     started_at: datetime | None = None
+    agent: UUID | None = None
+
+
+@dataclass(frozen=True)
+class AgentView:
+    """One of a project's agents, as the orchestrator knows it."""
+    id: UUID
+    name: str
+    cli: str = ""
+    goes_on: bool = False            # its conversation is kept: it remembers what it did
+
+
+@dataclass(frozen=True)
+class RoundView:
+    """An earlier message and what came of it."""
+    text: str
+    to: str = ""                     # the agent it was for; "" the orchestrator
+    work: tuple[tuple[str, str], ...] = ()     # who worked, and what they said at the end
+    told: tuple[tuple[str, str], ...] = ()     # who was told what meanwhile
+    ended: str = ""
+
+
+@dataclass(frozen=True)
+class SwarmView:
+    """For a round of a project's swarm: the message, and everything that was before."""
+    message: str
+    to: AgentView | None = None      # the person wrote to this agent, not to the orchestrator
+    orchestrator: AgentView | None = None
+    agents: tuple[AgentView, ...] = ()
+    rounds: tuple[RoundView, ...] = ()         # oldest first
+    changed: tuple[str, ...] = ()    # files the person changed since the last round
+    set_aside: bool = False          # earlier results that no longer fit to the folder are not in it
+    told: tuple[tuple[str, str], ...] = ()     # what the person wrote to agents since this round began
 
 
 @dataclass(frozen=True)
@@ -67,6 +102,7 @@ class JobView:
     cancel_requested: bool
     strategy: str = "restarted_solo"
     running: tuple[RunningSession, ...] = ()   # the running_attempts, one entry each
+    swarm: SwarmView | None = None   # None: the job belongs to no project
 
 
 @dataclass(frozen=True)
@@ -81,7 +117,11 @@ class WorkOrder:
     session_timeout_s: int | None = None       # None = the job's session timeout
     other_than: str | None = None    # a source whose work this checks: another kind of agent is better
     brief: str = ""                  # what it is asked to do, in a few words for people
+    task: str = ""                   # the same in full, if the orchestrator wrote it
     notes_from: tuple[UUID, ...] = ()          # the sessions whose notes are in `handoff`
+    agent: UUID | None = None        # who does it; None: a new agent
+    again: str = ""                  # the prompt if that agent's conversation goes on, instead of `prompt`
+    join: tuple[str, ...] = ()       # start from these patches put together, instead of `parent_digest`
 
 
 @dataclass(frozen=True)

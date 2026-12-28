@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api, type JobBrief, type Source, type TaskInfo } from '../data/api';
+import { swarmsOf } from '../data/chat';
 import { briefOutcome, STRATEGY, strategyName } from '../data/live';
 import { firstChoice, localView, loginName, whereToRun, type LocalView } from '../data/localModels';
 import { stepsOfBrief } from '../data/steps';
@@ -11,7 +12,7 @@ import { openJob, openSample, refresh, useSession } from '../state/session';
 import { go, useStore } from '../state/store';
 import { Pill } from './parts';
 
-/* Your swarms: every job on this machine, a form to start one, and the compute it may use. */
+/* Your swarms: one for every project, and one for every task that belongs to none; a form to start one, and the compute it may use. */
 
 export const Cmd = ({ children }: { children: string }) => <code className="cmd">{children}</code>;
 const KIND: Record<Source['kind'], string> = { subscription: 'Your subscription', api: 'API key', endpoint: 'Model server' };
@@ -85,31 +86,32 @@ const when = (iso: string) => {
   return today ? `today, ${d.toLocaleTimeString([], { timeStyle: 'short' })}` : d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 };
 
-/** One card per swarm: which it is, and how far it got. */
+/** One card per swarm: which it is, and how far its latest work got. */
 function JobCards({ jobs }: { jobs: JobBrief[] }) {
   const last = useSession((s) => s.jobId);
   return (
     <ul className="swarms">
-      {jobs.map((j) => {
+      {swarmsOf(jobs).map(({ id, name, latest: j, messages }) => {
         const running = j.state !== 'closed';
         const steps = stepsOfBrief(j);
         const now = steps.filter((x) => x.state === 'now').at(-1);
         const out = briefOutcome(j);
         return (
-          <li key={j.job_id} className={running ? 'running' : undefined}>
+          <li key={id} className={running ? 'running' : undefined}>
             <button className="swarm-open" onClick={() => { useStore.getState().select(null); void openJob(j.job_id); go('network'); }}>
               <span className="sw-head">
-                <b>{j.name}</b>
+                <b>{name}</b>
                 {running ? <Pill tone={j.cancel_requested ? 'warn' : 'managed'}>{j.cancel_requested ? 'Cancelling' : now ? `${now.name}: ${now.says.toLowerCase()}` : 'Starting'}</Pill>
                   : <Pill tone={out?.tone ?? 'muted'}>{out?.text ?? j.outcome ?? 'Closed'}</Pill>}
               </span>
-              <small>{strategyName(j.strategy)}, {when(j.created_at)}{j.spent_micros > 0 ? `, ${usd(j.spent_micros)} of ${usd(j.cap_micros)}` : ''}{last === j.job_id ? ', last opened' : ''}</small>
+              <small>{j.typed ? `${messages} ${messages === 1 ? 'message' : 'messages'}` : strategyName(j.strategy)}, {when(j.created_at)}{j.spent_micros > 0 ? `, ${usd(j.spent_micros)} of ${usd(j.cap_micros)}` : ''}{last === j.job_id ? ', last opened' : ''}</small>
               <span className="mini">
                 {steps.map((x) => (
                   <span key={x.id} className={'s-' + x.state}><StepMark state={x.state} /><b>{x.name}</b><small>{x.id === 'result' ? '' : x.says}</small></span>
                 ))}
               </span>
             </button>
+            {j.chat_id && <button className="ag plain" onClick={() => go('chat-' + j.chat_id)}>Write to it</button>}
             {running && !j.cancel_requested && <CancelJob id={j.job_id} />}
           </li>
         );
@@ -186,7 +188,7 @@ function StartForm({ sources }: { sources: Source[] | null }) {
       </Field>
       <Field label="Strategy" hint={STRATEGY[strategy].what}>
         <select value={strategy} onChange={(e) => changed(setStrategy)(e.target.value)}>
-          {Object.entries(STRATEGY).map(([k, s]) => <option key={k} value={k}>{s.name}</option>)}
+          {Object.entries(STRATEGY).filter(([k]) => k !== 'orchestrated').map(([k, s]) => <option key={k} value={k}>{s.name}</option>)}
         </select>
       </Field>
       <fieldset>

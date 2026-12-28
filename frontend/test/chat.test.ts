@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Attempt, Evidence, JobBrief, JobDetail } from '../src/data/api';
-import { conversation, workingNow } from '../src/data/chat';
+import type { Attempt, Chat, ChatMessage, Evidence, JobBrief, JobDetail } from '../src/data/api';
+import { conversation, fate, lastJob, noticed, onItsWay, swarmsOf, workingNow } from '../src/data/chat';
 import { briefOutcome, liveSwarm } from '../src/data/live';
 import { stepsOf } from '../src/data/steps';
 
@@ -61,4 +61,37 @@ test('a question is answered, not failed', () => {
   const m = liveSwarm(job({ state: 'closed', outcome: 'no_candidate', reason: 'answered', attempts: [attempt('1', { patch_digest: null, summary: 'It prints hi.' })], events: [...handedIn, { id: 5, topic: 'job.closed', at: at(95), payload: {} }] }));
   assert.equal(m.pills[0].text, 'Answered');
   assert.equal(conversation(m).at(-1)?.text, 'It prints hi.');
+});
+
+test('the orchestrator gives out the work, and its words are its own', () => {
+  const team = [
+    attempt('1', { name: 'Orchestrator', role: 'route', patch_digest: null, summary: 'Flint does this.', notes: '', started_at: at(6), ended_at: at(9) }),
+    attempt('2', { told: { task: 'Write p1.py', brief: 'Write p1.py' } }),
+    attempt('3', { patch_digest: 'bbb', started_at: at(70), ended_at: at(80), summary: 'Repaired.', told: { brief: 'repair it: a test fails' } }),
+  ];
+  const go = (id: number, topic: string, s: number, a: string) => ({ id, topic, at: at(s), payload: { attempt_id: a, hold_micros: 0 } });
+  const m = liveSwarm(job({ strategy: 'orchestrated', attempts: team, events: [started[0], go(2, 'attempt.start', 6, '1'), go(3, 'attempt.succeeded', 9, '1'), go(4, 'attempt.start', 10, '2'), go(5, 'attempt.succeeded', 60, '2'), go(6, 'attempt.start', 70, '3'), go(7, 'attempt.succeeded', 80, '3')] }));
+  const said = conversation(m).map((e) => (e.k === 'line' ? `${e.from} > ${e.to}: ${e.text}` : `${e.who}: ${e.text}`));
+  assert.deepEqual(said, ['ctl > Orchestrator: Decide who does what', 'Orchestrator: Flint does this.', 'Orchestrator > Flint: Write p1.py', 'Flint: I wrote hello.py.',
+    'ctl > Flint, turn 2: repair it: a test fails', 'Flint, turn 2: Repaired.']);
+  assert.equal(liveSwarm(job({ project: 'shop' })).name, 'shop');
+  assert.deepEqual(m.agents.map((a) => [a.id, a.lane]), [['Orchestrator', 'orchestrator'], ['Flint', 'work'], ['Flint, turn 2', 'work']]);
+});
+
+test('what becomes of a message that starts no work', () => {
+  const x = (over: Partial<ChatMessage>): ChatMessage => ({ id: 'm', position: 2, text: 'And blue', at: at(0), state: 'waiting', job_id: null, to: null, to_name: null, facts: {}, ...over });
+  assert.equal(fate(x({ state: 'started', job_id: 'j' })), null);
+  assert.equal(fate(x({ state: 'told', to: 'f', to_name: 'Flint' }))?.text, 'Flint was told');
+  assert.ok(fate(x({}))?.text.startsWith('Waits'));
+  assert.deepEqual(fate(x({ state: 'failed', facts: { failed: 'The folder is gone' } })), { text: 'The folder is gone', tone: 'bad' });
+  assert.deepEqual(noticed(x({ facts: { changed: ['a', 'b', 'c', 'd'], set_aside: true } })).map((s) => s.slice(0, 27)), ['You changed a, b, c and 1 mo', 'Earlier results did not fit'].map((s) => s.slice(0, 27)));
+  assert.deepEqual(noticed(x({})), []);
+  const c = { messages: [x({ state: 'started', job_id: 'one' }), x({ state: 'told' }), x({})] } as Chat;
+  assert.deepEqual([lastJob(c), onItsWay(c), lastJob({ messages: [] } as unknown as Chat)], ['one', true, null]);
+});
+
+test('a project is one line in the list, however many messages it got', () => {
+  const j = (job_id: string, chat_id: string | null, project: string | null) => ({ job_id, name: 'task-' + job_id, chat_id, project }) as JobBrief;
+  assert.deepEqual(swarmsOf([j('4', 'c', 'shop'), j('3', null, null), j('2', 'c', 'shop'), j('1', 'd', 'blog')]).map((s) => [s.id, s.name, s.latest.job_id, s.messages]),
+    [['c', 'shop', '4', 2], ['3', 'task-3', '3', 1], ['d', 'blog', '1', 1]]);
 });

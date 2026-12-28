@@ -1,14 +1,25 @@
-"""Tasks somebody types: a chat is a conversation about one private copy of a project.
+"""A project's swarm, and what a person says to it.
 
-Each message becomes one job, on an `open` task (swarm.tasks) this module writes. The agents start
-from what the last message left behind, so "now add a test for it" works. Under <home>/chats/<id>:
+A chat is one project's swarm: there is one for each folder, for as long as the project lives. A message to it either
 
-  repo/                  a git repository swarmd owns: an empty project, or a copy of a folder
+  starts a round     one job, on an `open` task (swarm.tasks) this module writes; the orchestrator reads it first
+                     (swarm.orchestrator), or the agent it is for;
+  is told            to an agent that works now, in the middle of its turn (swarm.team);
+  waits              while a round is open. `Driver` starts it after that, also when no window is open.
+
+Under <home>/chats/<id>:
+
+  repo/                  a git repository swarmd owns, without a work tree
   tasks/<n>/<name>/      the task folder of message n (task.toml, prompt.md)
+  agents/<agent>.tgz     an agent's conversation
 
-The folder it was copied from is only ever read; results stay in the copy until the user takes
-them. A copy leaves out what git ignores, version control and dependency directories, and files
-that look like secrets, because agents can read everything in it and may have internet access.
+The person's folder is only ever read; results stay in the repository until the person takes them. The repository has
+two branches: `folder` is the folder when it was last looked at, `main` what the next round starts from: the folder and
+the results so far. Before each round the folder is read again and its changes are merged into `main`. If both changed the
+same lines, the folder wins as it is, and the person is told.
+
+A copy leaves out what git ignores, version control and dependency directories, and files that look like secrets,
+because agents can read everything in it and may have internet access.
 
 No size is fixed. Every agent holds the project in memory, so the room for it is what this computer can
 give (swarm.capacity). A project that is larger loses its large files that git does not track, such as
@@ -20,6 +31,7 @@ without its job.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -27,18 +39,23 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Callable
-from uuid import UUID
+from typing import Any, Callable
+from uuid import UUID, uuid4
 
 import psycopg
+from psycopg.types.json import Jsonb
 
-from swarm import gate
+from swarm import gate, names, team
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.sandbox import FSIZE_LIMIT
+
+log = logging.getLogger("swarm.chats")
 
 IMAGE = "swarm-task-python:2"
 MAX_TEXT = 20_000
@@ -46,6 +63,9 @@ LARGE_FILE = 1_000_000                # only files above this are left out for t
 TITLE_CHARS = 80
 HISTORY_CHARS = 6_000                 # of earlier messages and answers, in a follow-up's prompt
 ANSWER_CHARS = 1_500
+CHANGED_SHOWN = 20                    # files the person changed, in what the agents are told
+STEP_S = 1.0                          # how often the driver looks for a message that can start
+REST_S = 3.0                          # after a round, before the next message starts: the result goes into the folder first
 KEEP = ("accepted", "inconclusive")   # outcomes whose finalist the next message builds on
 
 SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -187,16 +207,18 @@ def _quoted(name: str) -> bytes:
     return b'"' + os.fsencode(name).replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n") + b'"'
 
 
-def _import(repo: Path, folder: Path, files: list[_File]) -> None:
-    """The first commit, straight from the folder: read once, and no second copy next to git's own."""
+def _import(repo: Path, folder: Path, files: list[_File], *, first: bool) -> None:
+    """The folder as it is, as a commit on the branch `folder`: read once, and no second copy next to git's own."""
     with tempfile.TemporaryFile() as err:
         p = subprocess.Popen(gate._command(repo, "-c", "pack.compression=1", "-c", "core.compression=1", "fast-import",
-                                           "--quiet", "--done", "--depth=0"),
+                                           "--quiet", "--done", "--force", "--depth=0"),
                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err, env=gate._env())
         try:
             with p.stdin as to:
-                to.write(b"commit refs/heads/main\ncommitter %s <%s> %d +0000\ndata 5\nStart\n" % (
+                to.write(b"commit refs/heads/folder\ncommitter %s <%s> %d +0000\ndata 6\nFolder\n" % (
                     IDENTITY["GIT_COMMITTER_NAME"].encode(), IDENTITY["GIT_COMMITTER_EMAIL"].encode(), int(time.time())))
+                if not first:
+                    to.write(b"from refs/heads/folder^0\ndeleteall\n")
                 for f in files:
                     data = _content(folder / f.name, f)
                     to.write(b"M %s inline %s\ndata %d\n" % (f.mode.encode(), _quoted(f.name), len(data)))
@@ -233,7 +255,8 @@ def make_repo(repo: Path, folder: Path | None, room: int | None = None) -> LeftO
     try:
         gate._git(tmp, "init", "-q", "-b", "main")
         if folder is not None:
-            _import(tmp, folder, files)
+            _import(tmp, folder, files, first=True)
+            gate._git(tmp, "update-ref", "refs/heads/main", "refs/heads/folder")
         else:
             gate._git(tmp, "commit", "-q", "--no-verify", "--allow-empty", "-m", "Start", env=IDENTITY)
         os.rename(tmp, repo)
@@ -241,6 +264,63 @@ def make_repo(repo: Path, folder: Path | None, room: int | None = None) -> LeftO
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+
+
+def _rev(repo: Path, name: str) -> str | None:
+    return gate._git(repo, "rev-parse", "--verify", "--quiet", name, check=False).stdout.decode().strip() or None
+
+
+def _commit(repo: Path, tree: str, parents: list[str], message: str) -> str:
+    args = [x for p in parents for x in ("-p", p)]
+    return gate._git(repo, "commit-tree", tree, *args, "-m", message, env=IDENTITY).stdout.decode().strip()
+
+
+def _files(repo: Path, commit: str) -> dict[bytes, tuple[str, str]]:
+    out = {}
+    for rec in filter(None, gate._git(repo, "ls-tree", "-r", "-z", "--full-tree", commit).stdout.split(b"\0")):
+        meta, path = rec.split(b"\t", 1)
+        mode, _, sha = meta.decode().split(" ")
+        out[path] = (mode, sha)
+    return out
+
+
+def merge(repo: Path, base: str, ours: str, theirs: str) -> tuple[str, list[str]]:
+    """(tree, files that do not fit together) of two commits that both come from `base`. A text file with a conflict
+    has both versions in it, between git's marks; of any other it is theirs. (`git merge-tree` does this too, but
+    only from git 2.38 on.)"""
+    b, o, t = (_files(repo, c) for c in (base, ours, theirs))
+    new, conflicts = [], []
+    for path in sorted(b.keys() | o.keys() | t.keys()):
+        was, a, z = b.get(path), o.get(path), t.get(path)
+        if z in (was, a):
+            continue                                # they left it alone, or did the same
+        found = z
+        if a != was:
+            merged, clean = _merge_file(repo, was, a, z)
+            if not clean:
+                conflicts.append(os.fsdecode(path))
+            found = merged or z or a                # one removed what the other changed: keep it
+        new.append(b"0 " + b"0" * 40 + b"\t" + path + b"\0" if found is None else f"{found[0]} {found[1]}\t".encode() + path + b"\0")
+    new.sort(key=lambda rec: not rec.startswith(b"0 "))        # a folder may take the place of a file
+    with tempfile.TemporaryDirectory(prefix="swarm-chat-") as tmp:
+        env = {**IDENTITY, "GIT_INDEX_FILE": f"{tmp}/index"}
+        gate._git(repo, "read-tree", ours, env=env)
+        gate._git(repo, "update-index", "--add", "--replace", "-z", "--index-info", env=env, stdin=b"".join(new))
+        return gate._git(repo, "write-tree", env=env).stdout.decode().strip(), conflicts
+
+
+def _merge_file(repo: Path, was, a, z) -> tuple[tuple[str, str] | None, bool]:
+    """(mode and blob, whether it is without conflicts); no blob if it cannot be merged as text."""
+    if a is None or z is None or "120000" in (a[0], z[0]):
+        return None, False
+    with tempfile.TemporaryDirectory(prefix="swarm-chat-") as tmp:
+        for name, x in (("ours", a), ("base", was), ("theirs", z)):
+            Path(tmp, name).write_bytes(gate._git(repo, "cat-file", "blob", x[1]).stdout if x else b"")
+        r = gate._git(repo, "merge-file", "-p", "-L", "one", "-L", "before", "-L", "other", f"{tmp}/ours", f"{tmp}/base", f"{tmp}/theirs", check=False)
+        if r.returncode > 127:                      # not text
+            return None, False
+        sha = gate._git(repo, "hash-object", "-w", "--stdin", stdin=r.stdout).stdout.decode().strip()
+    return (z[0] if was and a[0] == was[0] else a[0], sha), r.returncode == 0
 
 
 def commit_patch(repo: Path, base: str, patch: bytes) -> str:
@@ -251,9 +331,66 @@ def commit_patch(repo: Path, base: str, patch: bytes) -> str:
         Path(tmp, "p").write_bytes(patch)
         gate._git(repo, "apply", "--cached", "--whitespace=nowarn", f"{tmp}/p", env=env)
         tree = gate._git(repo, "write-tree", env=env).stdout.decode().strip()
-        commit = gate._git(repo, "commit-tree", tree, "-p", base, "-m", "Accepted result", env=env).stdout.decode().strip()
-        gate._git(repo, "update-ref", "refs/heads/main", commit)      # or git would collect it one day
-        return commit
+    return _commit(repo, tree, [base], "Accepted result")
+
+
+@dataclass(frozen=True)
+class Synced:
+    base: str                           # the commit the next round starts from
+    left_out: LeftOut
+    changed: list[str] = field(default_factory=list)       # by the person, since the folder was last looked at
+    set_aside: bool = False             # earlier results that are not in the folder did not fit to it any more
+
+    def facts(self) -> dict[str, Any]:
+        return {k: v for k, v in (("changed", self.changed), ("set_aside", self.set_aside)) if v}
+
+
+def sync(repo: Path, folder: Path, room: int | None) -> Synced:
+    """Take over what changed in the person's folder."""
+    files, left_out = choose_files(folder, room)
+    main = _rev(repo, "refs/heads/main")
+    before = _rev(repo, "refs/heads/folder")
+    if before is None:                  # made before there was this branch: the first commit is the folder
+        before = gate._git(repo, "rev-list", "--max-parents=0", main).stdout.decode().split()[0]
+        gate._git(repo, "update-ref", "refs/heads/folder", before)
+    _import(repo, folder, files, first=False)
+    now = _rev(repo, "refs/heads/folder")
+
+    def tree(commit: str) -> str:
+        return _rev(repo, f"{commit}^{{tree}}")
+    if tree(now) == tree(before):       # nothing new: no commit for it either
+        gate._git(repo, "update-ref", "refs/heads/folder", before)
+        return Synced(main, left_out)
+    names_ = gate._git(repo, "diff", "--name-only", "-z", "--no-renames", main, now).stdout.split(b"\0")
+    theirs = set(gate._git(repo, "diff", "--name-only", "-z", "--no-renames", before, now).stdout.split(b"\0"))
+    changed = [os.fsdecode(n) for n in names_ if n and n in theirs]      # not what is a result they put there
+    aside = False
+    if tree(main) in (tree(before), tree(now)):
+        merged = tree(now)
+    else:
+        merged, conflicts = merge(repo, before, main, now)
+        if conflicts:
+            aside, merged = True, tree(now)
+    base = main if merged == tree(main) else _commit(repo, merged, [main, now], "Changes in the folder")
+    gate._git(repo, "update-ref", "refs/heads/main", base)
+    return Synced(base, left_out, changed, aside)
+
+
+def same_files(repo: Path, a: str, b: str) -> bool:
+    return _rev(repo, f"{a}^{{tree}}") == _rev(repo, f"{b}^{{tree}}")
+
+
+def merged_patch(repo: Path, base: str, patches: list[bytes]) -> tuple[bytes, list[str]]:
+    """Several results of the same base as one patch, and the files in which they do not fit together: those have both
+    versions in them, with git's marks."""
+    ours, conflicts = commit_patch(repo, base, patches[0]), []
+    for p in patches[1:]:
+        theirs = commit_patch(repo, base, p)
+        tree, found = merge(repo, base, ours, theirs)
+        conflicts += found
+        ours = _commit(repo, tree, [ours, theirs], "Put together")
+    patch = gate._git(repo, "diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", base, ours).stdout
+    return patch, sorted(set(conflicts))
 
 
 # ---------------------------------------------------------------- the task of a message
@@ -306,106 +443,321 @@ def write_task(root: Path, commit: str, prompt: str) -> None:
 ENDED = {"accepted": "It was done, and is part of the files you have.",
          "inconclusive": "A result was kept and is part of the files you have, but some tests fail as they did before.",
          "cancelled": "It was cancelled; nothing was kept.", "answered": "It was answered without changing a file."}
+NOTHING = "Nothing usable came of it, and nothing was kept."
 
 
-def messages(conn: psycopg.Connection, chat_id: UUID) -> list[dict]:
-    """Oldest first, each with its job's state, finalist and the words of the agent that counts:
-    the finalist's maker, else the last agent that finished."""
+def rounds(conn: psycopg.Connection, chat_id: UUID, after: int = 0) -> list[dict]:
+    """The messages that started one, oldest first, each with its job's state, finalist and the words of the agent that
+    counts: the finalist's maker, else the last agent that finished."""
     rows = conn.execute(
         """
-        SELECT m.position, m.text, m.base_commit, m.job_id, m.created_at, j.state, j.outcome, j.outcome_reason,
+        SELECT m.id, m.position, m.text, m.base_commit, m.job_id, m.to_agent, m.created_at, j.state, j.outcome, j.outcome_reason,
                (SELECT t.parent_digest FROM tasks t WHERE t.job_id = j.id AND t.kind = 'grade'
                 ORDER BY t.created_at, t.id LIMIT 1) AS finalist
-        FROM chat_messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = %s ORDER BY m.position
-        """, (chat_id,)).fetchall()
+        FROM chat_messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = %s AND m.position > %s ORDER BY m.position
+        """, (chat_id, after)).fetchall()
     for r in rows:
         said = conn.execute(
             "SELECT a.result->>'summary' AS s FROM attempts a JOIN tasks t ON t.id = a.task_id "
-            "WHERE a.job_id = %s AND t.kind = 'explore' AND t.role = 'work' AND a.state = 'succeeded' "
-            "ORDER BY (a.output_digest = %s) DESC NULLS LAST, a.created_at DESC LIMIT 1",
+            "WHERE a.job_id = %s AND t.kind = 'explore' AND t.role IN ('work', 'route') AND a.state = 'succeeded' "
+            "ORDER BY (a.output_digest = %s) DESC NULLS LAST, t.role = 'work' DESC, a.created_at DESC LIMIT 1",
             (r["job_id"], r["finalist"])).fetchone()
-        r["answer"] = (said and said["s"]) or ""
-        r["ended"] = ENDED.get(r["outcome_reason"]) or ENDED.get(r["outcome"], "Nothing usable came of it, and nothing was kept.")
+        r["answer"] = _plain((said and said["s"]) or "")
+        r["ended"] = ENDED.get(r["outcome_reason"]) or ENDED.get(r["outcome"], NOTHING)
     return rows
 
 
-def _next_base(repo: Path, last: dict, objects: ObjectStore) -> str:
-    if last["outcome"] not in KEEP or not last["finalist"]:
-        return last["base_commit"]
-    try:
-        return commit_patch(repo, last["base_commit"], objects.get(last["finalist"]))
-    except (MissingObject, CorruptObject, RuntimeError) as e:
-        raise ChatError(f"the last result can no longer be read, so this chat cannot continue: {e}") from None
+def _plain(said: str) -> str:
+    from swarm import orchestrator      # it needs the strategies, which need nothing of this
+    return orchestrator.without_plan(said)
 
 
-def send(conn: psycopg.Connection, home: Path, objects: ObjectStore, tenant: str, chat_id: UUID, text: str,
-         folder: Path | None, submit: Callable[[psycopg.Connection, Path, str], UUID], *, new: bool, room: int | None = None) -> UUID:
-    """Add a message and start its job. `submit(conn, task folder, idempotency key)` creates the
-    job. `new` creates the chat with it; asking for the same new chat twice gives the same job. `room`: the largest project agents can get now."""
-    text = text.strip()
-    if not text:
-        raise ChatError("write what you want done first")
-    if len(text) > MAX_TEXT:
-        raise ChatError(f"a message can have at most {MAX_TEXT:,} characters")
-    root = Path(home).resolve() / "chats" / str(chat_id)
-    repo = root / "repo"
-    with conn.transaction():
-        # one message at a time, also while the chat's row does not exist yet
-        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"chat {chat_id}",))
-        chat = conn.execute("SELECT * FROM chats WHERE id = %s", (chat_id,)).fetchone()
-        if chat is not None and chat["tenant"] != tenant or chat is None and not new:
-            raise LookupError(str(chat_id))
-        earlier = messages(conn, chat_id) if chat is not None else []
-        if new and earlier:
-            if earlier[0]["text"] != text:
-                raise ChatBusy("this chat has already been started with another message")
-            return earlier[0]["job_id"]
-        if earlier and earlier[-1]["state"] != "closed":
-            raise ChatBusy("the swarm is still working on your last message; wait for it or stop it")
-        n = len(earlier) + 1
-        task = root / "tasks" / str(n) / slug(text)
+class Refused(ChatError):
+    """The job cannot be made as it was asked for; `status` is for the API."""
+
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+# (connection, task folder, idempotency key, the message's `request`) -> the job
+Submit = Callable[[psycopg.Connection, Path, str, dict], UUID]
+OPEN_ROUND = "SELECT 1 FROM chat_messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = %s AND j.state <> 'closed' LIMIT 1"
+# of a message m: it has not started a round, and no agent has got it or can still get it
+WAITS = ("m.job_id IS NULL AND m.told_at IS NULL AND m.dropped_at IS NULL AND NOT EXISTS "
+         "(SELECT 1 FROM attempts a WHERE a.id = m.attempt_id AND a.state = 'running')")
+
+
+@dataclass(frozen=True)
+class Sent:
+    chat_id: UUID
+    message_id: UUID
+    job_id: UUID | None = None          # the round it started
+    state: str = "started"              # started | telling | waiting
+
+
+def _lock(conn: psycopg.Connection, what: object) -> None:
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"chat {what}",))
+
+
+def find(conn: psycopg.Connection, tenant: str, chat_id: UUID) -> dict | None:
+    """The chat, or the one it became a part of."""
+    chat = conn.execute("SELECT * FROM chats WHERE id = %s AND tenant = %s", (chat_id, tenant)).fetchone()
+    return find(conn, tenant, chat["merged_into"]) if chat and chat["merged_into"] else chat
+
+
+def of_folder(conn: psycopg.Connection, tenant: str, folder: Path) -> UUID | None:
+    r = conn.execute("SELECT id FROM chats WHERE tenant = %s AND folder = %s AND merged_into IS NULL", (tenant, str(folder))).fetchone()
+    return r["id"] if r else None
+
+
+class Chats:
+    """`submit` creates a round's job. `room()`: the largest project agents can get now, in bytes."""
+
+    def __init__(self, home: Path, objects: ObjectStore, tenant: str, submit: Submit, clock: Callable[[], datetime],
+                 room: Callable[[], int | None] = lambda: None) -> None:
+        self.home, self.objects, self.tenant, self.submit, self.clock, self.room = Path(home).resolve(), objects, tenant, submit, clock, room
+
+    def _root(self, chat_id: UUID) -> Path:
+        return self.home / "chats" / str(chat_id)
+
+    def send(self, conn: psycopg.Connection, chat_id: UUID, text: str, *, new: bool = False, folder: Path | None = None,
+             to: UUID | None = None, message_id: UUID | None = None, request: dict | None = None) -> Sent:
+        """Take a message. `new`: make the chat if it is not there; the swarm of `folder` if it has one already.
+        `to`: the agent it is for; None is the orchestrator. The same `message_id` twice is one message."""
+        text = text.strip()
+        if not text:
+            raise ChatError("write what you want done first")
+        if len(text) > MAX_TEXT:
+            raise ChatError(f"a message can have at most {MAX_TEXT:,} characters")
+        with conn.transaction():
+            if new and folder is not None:
+                _lock(conn, folder)
+                chat_id = of_folder(conn, self.tenant, folder) or chat_id
+            _lock(conn, chat_id)
+            chat = find(conn, self.tenant, chat_id)
+            if chat is None and (not new or conn.execute("SELECT 1 FROM chats WHERE id = %s", (chat_id,)).fetchone()):
+                raise LookupError(str(chat_id))
+            if message_id is not None and (old := self._known(conn, message_id, text)):
+                return old
+            made = chat is None
+            if made:
+                chat = self._make(conn, chat_id, text, folder)
+            elif chat["id"] != chat_id:
+                chat_id = chat["id"]
+                _lock(conn, chat_id)
+            member = self._member(conn, chat_id, to)
+            # what is for the orchestrator reaches it at once only while it decides; later it is a round of its own
+            hears = member or next((m for m in team.of_chat(conn, chat_id) if m.kind == team.ORCHESTRATOR), None)
+            attempt = team.running(conn, hears.id) if hears else None
+            waits = not made and (conn.execute(OPEN_ROUND, (chat_id,)).fetchone() is not None or self._next(conn, chat_id) is not None)
+            m = conn.execute(
+                "INSERT INTO chat_messages (id, chat_id, position, text, to_agent, attempt_id, request, created_at) "
+                "SELECT %(id)s, %(c)s, COALESCE(max(position), 0) + 1, %(t)s, %(to)s, %(a)s, %(r)s, clock_timestamp() "
+                "FROM chat_messages WHERE chat_id = %(c)s RETURNING *",
+                {"id": message_id or uuid4(), "c": chat_id, "t": text, "to": member and member.id, "a": attempt,
+                 "r": Jsonb(request or {})}).fetchone()
+            if attempt is not None:
+                return Sent(chat_id, m["id"], None, "telling")
+            if waits:
+                return Sent(chat_id, m["id"], None, "waiting")
+            try:
+                return Sent(chat_id, m["id"], self._start(conn, chat, m, look=not made))
+            except BaseException:          # a refused chat leaves no copy of the user's files behind
+                shutil.rmtree(self._root(chat_id) if made else self._root(chat_id) / "tasks" / str(m["position"]), ignore_errors=True)
+                raise
+
+    def _known(self, conn: psycopg.Connection, message_id: UUID, text: str) -> Sent | None:
+        m = conn.execute(f"SELECT m.*, {WAITS} AS waits FROM chat_messages m WHERE m.id = %s", (message_id,)).fetchone()
+        if m is None:
+            return None
+        if m["text"] != text:
+            raise ChatBusy("this id is that of another message already")
+        return Sent(m["chat_id"], m["id"], m["job_id"], "started" if m["job_id"] else "waiting" if m["waits"] else "telling")
+
+    def _member(self, conn: psycopg.Connection, chat_id: UUID, to: UUID | None) -> team.Member | None:
+        if to is None:
+            return None
+        m = team.get(conn, to)
+        if m is None or m.chat_id != chat_id:
+            raise ChatError("this project's swarm has no such agent")
+        if m.retired:
+            raise ChatError(f"{m.name} is from before you started anew, and takes no more messages")
+        return m
+
+    def _make(self, conn: psycopg.Connection, chat_id: UUID, text: str, folder: Path | None) -> dict:
+        root = self._root(chat_id)
+        shutil.rmtree(root, ignore_errors=True)    # left by a crash: no chat has it
         try:
-            if earlier:
-                base = _next_base(repo, earlier[-1], objects)
-            else:
-                shutil.rmtree(root, ignore_errors=True)    # left by a crash: no chat has it
-                left_out = make_repo(repo, folder, room)
-                chat = conn.execute(
-                    "INSERT INTO chats (id, tenant, title, folder, left_out, too_large) VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
-                    (chat_id, tenant, title_of(text), str(folder) if folder else None, left_out.secrets, left_out.large)).fetchone()
-                base = gate._git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-            write_task(task, base, build_prompt(text, earlier, chat["too_large"]))
-            job_id = submit(conn, task, f"chat-{chat_id}-{n}")
-        except BaseException:          # a refused chat leaves no copy of the user's files behind
-            shutil.rmtree(task.parent if earlier else root, ignore_errors=True)
+            left_out = make_repo(root / "repo", folder, self.room() if folder else None)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
             raise
-        conn.execute("INSERT INTO chat_messages (chat_id, position, text, base_commit, job_id) VALUES (%s, %s, %s, %s, %s)",
-                     (chat_id, n, text, base, job_id))
+        return conn.execute(
+            "INSERT INTO chats (id, tenant, title, folder, left_out, too_large) VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
+            (chat_id, self.tenant, title_of(text), str(folder) if folder else None, left_out.secrets, left_out.large)).fetchone()
+
+    def _next(self, conn: psycopg.Connection, chat_id: UUID) -> dict | None:
+        return conn.execute(f"SELECT m.* FROM chat_messages m WHERE m.chat_id = %s AND {WAITS} ORDER BY m.position LIMIT 1", (chat_id,)).fetchone()
+
+    def _keep_last(self, conn: psycopg.Connection, repo: Path, chat_id: UUID) -> None:
+        """The last round's result becomes a part of `main`: once, because then `main` is no longer what it started from."""
+        last = conn.execute(
+            "SELECT m.base_commit, j.outcome, (SELECT t.parent_digest FROM tasks t WHERE t.job_id = j.id AND t.kind = 'grade' "
+            "ORDER BY t.created_at, t.id LIMIT 1) AS finalist FROM chat_messages m JOIN jobs j ON j.id = m.job_id "
+            "WHERE m.chat_id = %s ORDER BY m.position DESC LIMIT 1", (chat_id,)).fetchone()
+        if last is None or last["outcome"] not in KEEP or not last["finalist"] or last["base_commit"] != _rev(repo, "refs/heads/main"):
+            return
+        try:
+            commit = commit_patch(repo, last["base_commit"], self.objects.get(last["finalist"]))
+        except (MissingObject, CorruptObject, RuntimeError) as e:
+            raise ChatError(f"the last result can no longer be read, so this chat cannot continue: {e}") from None
+        gate._git(repo, "update-ref", "refs/heads/main", commit)
+
+    def _look(self, conn: psycopg.Connection, chat: dict) -> Synced:
+        """What the next round starts from. No round may be open."""
+        repo = self._root(chat["id"]) / "repo"
+        self._keep_last(conn, repo, chat["id"])
+        if not chat["folder"]:
+            return Synced(_rev(repo, "refs/heads/main"), LeftOut(chat["left_out"], chat["too_large"]))
+        if not Path(chat["folder"]).is_dir():
+            raise ChatError(f"there is no folder {chat['folder']} any more")
+        found = sync(repo, Path(chat["folder"]), self.room())
+        conn.execute("UPDATE chats SET left_out = %s, too_large = %s WHERE id = %s", (found.left_out.secrets, found.left_out.large, chat["id"]))
+        return found
+
+    def _start(self, conn: psycopg.Connection, chat: dict, m: dict, *, look: bool = True) -> UUID:
+        repo = self._root(chat["id"]) / "repo"
+        now = self._look(conn, chat) if look else Synced(_rev(repo, "refs/heads/main"), LeftOut(chat["left_out"], chat["too_large"]))
+        task = self._root(chat["id"]) / "tasks" / str(m["position"]) / slug(m["text"])
+        write_task(task, now.base, build_prompt(m["text"], rounds(conn, chat["id"], chat["fresh_from"]), now.left_out.large))
+        job_id = self.submit(conn, task, f"chat-{chat['id']}-{m['position']}", m["request"])
+        # ahead: it starts from earlier results that are not in the folder, so its own one needs them there first
+        facts = now.facts() | ({"ahead": not same_files(repo, now.base, "refs/heads/folder")} if chat["folder"] else {})
+        conn.execute("UPDATE chat_messages SET job_id = %s, base_commit = %s, attempt_id = NULL, facts = %s WHERE id = %s",
+                     (job_id, now.base, Jsonb(facts), m["id"]))
         return job_id
+
+    def look_at_folder(self, conn: psycopg.Connection, chat_id: UUID) -> bool:
+        """Take over the folder now, because the person took a result or took one back. False: later, a round is open."""
+        with conn.transaction():
+            _lock(conn, chat_id)
+            chat = find(conn, self.tenant, chat_id)
+            if chat is None:
+                raise LookupError(str(chat_id))
+            if not chat["folder"] or conn.execute(OPEN_ROUND, (chat["id"],)).fetchone():
+                return False
+            self._look(conn, chat)
+            return True
+
+    def drop(self, conn: psycopg.Connection, chat_id: UUID, message_id: UUID) -> bool:
+        """Take back a message that waits. False if it is too late."""
+        with conn.transaction():
+            _lock(conn, chat_id)
+            return conn.execute(f"UPDATE chat_messages m SET dropped_at = %s WHERE m.chat_id = %s AND m.id = %s AND {WAITS}",
+                                (self.clock(), chat_id, message_id)).rowcount == 1
+
+    def start_anew(self, conn: psycopg.Connection, chat_id: UUID) -> None:
+        """Forget what was said: the next message goes to new agents. What was made stays."""
+        with conn.transaction():
+            _lock(conn, chat_id)
+            chat = find(conn, self.tenant, chat_id)
+            if chat is None:
+                raise LookupError(str(chat_id))
+            if conn.execute(OPEN_ROUND, (chat["id"],)).fetchone() or self._next(conn, chat["id"]):
+                raise ChatBusy("the swarm is still working; wait for it or stop it, then start anew")
+            conn.execute("UPDATE chats SET fresh_from = COALESCE((SELECT max(position) FROM chat_messages WHERE chat_id = %s), 0) WHERE id = %s",
+                         (chat["id"], chat["id"]))
+            conn.execute("UPDATE agents SET retired_at = %s WHERE chat_id = %s AND retired_at IS NULL", (self.clock(), chat["id"]))
+
+    def start_waiting(self, conn: psycopg.Connection) -> int:
+        """Start the next message of every swarm that has none open. How many started."""
+        started = 0
+        for r in conn.execute(f"SELECT DISTINCT m.chat_id FROM chat_messages m JOIN chats c ON c.id = m.chat_id WHERE c.tenant = %s AND {WAITS}",
+                              (self.tenant,)).fetchall():
+            m = None
+            try:
+                with conn.transaction():
+                    _lock(conn, r["chat_id"])
+                    m = self._next(conn, r["chat_id"])
+                    if m and not conn.execute(OPEN_ROUND, (r["chat_id"],)).fetchone() and not self._just_ended(conn, r["chat_id"]):
+                        self._start(conn, find(conn, self.tenant, r["chat_id"]), m)
+                        started += 1
+            except (ChatError, OSError, RuntimeError) as e:     # nobody waits for an answer: it is kept with the message
+                log.warning("a message of chat %s could not be started: %r", r["chat_id"], e)
+                conn.execute("UPDATE chat_messages SET dropped_at = %s, facts = %s WHERE id = %s", (self.clock(), Jsonb({"failed": str(e)}), m["id"]))
+        return started
+
+    def _just_ended(self, conn: psycopg.Connection, chat_id: UUID) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM outbox o JOIN chat_messages m ON m.job_id::text = o.payload->>'job_id' WHERE m.chat_id = %s "
+            "AND o.topic = 'job.closed' AND o.created_at > %s LIMIT 1", (chat_id, self.clock() - timedelta(seconds=REST_S))).fetchone() is not None
+
+
+class Driver:
+    """Starts the messages that waited, in swarmd."""
+
+    def __init__(self, conn_factory: Callable[[], psycopg.Connection], chats: Chats) -> None:
+        self.conn_factory, self.chats = conn_factory, chats
+
+    def run_forever(self, stop: threading.Event) -> None:
+        conn = None
+        while not stop.is_set():
+            try:
+                conn = conn or self.conn_factory()
+                self.chats.start_waiting(conn)
+            except Exception:  # noqa: BLE001 - keep going; the next step retries
+                log.exception("a waiting message could not be started")
+                if conn is not None:
+                    conn.close()
+                conn = None
+            stop.wait(STEP_S)
+        if conn is not None:
+            conn.close()
 
 
 def list_chats(conn: psycopg.Connection, tenant: str) -> list[dict]:
     """Latest activity first."""
     rows = conn.execute(
         """
-        SELECT c.id, c.title, c.folder, c.left_out, c.created_at, l.created_at AS last_at, l.position AS count,
+        SELECT c.id, c.title, c.folder, c.left_out, c.created_at, l.created_at AS last_at, n.count,
                l.job_id, j.state, j.outcome
-        FROM chats c JOIN LATERAL (SELECT * FROM chat_messages m WHERE m.chat_id = c.id
+        FROM chats c JOIN LATERAL (SELECT * FROM chat_messages m WHERE m.chat_id = c.id AND m.job_id IS NOT NULL
                                    ORDER BY position DESC LIMIT 1) l ON true
+        JOIN LATERAL (SELECT count(*) FROM chat_messages m WHERE m.chat_id = c.id AND m.job_id IS NOT NULL) n ON true
         JOIN jobs j ON j.id = l.job_id
-        WHERE c.tenant = %s ORDER BY l.created_at DESC, c.id LIMIT 200
+        WHERE c.tenant = %s AND c.merged_into IS NULL ORDER BY l.created_at DESC, c.id LIMIT 200
         """, (tenant,)).fetchall()
-    return [{"id": str(r["id"]), "title": r["title"], "folder": r["folder"], "left_out": r["left_out"],
+    return [{"id": str(r["id"]), "title": r["title"], "name": name_of(r), "folder": r["folder"], "left_out": r["left_out"],
              "created_at": r["created_at"].isoformat(), "last_at": r["last_at"].isoformat(), "messages": r["count"],
              "job_id": str(r["job_id"]), "working": r["state"] != "closed", "outcome": r["outcome"]} for r in rows]
 
 
+def name_of(chat: dict) -> str:
+    """A project is called like its folder."""
+    return Path(chat["folder"]).name or chat["folder"] if chat["folder"] else chat["title"]
+
+
 def show(conn: psycopg.Connection, tenant: str, chat_id: UUID) -> dict | None:
-    chat = conn.execute("SELECT * FROM chats WHERE id = %s AND tenant = %s", (chat_id, tenant)).fetchone()
+    chat = find(conn, tenant, chat_id)
     if chat is None:
         return None
-    return {"id": str(chat["id"]), "title": chat["title"], "folder": chat["folder"], "left_out": chat["left_out"],
-            "too_large": chat["too_large"],
+    said = conn.execute(
+        f"SELECT m.*, {WAITS} AS waits, j.state AS round, g.kind, g.nth FROM chat_messages m LEFT JOIN jobs j ON j.id = m.job_id "
+        "LEFT JOIN agents g ON g.id = m.to_agent WHERE m.chat_id = %s ORDER BY m.position", (chat["id"],)).fetchall()
+    return {"id": str(chat["id"]), "title": chat["title"], "name": name_of(chat), "folder": chat["folder"], "left_out": chat["left_out"],
+            "too_large": chat["too_large"], "fresh_from": chat["fresh_from"],
             "created_at": chat["created_at"].isoformat(),
-            "messages": [{"text": m["text"], "job_id": str(m["job_id"]), "at": m["created_at"].isoformat()}
-                         for m in messages(conn, chat_id)]}
+            "agents": [{"id": str(m.id), "name": m.name, "kind": m.kind, "source": m.source, "working": team.running(conn, m.id) is not None}
+                       for m in team.of_chat(conn, chat["id"])],
+            "messages": [message(m) for m in said]}
+
+
+def message(m: dict) -> dict:
+    state = ("started" if m["job_id"] else "told" if m["told_at"] else "failed" if m["facts"].get("failed") else
+             "dropped" if m["dropped_at"] else "waiting" if m["waits"] else "telling")
+    return {"id": str(m["id"]), "position": m["position"], "text": m["text"], "at": m["created_at"].isoformat(), "state": state,
+            "job_id": str(m["job_id"]) if m["job_id"] else None,
+            "attempt_id": str(m["attempt_id"]) if m["attempt_id"] else None,
+            "to": str(m["to_agent"]) if m["to_agent"] else None, "to_name": names.called(m["kind"], m["nth"]) if m["to_agent"] else None,
+            "told_at": m["told_at"].isoformat() if m["told_at"] else None, "facts": m["facts"]}

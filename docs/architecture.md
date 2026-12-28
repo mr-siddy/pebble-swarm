@@ -27,6 +27,19 @@ flowchart LR
     gateway --> ollama
 ```
 
+## A project and its swarm
+
+A project folder has one swarm: its agents, their logins and everything said about it. Each message leads to a round, which is a job as below, with one budget and one checked result.
+
+1. A message is stored first. If it is for an agent that is working, that agent is told at once. Otherwise, if a round is open, the message waits, and `swarmd` starts it when the round ends.
+2. The swarm looks at the folder again and merges what you changed there into its own copy. If you both changed the same lines, yours stay.
+3. The orchestrator gets the message. It is an agent like the others, but its changes are thrown away. It ends with a short plan that [`orchestrator.py`](../src/swarm/orchestrator.py) reads: answer, give work to agents, or let two try the same.
+4. Each agent gets its own task. Parts are put together by git, and one more agent checks the whole and settles what does not fit. What fails its check goes back to the agent that made it, at most twice.
+
+Agents last longer than their containers. The conversation that Claude Code or Codex keeps is copied out after each turn and put back before the next. To tell an agent something while it works, a small script in its container ([`talk_script.py`](../src/swarm/talk_script.py)) interrupts the CLI and goes on with your words.
+
+Jobs from `submit` and experiments belong to no project. They have no orchestrator.
+
 ## The life of one job
 
 1. **Submit.** The API checks the task folder, the cap and the sources, and stores the job. Its state is `open`.
@@ -49,22 +62,23 @@ All in [`src/swarm`](../src/swarm).
 | Module | What it does |
 | - | - |
 | `app_cli.py`, `cli.py` | the commands; they talk to `swarmd` over HTTP |
-| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that pass into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, the tree of the graph view, its columns and its drawing in `tui/graph.py`, a finished swarm as it was at some moment in `tui/replay.py` |
+| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that pass into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, an agent's terminal in `tui/terminal.py`, the line you write on in `tui/prompt.py`, the tree of the graph view, its columns and its drawing in `tui/graph.py`, a finished swarm as it was at some moment in `tui/replay.py` |
 | `local_setup.py`, `ollama.py`, `models.py` | `setup` and local models |
 | `service.py`, `install.py`, `doctor.py` | start, stop and check an installed app |
 | `daemon.py`, `api.py`, `webui.py` | `swarmd`, its HTTP API, the web app's sign-in |
 | `names.py` | what an agent is called: Flint, Opal, ... |
 | `detail.py` | What the web app draws: one swarm in full, and every swarm with its agents (`GET /world`) |
 | `runner.py`, `strategies.py` | moves each job forward; decides on the next session |
+| `orchestrator.py`, `team.py` | what an orchestrator is told and how its plan is read; the agents of a project |
 | `capacity.py` | measures the computer: how many agents fit, and how large a container and a project may be |
-| `session.py`, `agents.py`, `sandbox.py` | runs one agent in one container |
+| `session.py`, `agents.py`, `sandbox.py`, `talk_script.py` | runs one turn of an agent in one container, and tells it what you write meanwhile |
 | `activity.py` | what each agent does, step by step, read from its CLI's output while it runs; only shown, never trusted |
 | `vitals.py` | how each agent is doing: tokens, how full its context is, when its CLI compacts it, its container. From the CLI's output, and for Codex also from the record it keeps of its session. Only shown; what was not reported is left out |
 | `grader.py`, `gate.py` | checks a patch |
 | `gateway.py`, `gateway_policy.py`, `metering.py` | what agents may ask a model for, and what it costs |
 | `scheduler.py`, `leases.py`, `ledger.py`, `settlement.py` | starting sessions, leases, money, closing a job |
 | `receipts.py`, `bill.py` | the signed result |
-| `chats.py`, `experiments.py` | tasks typed in the web app; comparing strategies |
+| `chats.py`, `experiments.py` | a project's messages, its copy and its folder; comparing strategies |
 | `tui/running.py` | runs a command in the user's folder, outside any container, each time only after they have seen it and agreed; says "Running" once its address answers |
 | `relay.py` | lets containers on Linux reach a local model |
 | `resources.py` | finds Dockerfiles, prices, tasks and the web app, in a checkout or an installed package |
@@ -74,5 +88,5 @@ The Dockerfiles are in [`images`](../images), the tables in [`schema.sql`](../sr
 ## Where to start reading
 
 1. The text at the top of [`runner.py`](../src/swarm/runner.py): every step a job can take.
-2. [`strategies.py`](../src/swarm/strategies.py): how the four strategies differ. It has no input or output, so it is easy to follow and to test.
+2. [`strategies.py`](../src/swarm/strategies.py): how the four fixed strategies differ. It has no input or output, so it is easy to follow and to test.
 3. [`test_e2e_job.py`](../tests/test_e2e_job.py): a whole job, with a fake model.

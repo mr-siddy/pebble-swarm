@@ -371,6 +371,18 @@ def choose(sources: list[JobSource], role: str, turn: int, blocked: set[str], ru
     return min(free, key=load, default=None)
 
 
+def of_agent(sources: list[JobSource], name: str, blocked: set[str], running: Mapping[str, int]) -> JobSource | None:
+    """The source on which an agent that has a conversation goes on, or None to wait: its own one, as long as there is
+    one. If that has reached its limit, or is not one of `sources`, another kind of agent takes over its work, never
+    another login of the same CLI and nothing that may cost money when its own did not."""
+    own = next((s for s in sources if s.name == name), None)
+    if own is None:
+        return choose(sources, "work", 0, blocked, running)
+    if own.name not in blocked:
+        return own if running.get(own.name, 0) < own.max_parallel else None
+    return choose([s for s in sources if s.agent != own.agent and (s.subscription or s.kind == own.kind)], "work", 0, blocked, running)
+
+
 def blocked_names(conn: psycopg.Connection, sources: list[JobSource], now) -> set[str]:
     return {s.name for s in sources if metering.throttled_until(conn, s.supplier, now) is not None}
 

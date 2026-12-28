@@ -26,9 +26,11 @@ MAX_LINE = 1024 * 1024
 MAX_STEPS = 2_000                # of one agent; later ones are not recorded
 MAX_TEXT = 400
 MAX_DETAIL = 160
+MAX_OUTPUT = 3_000               # the end of what a command printed, or all that was said
 SHOWN = 300                      # the newest steps of an agent that the web app gets
 
 _SECRET = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+")
+_ESCAPES = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])")
 _TEST = re.compile(r"\b(pytest|unittest|tox|nox|(npm|pnpm|yarn)( run)? test|(go|cargo|make) test)\b")
 _RESULT = re.compile(r"\b\d+ (passed|failed|errors?|skipped|passing|failing)\b|\bno tests ran\b|^OK\b|^FAILED \(|^(ok|FAIL)\s+\S+\s|^test result:")
 _FAILED = re.compile(r"\b[1-9]\d* (failed|errors?|failing)\b|^FAILED \(|^FAIL\s|^test result: FAILED")
@@ -43,6 +45,7 @@ class Step:
     text: str                    # what was said, the file, or the command
     detail: str = ""             # `+2 −1`, or the last line a test printed
     ok: bool | None = None       # None: still running
+    output: str = ""             # what a command printed, or the whole of what was said if `text` is only its start
 
 
 def _clean(value: Any, limit: int) -> str:
@@ -50,6 +53,13 @@ def _clean(value: Any, limit: int) -> str:
     text = " ".join("".join(c for c in text[:limit * 8] if c.isprintable() or c.isspace()).split())
     text = _SECRET.sub("[hidden]", text)
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def _lines(value: Any, limit: int = MAX_OUTPUT) -> str:
+    """Text as it is, without what could move the cursor of a terminal; the end of it if it is long."""
+    text = _SECRET.sub("[hidden]", _ESCAPES.sub("", value if isinstance(value, str) else "")).replace("\r\n", "\n")
+    text = "\n".join("".join(c for c in line.split("\r")[-1].expandtabs(4) if c.isprintable()).rstrip() for line in text.split("\n")).strip("\n")
+    return text if len(text) <= limit else "…" + text[-limit:]
 
 
 def _short(command: str, repo: str) -> str:
@@ -95,6 +105,7 @@ class Reader:
         self._rest, self._skipping = b"", False
         self._open: dict[str, Step] = {}
         self._count = 0
+        self._part = 0          # Codex counts what it does from 0 again each time it goes on
 
     def feed(self, chunk: bytes) -> list[Step]:
         """The steps in the next piece of output, which may end anywhere."""
@@ -116,6 +127,8 @@ class Reader:
             if not isinstance(event, dict):
                 return []
             self._also(event)
+            if event.get("type") == "swarm.told":       # it was interrupted: what it was doing ended
+                return [s for key in list(self._open) for s in self.end(key, False, "interrupted")]
             return list(self._read(event, self))
         except (ValueError, TypeError, RecursionError):
             return []
@@ -129,14 +142,15 @@ class Reader:
             self._open[key] = Step(key, kind, text)
             yield self._open[key]
 
-    def end(self, key: Any, ok: bool, detail: str = "") -> Iterable[Step]:
+    def end(self, key: Any, ok: bool, detail: str = "", output: Any = "") -> Iterable[Step]:
         if isinstance(key, str) and (step := self._open.pop(key, None)):
-            yield replace(step, ok=ok, detail=detail)
+            yield replace(step, ok=ok, detail=detail, output=_lines(output))
 
     def say(self, text: Any) -> Iterable[Step]:
         key = f"say-{self._count}"
-        if list(self.start(key, "say", text)):
-            yield from self.end(key, True)
+        if started := list(self.start(key, "say", text)):
+            whole = _lines(text)
+            yield from self.end(key, True, output=whole if whole != started[0].text else "")
 
     def running(self, key: Any) -> Step | None:
         return self._open.get(key) if isinstance(key, str) else None
@@ -155,6 +169,11 @@ class Reader:
 _CLAUDE_TOOLS = {"Read": ("read", "file_path"), "Edit": ("edit", "file_path"), "Write": ("edit", "file_path"),
                  "NotebookEdit": ("edit", "notebook_path"), "Grep": ("search", "pattern"), "Glob": ("search", "pattern"),
                  "WebSearch": ("search", "query"), "WebFetch": ("search", "url")}
+
+
+# what Claude Code writes itself in place of a command's output
+_NOTHING = "(Bash completed with no output)"
+_INTERRUPTED = "The user doesn't want to proceed with this tool use."
 
 
 def _claude(event: dict, r: Reader) -> Iterable[Step]:
@@ -176,10 +195,14 @@ def _claude(event: dict, r: Reader) -> Iterable[Step]:
                 detail, ok = "", b.get("is_error") is not True
                 if step.kind == "edit":
                     detail = _changed(_dict(event.get("tool_use_result")))
+                said = b.get("content")
+                said = said if isinstance(said, str) else "\n".join(str(x.get("text", "")) for x in _dicts(said))
+                said = "" if said.strip() == _NOTHING else said
+                if not ok and said.startswith(_INTERRUPTED):        # the person wrote to it, or stopped it
+                    detail, said = "interrupted", ""
                 elif step.kind == "test":
-                    said = b.get("content")
-                    ok, detail = _tested(said if isinstance(said, str) else "\n".join(str(x.get("text", "")) for x in _dicts(said)), ok)
-                yield from r.end(step.key, ok, detail)
+                    ok, detail = _tested(said, ok)
+                yield from r.end(step.key, ok, detail, said if step.kind in ("run", "test") or not ok else "")
 
 
 def _changed(result: dict) -> str:
@@ -193,10 +216,14 @@ def _changed(result: dict) -> str:
 # ---- Codex: exec --json ----
 
 def _codex(event: dict, r: Reader) -> Iterable[Step]:
+    if event.get("type") == "thread.started":
+        r._part += 1
     item, over = _dict(event.get("item")), event.get("type") == "item.completed"
     if not over and event.get("type") != "item.started":
         return
     key, kind = item.get("id"), item.get("type")
+    if r._part > 1 and isinstance(key, str):
+        key = f"{r._part}-{key}"
     if kind == "agent_message":
         if over:
             yield from r.say(item.get("text"))
@@ -211,7 +238,8 @@ def _codex(event: dict, r: Reader) -> Iterable[Step]:
             yield from r.start(key, "search", item.get("query"))
     if over and (step := r.running(key)):
         failed = item.get("status") == "failed" or item.get("exit_code") not in (None, 0)
-        yield from r.end(key, *(_tested(item.get("aggregated_output"), not failed) if step.kind == "test" else (not failed, "")))
+        said = item.get("aggregated_output")
+        yield from r.end(key, *(_tested(said, not failed) if step.kind == "test" else (not failed, "")), said)
 
 
 def _unwrapped(command: Any) -> Any:
@@ -233,15 +261,15 @@ def store(conn: psycopg.Connection, attempt_id: UUID, steps: list[Step], now: da
         for s in steps:
             conn.execute(
                 """
-                INSERT INTO activity (attempt_id, key, kind, text, detail, ok, started_at, ended_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO activity (attempt_id, key, kind, text, detail, ok, output, started_at, ended_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (attempt_id, key) DO UPDATE
-                SET detail = EXCLUDED.detail, ok = EXCLUDED.ok, ended_at = EXCLUDED.ended_at
-                """, (attempt_id, s.key, s.kind, s.text, s.detail, s.ok, now, None if s.ok is None else now))
+                SET detail = EXCLUDED.detail, ok = EXCLUDED.ok, output = EXCLUDED.output, ended_at = EXCLUDED.ended_at
+                """, (attempt_id, s.key, s.kind, s.text, s.detail, s.ok, s.output, now, None if s.ok is None else now))
 
 
-def of_attempts(conn: psycopg.Connection, attempt_ids: list[UUID], limit: int = SHOWN) -> dict[UUID, list[dict]]:
-    """Each agent's newest steps, oldest first."""
+def of_attempts(conn: psycopg.Connection, attempt_ids: list[UUID], limit: int = SHOWN, output: bool = False) -> dict[UUID, list[dict]]:
+    """Each agent's newest steps, oldest first; with what commands printed only if `output`."""
     out: dict[UUID, list[dict]] = {}
     for r in conn.execute(
             """
@@ -250,5 +278,6 @@ def of_attempts(conn: psycopg.Connection, attempt_ids: list[UUID], limit: int = 
             """, (attempt_ids, limit)).fetchall():
         out.setdefault(r["attempt_id"], []).append({
             "id": r["id"], "kind": r["kind"], "text": r["text"], "detail": r["detail"], "ok": r["ok"],
-            "started_at": r["started_at"].isoformat(), "ended_at": r["ended_at"].isoformat() if r["ended_at"] else None})
+            "started_at": r["started_at"].isoformat(), "ended_at": r["ended_at"].isoformat() if r["ended_at"] else None,
+            **({"output": r["output"]} if output else {})})
     return out

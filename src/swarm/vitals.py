@@ -9,11 +9,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, Iterable
 from uuid import UUID
 
 import psycopg
 from psycopg.types.json import Jsonb
+
+from swarm.money import Usage
 
 MAX_CALLS = 20_000
 _SIZE = r"([\d.]+)\s?([km]?)"
@@ -64,11 +66,24 @@ class Vitals:
     memory_used: int = 0
     told_limit: int = 0             # the limit we gave Codex, if we gave it one
     _spare: int = 0
+    _before: tuple[int, int, int] = (0, 0, 0)       # tokens of the same conversation in earlier turns
     _answers: dict[str, list[int]] = field(default_factory=dict)
     _open: str | None = None        # the answer that is coming in
 
     def facts(self) -> dict[str, Any]:
         return {k: v for k, v in vars(self).items() if v and not k.startswith("_") and k != "told_limit"}
+
+    def goes_on(self, used: Iterable[Usage]) -> None:
+        """A conversation that lasts: the CLIs' own sums are of all of it."""
+        used = list(used)
+        cached = sum(u.cache_read_tokens for u in used)
+        self._before = (cached + sum(u.input_tokens + u.cache_write_tokens for u in used), cached, sum(u.output_tokens for u in used))
+
+    def _sum(self, sent: int, cached: int, output: int) -> None:
+        now = (sent, cached, output)
+        if all(a >= b for a, b in zip(now, self._before)):
+            sent, cached, output = (a - b for a, b in zip(now, self._before))
+        self.input, self.cached, self.output = max(self.input, sent), max(self.cached, cached), max(self.output, output)
 
     def limits(self, window: int, spare: int) -> None:
         self._spare, self.compact_at = spare, window - spare
@@ -121,8 +136,7 @@ class Vitals:
         used = [_dict(u) for u in by_model.values()]
         cached = sum(_n(u.get("cacheReadInputTokens")) for u in used)
         sent = cached + sum(_n(u.get("inputTokens")) + _n(u.get("cacheCreationInputTokens")) for u in used)
-        self.input, self.cached = max(self.input, sent), max(self.cached, cached)
-        self.output = max(self.output, sum(_n(u.get("outputTokens")) for u in used))
+        self._sum(sent, cached, sum(_n(u.get("outputTokens")) for u in used))
         self.window = _n(_dict(by_model.get(self.model)).get("contextWindow")) or self.window
 
     # ---- Codex: exec --json, and the record of the session under CODEX_HOME ----
@@ -149,8 +163,7 @@ class Vitals:
             self._codex_window(info.get("model_context_window"))
 
     def _codex_total(self, u: dict) -> None:
-        self.input, self.cached = max(self.input, _n(u.get("input_tokens"))), max(self.cached, _n(u.get("cached_input_tokens")))
-        self.output = max(self.output, _n(u.get("output_tokens")))
+        self._sum(_n(u.get("input_tokens")), _n(u.get("cached_input_tokens")), _n(u.get("output_tokens")))
 
     def _codex_window(self, window: Any) -> None:
         """Codex reports 95% of what the model takes, and compacts at 90% of it (measured with 0.179.0: not at
