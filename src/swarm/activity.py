@@ -30,6 +30,8 @@ SHOWN = 300                      # the newest steps of an agent that the web app
 
 _SECRET = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+")
 _TEST = re.compile(r"\b(pytest|unittest|tox|nox|(npm|pnpm|yarn)( run)? test|(go|cargo|make) test)\b")
+_RESULT = re.compile(r"\b\d+ (passed|failed|errors?|skipped|passing|failing)\b|\bno tests ran\b|^OK\b|^FAILED \(|^(ok|FAIL)\s+\S+\s|^test result:")
+_FAILED = re.compile(r"\b[1-9]\d* (failed|errors?|failing)\b|^FAILED \(|^FAIL\s|^test result: FAILED")
 _HERE = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1")
 _SHELL = re.compile(r"(/\S+/)?(ba|z)?sh")
 
@@ -77,13 +79,18 @@ def _dicts(value: Any) -> list[dict]:
     return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
 
 
-def _last_line(output: Any) -> str:
-    lines = [x.strip(" =") for x in output[-4_000:].splitlines()] if isinstance(output, str) else []
-    return _clean(next((x for x in reversed(lines) if x), ""), MAX_DETAIL)
+def _tested(output: Any, ok: bool) -> tuple[bool, str]:
+    """What a test run said: the last line with a count or a verdict, wherever other commands printed after it. The
+    exit code is that of the last command, so tests that failed before it are failed all the same."""
+    lines = [x.strip(" =") for x in output[-20_000:].splitlines()] if isinstance(output, str) else []
+    line = next((x for x in reversed(lines) if _RESULT.search(x)), "")
+    return ok and not _FAILED.search(line), _clean(line, MAX_DETAIL)
 
 
 class Reader:
-    def __init__(self, agent: str, repo: str = "/work/repo") -> None:
+    def __init__(self, agent: str, repo: str = "/work/repo", also: Callable[[dict], None] = lambda event: None) -> None:
+        """`also` gets every event, too (swarm.vitals)."""
+        self._also = also
         self._read, self._repo = READERS[agent], repo.rstrip("/") + "/"
         self._rest, self._skipping = b"", False
         self._open: dict[str, Step] = {}
@@ -106,7 +113,10 @@ class Reader:
     def _line(self, line: bytes) -> list[Step]:
         try:
             event = json.loads(line)
-            return list(self._read(event, self)) if isinstance(event, dict) else []
+            if not isinstance(event, dict):
+                return []
+            self._also(event)
+            return list(self._read(event, self))
         except (ValueError, TypeError, RecursionError):
             return []
 
@@ -163,14 +173,13 @@ def _claude(event: dict, r: Reader) -> Iterable[Step]:
     elif event.get("type") == "user":
         for b in blocks:
             if b.get("type") == "tool_result" and (step := r.running(b.get("tool_use_id"))):
-                detail = ""
+                detail, ok = "", b.get("is_error") is not True
                 if step.kind == "edit":
                     detail = _changed(_dict(event.get("tool_use_result")))
                 elif step.kind == "test":
                     said = b.get("content")
-                    detail = _last_line(said if isinstance(said, str) else
-                                        "\n".join(str(x.get("text", "")) for x in _dicts(said)))
-                yield from r.end(step.key, b.get("is_error") is not True, detail)
+                    ok, detail = _tested(said if isinstance(said, str) else "\n".join(str(x.get("text", "")) for x in _dicts(said)), ok)
+                yield from r.end(step.key, ok, detail)
 
 
 def _changed(result: dict) -> str:
@@ -202,7 +211,7 @@ def _codex(event: dict, r: Reader) -> Iterable[Step]:
             yield from r.start(key, "search", item.get("query"))
     if over and (step := r.running(key)):
         failed = item.get("status") == "failed" or item.get("exit_code") not in (None, 0)
-        yield from r.end(key, not failed, _last_line(item.get("aggregated_output")) if step.kind == "test" else "")
+        yield from r.end(key, *(_tested(item.get("aggregated_output"), not failed) if step.kind == "test" else (not failed, "")))
 
 
 def _unwrapped(command: Any) -> Any:

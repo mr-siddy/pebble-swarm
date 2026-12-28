@@ -105,3 +105,14 @@ def test_a_command_is_shown_without_the_files_it_writes():
     assert shown("cat > app.py <<'E'\nnever closed") == ("run", "cat > app.py")
     assert shown("cd /work/repo") == ("run", "cd /work/repo") and shown("ls -a") == ("run", "ls -a")
     assert shown("cd /work/repository && ls") == ("run", "cd /work/repository && ls")
+
+
+@pytest.mark.parametrize("output, exit_ok, want", [
+    ("1 failed, 11 passed in 0.21s\n", True, (False, "1 failed, 11 passed in 0.21s")),     # `pytest | tail` ends well all the same
+    ("==== 13 passed in 0.72s ====\n?? tests/__pycache__/\n", True, (True, "13 passed in 0.72s")),
+    ("Tests  24 passed (24)\nDuration 1s\n", True, (True, "Tests 24 passed (24)")), ("Ran 3 tests in 0.1s\n\nOK\n", True, (True, "OK")),
+    ("test result: ok. 5 passed; 0 failed; 0 ignored\n", True, (True, "test result: ok. 5 passed; 0 failed; 0 ignored")),
+    ("FAIL\texample.com/x\t0.1s\n", False, (False, "FAIL example.com/x 0.1s")), ("/usr/local/bin/npm\n", True, (True, "")),
+    (None, False, (False, ""))])
+def test_a_test_run_says_what_the_tests_said(output, exit_ok, want):
+    assert activity._tested(output, exit_ok) == want

@@ -18,6 +18,7 @@ from swarm.tui.logo import shade
 from swarm.tui.theme import AMBER, DOT, GREEN, LINE, MUTED, RED, SAND, SPINNER, TEAL, agent_colour
 
 SHOWN = 40              # swarms, the newest
+LIT = 12                # frames
 ITEMS = 3               # files or commands in one box
 ROOT = "pebble-swarm"
 GUTTER, TRUNK, RULE = 6, 1, 3       # between two columns: its width, and where the branch and the dotted line are
@@ -59,6 +60,7 @@ class Node:
     y: int = 0
     at: float = 0.0                 # y, but moving there
     grown: float = 1.0
+    lit: int = 0                    # something new came: it shines for some frames
 
     @property
     def h(self) -> int:
@@ -121,8 +123,9 @@ def _add(parent: Node, n: Node) -> Node:
 def _swarm(root: Node, s: dict, world: dict, d: dict | None, opened: dict[str, bool]) -> None:
     job, (mark, colour, words) = s["job_id"], feed.doing(s)
     busy, team = s["state"] != "closed", s["agents"]
-    about = Row([(words, colour, False)], feed.age(s, world["now"]))
-    n = _add(root, Node(job, "swarm", colour, [about], job=job, busy=busy, chat=s.get("chat_id")))
+    live = busy and d is not None
+    about = Row([(feed.orchestrator(d) if live else words, colour, False)], feed.age(s, s.get("now") or world["now"]), loose=live)
+    n = _add(root, Node(job, "swarm", colour, [about], job=job, busy=busy, chat=s.get("chat_id"), above="orchestrator" if busy else ""))
     if not is_open(s, world, opened):
         n.rows.insert(0, Row([(f"{mark} ", colour, True), (_one(feed.title(s["name"])), None, True)]))
         n.hidden = len(team)
@@ -160,6 +163,11 @@ def _agent(job: str, d: dict, a: dict, nth: int, opened: dict[str, bool]) -> Nod
              [Row([(f"{DOT} ", colour, True), (_one(a.get("name") or "Agent", 40), colour, True)], feed.lasted(d, a)),
               Row([(" · ".join(x for x in who if x), MUTED, False)]), now],
              job=job, agent=a["id"], busy=running, below="the result" if taken else "")
+    v = a.get("vitals") or {}
+    if v.get("input") or v.get("output"):
+        limit = v.get("compact_at") or v.get("window")
+        n.rows.insert(2, Row([(f"↑{feed.many(v.get('input', 0))} ↓{feed.many(v.get('output', 0))}", MUTED, False)],
+                             f"{min(100, 100 * v.get('context', 0) // limit)}% full" if limit and running else "", loose=running))
     work = _work(n, steps)
     if opened.get(n.id, running or taken):
         for w in work:
@@ -184,7 +192,7 @@ def _work(of: Node, steps: list[dict]) -> list[Node]:
         files = all(s["kind"] == "read" for s in all_)
         title = {"look": f"Read {_s(len(all_), 'file')}" if files else f"Looked at {_s(len(all_), 'thing')}",
                  "edit": f"Edited {_s(len(all_), 'file')}", "run": f"Ran {_s(len(all_), 'command')}",
-                 "test": "Tested once" if len(all_) == 1 else f"Tested {len(all_)} times"}[what]
+                 "test": "Testing" if len(all_) == 1 and going else "Tested once" if len(all_) == 1 else f"Tested {len(all_)} times"}[what]
         last = all_[-1]["ok"]
         colour = of.colour if what != "test" or last is None else GREEN if last else RED
         rows = [_item(s) for s in all_[-ITEMS:]]
@@ -257,7 +265,9 @@ class Layout:
         first = min((n.level for n in self.nodes.values() if n.id not in old), default=0)
         for n in self.nodes.values():
             if was := old.get(n.id):
-                n.at, n.grown = was.at, was.grown
+                n.at, n.grown, n.lit = was.at, was.grown, was.lit
+                if n.kind == "work" and n.rows != was.rows:
+                    n.lit = LIT
             else:
                 n.at, n.grown = n.y, -0.5 * (n.level - first)
 
@@ -317,6 +327,8 @@ class Layout:
                 moving = True
             if n.grown < 1:
                 n.grown, moving = min(1.0, n.grown + 0.25), True
+            if n.lit:
+                n.lit, moving = n.lit - 1, True
         return moving
 
     def settle(self) -> None:
@@ -353,6 +365,18 @@ THIN, THICK = "╭─╮│╰╯├┤", "┏━┓┃┗┛┣┫"
 JOINTS = {3: "│", 1: "│", 2: "│", 12: "─", 4: "─", 8: "─", 10: "╭", 9: "╰", 6: "╮", 5: "╯", 11: "├", 7: "┤", 14: "┬", 13: "┴", 15: "┼"}
 
 
+@dataclass
+class Flight:
+    """A message on its way along the lines."""
+    way: list[str]                  # the boxes it passes, from the sender on
+    colour: str
+    words: str                      # shown at the box it comes to
+    wait: int = 0                   # frames until it leaves
+    gone: float = 0.0               # cells
+
+    PACE, REST = 2.5, 35            # cells in a frame; frames its words stay
+
+
 class Picture:
     """The part of a tree that is on the screen."""
 
@@ -363,6 +387,55 @@ class Picture:
         self.boxes: dict[str, tuple[int, int, int, int]] = {}       # on the screen: x, y, width, height
         self.cells: list[list[str]] = []
         self.looks: list[list[Style]] = []
+        self.flights: list[Flight] = []
+        self.arrived: dict[str, tuple[str, str, int]] = {}         # box: words, colour, frames left
+
+    # ---- messages
+
+    def send(self, layout: Layout, a: str, b: str, colour: str, words: str, wait: int = 0) -> None:
+        """Let a message go from one box to another, over the boxes between them."""
+        nodes = layout.nodes
+        if a not in nodes or b not in nodes or a == b:
+            return
+        up, down = [a], [b]
+        while up[-1] not in down and (p := nodes[up[-1]].parent):
+            up.append(p.id)
+        while down[-1] not in up and (p := nodes[down[-1]].parent):
+            down.append(p.id)
+        if down[-1] in up:
+            self.flights.append(Flight(up[:up.index(down[-1]) + 1] + down[-2::-1], colour, words, wait))
+
+    def _fly(self, layout: Layout) -> None:
+        for f in list(self.flights):
+            if any(i not in layout.nodes for i in f.way):
+                self.flights.remove(f)
+                continue
+            if f.wait > 0 or any(layout.nodes[i].grown < 1 for i in f.way):
+                f.wait = max(0, f.wait - 1)
+                continue
+            path: list[tuple[int, int]] = []
+            for a, b in zip(f.way, f.way[1:]):
+                down = layout.nodes[b].parent is layout.nodes[a]
+                cells = self._way(a if down else b, b if down else a)
+                path += cells if down else cells[::-1]
+            at = int(f.gone)
+            for i, (x, y) in enumerate(path[max(0, at - 4):at + 1]):
+                head = i == min(4, at)
+                self.put(x, y, "◆" if head else "━" if self._is(x, y, "─━") else "┃" if self._is(x, y, "│┃") else "•", _style(_bright(f.colour), None, True))
+            f.gone += Flight.PACE
+            if f.gone >= len(path):
+                self.flights.remove(f)
+                self.arrived[f.way[-1]] = (f.words, f.colour, Flight.REST)
+
+    def _is(self, x: int, y: int, what: str) -> bool:
+        return 0 <= x < self.w and 0 <= y < self.h and self.cells[y][x] != "" and self.cells[y][x] in what
+
+    def _way(self, parent: str, kid: str) -> list[tuple[int, int]]:
+        """The cells of the line from a box to one that hangs on it."""
+        (x, y, w, h), (kx, ky, _, kh) = self.boxes[parent], self.boxes[kid]
+        start, mid, to, trunk = x + w, y + h // 2, ky + kh // 2, x + w + TRUNK
+        ahead = 1 if to >= mid else -1
+        return [(start + i, mid) for i in range(TRUNK)] + [(trunk, r) for r in range(mid, to + ahead, ahead)] + [(i, to) for i in range(trunk + 1, kx)]
 
     # ---- where to look
 
@@ -392,6 +465,11 @@ class Picture:
         self.hold(layout)
 
     def step(self) -> bool:
+        resting = bool(self.flights or self.arrived)
+        self.arrived = {k: (words, colour, left - 1) for k, (words, colour, left) in self.arrived.items() if left > 1}
+        return self._turn() or resting
+
+    def _turn(self) -> bool:
         if (self.x, self.y) == (self.to_x, self.to_y):
             return False
         dx, dy = self.to_x - self.x, self.to_y - self.y
@@ -442,6 +520,7 @@ class Picture:
                 self._branch(n, way, tick)
             for n in layout.nodes.values():
                 self._box(n, n.id == chosen, tick)
+            self._fly(layout)
             self._titles(layout, ox)
         return [self._row(y) for y in range(self.h)]
 
@@ -525,7 +604,9 @@ class Picture:
                 + [(i, to) for i in range(trunk + 1, trunk + 1 + int((kx - trunk - 1) * min(1.0, k.grown * 2)))]
             for i, (px, py) in enumerate(path):
                 shared = i < len(path) - (kx - trunk - 1)
-                if k.busy:
+                if k.lit:
+                    look = _style(_bright(k.colour), None, True)
+                elif k.busy:
                     look = _style(_bright(k.colour), None, True) if (i - tick) % 8 < 3 else _style(k.colour)
                 elif k.id in way:
                     look = _style(None, None, True)
@@ -540,7 +621,7 @@ class Picture:
         w = min(w, int(w * (n.grown * 2 - 1)))      # it unfolds to the right, after its line has come
         if w < 2 or y >= self.h or y + h <= HEAD:
             return
-        edge = _style(_bright(n.colour) if mine else n.colour, None, mine)
+        edge = _style(_bright(n.colour) if mine or n.lit else n.colour, None, mine or n.lit > 0)
         bg = CHOSEN if mine else None
         tl, line, tr, side, bl, br, out, into = THICK if mine else THIN
         self.put(x, y, tl + line * (w - 2) + tr, edge)
@@ -559,7 +640,10 @@ class Picture:
                 self.put(x + 2, y, f" {clip(n.above, w - 6)} ", _style(None if n.kind == "work" else n.colour, None, n.kind == "work"))
             if n.hidden and n.kids:         # its line is taken by who went on from it
                 self.put(x + 2, y + h - 1, f" +{n.hidden} ", _style(n.colour, None, True))
-            if n.below:
+            if n.id in self.arrived:
+                words, colour, _ = self.arrived[n.id]
+                self.put(x + 2, y + h - 1, f" {clip('◆ ' + words, w - 6)} ", _style(_bright(colour), None, True))
+            elif n.below:
                 words = f" {clip('✓ ' + n.below, w - 6)} "
                 self.put(x + w - 2 - cell_len(words), y + h - 1, words, _style(TEAL, None, True))
 

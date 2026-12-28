@@ -3,10 +3,12 @@ and Graph, a tree of all of them. All of it is read from swarmd again and again 
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING
 
 from rich.console import Group
 from rich.markdown import Markdown
+from rich.padding import Padding
 from rich.syntax import Syntax
 from rich.text import Text
 from textual import events, on, work
@@ -19,14 +21,14 @@ from textual.widget import Widget
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
-from swarm.tui import feed, graph, patches
+from swarm.tui import feed, graph, patches, replay
 from swarm.tui.client import ApiError
 from swarm.tui.theme import AMBER, DOT, GREEN, MUTED, RED, SAND, SPINNER, agent_colour
 
 if TYPE_CHECKING:
     from swarm.tui.app import SwarmApp
 
-LOOK_S, FRAME_S = 1.0, 0.1
+LOOK_S, LIVE_S, FRAME_S = 1.0, 0.5, 0.1        # between two looks; while a swarm works; between two pictures
 VIEWS = (("chat", "Chat"), ("agents", "Agents"), ("graph", "Graph"))
 
 
@@ -35,9 +37,17 @@ class Bar(Static):
 
     def __init__(self, here: str) -> None:
         super().__init__(classes="bar", markup=False)
-        self.here = here
+        self.here, self.until = here, 0.0
+
+    def hint(self, words: str) -> None:
+        """An answer to a key; it stays for a moment."""
+        self.until = 0.0
+        self.tell(Text(words, AMBER))
+        self.until = time.monotonic() + 3
 
     def tell(self, facts: Text | str = "") -> None:
+        if time.monotonic() < self.until:
+            return
         line = Text(no_wrap=True, overflow="ellipsis")
         for name, label in VIEWS:
             line.append(f" {label} ", "bold reverse" if name == self.here else MUTED)
@@ -55,7 +65,7 @@ class Bar(Static):
 
 
 class View(Screen):
-    """A screen that asks for its facts again every second while it is in front."""
+    """A screen that asks for its facts again and again while it is in front."""
     app: "SwarmApp"
     BINDINGS = [Binding("escape", "back", show=False), Binding("tab", "app.turn(1)", show=False, priority=True)]
 
@@ -87,7 +97,8 @@ class View(Screen):
                 if self.in_front():         # it may have been left meanwhile
                     self.draw()
             try:
-                await asyncio.wait_for(self.wake.wait(), LOOK_S)
+                live = self.app.world and any(s["state"] != "closed" for s in self.app.world["swarms"])
+                await asyncio.wait_for(self.wake.wait(), LIVE_S if live else LOOK_S)
             except TimeoutError:
                 pass
 
@@ -111,15 +122,29 @@ def swarm_row(s: dict, now: str, tick: int) -> Text:
                          (f"  {words}", colour), (f" · {_s(len(s['agents']), 'agent')} · {age}", MUTED), no_wrap=True, overflow="ellipsis")
 
 
-def agent_row(d: dict, a: dict, nth: int, tick: int) -> Text:
-    working = a["state"] == "running"
-    words, colour = feed.verdict(d, a)
-    steps = a.get("steps") or []
-    out = Text.assemble((SPINNER[tick % len(SPINNER)] if working else DOT, agent_colour(nth)), " ",
-                        (feed.clean(a.get("name") or "Agent", 40), f"bold {agent_colour(nth)}"), (f"  {feed.lasted(d, a)}", MUTED),
-                        "\n  ", (" · ".join(x for x in (feed.program(d, a), feed.clean(a["source"], 60)) if x), MUTED), "\n  ",
-                        no_wrap=True, overflow="ellipsis")
-    return out.append_text(feed.step(steps[-1])) if working and steps else out.append(words, colour)
+def agent_lines(d: dict, a: dict, nth: int, tick: int = 0) -> list[Text]:
+    """Who an agent is, what runs it, and what it does now or what became of it."""
+    working, colour = a["state"] == "running", agent_colour(nth)
+    words, tone = feed.verdict(d, a)
+    steps, version = a.get("steps") or [], feed.clean((a.get("vitals") or {}).get("program"), 40)
+    runs = " ".join(x for x in (feed.program(d, a), version) if x)
+    why = feed.reason(d, a)
+    return [Text.assemble((SPINNER[tick % len(SPINNER)] if working else DOT, colour), " ",
+                          (feed.clean(a.get("name") or "Agent", 40), f"bold {colour}"), (f"  {feed.lasted(d, a)}", MUTED)),
+            Text(" · ".join(x for x in (runs, feed.clean(a["source"], 60)) if x), MUTED),
+            feed.step(steps[-1]) if working and steps else Text(f"{words}: {why}" if why else words, tone)]
+
+
+def agent_row(d: dict, a: dict, nth: int, tick: int, full: bool = True) -> Text:
+    who, runs, now = agent_lines(d, a, nth, tick)
+    from_ = feed.given(d, a)
+    lines = [runs, *([Text.assemble(("checks  " if feed.checks(d, a) else "went on ", MUTED), from_)] if from_ else []),
+             *feed.stats(d, a, agent_colour(nth)), now] if full else [runs, now]
+    out = Text("\n  ").join([who, *lines])
+    if full:
+        out.append("\n")
+    out.no_wrap, out.overflow = True, "ellipsis"
+    return out
 
 
 def step_row(a: dict, s: dict, wrap: bool = False) -> Text:
@@ -216,7 +241,11 @@ class Agents(View):
         team = feed.agents(d) if d else []
         if team and self.app.agent not in [a["id"] for a in team]:
             self.app.agent = next((a for a in team if a["state"] == "running"), team[0])["id"]
-        self.column("team").fill([(a["id"], agent_row(d or {}, a, i, self.app.tick)) for i, a in enumerate(team)], self.app.agent)
+        rows = [(a["id"], agent_row(d or {}, a, i, self.app.tick)) for i, a in enumerate(team)]
+        column = self.column("team")
+        if sum(len(text.split("\n", allow_blank=True)) for _, text in rows) > column.size.height > 0:        # then only the chosen one in full
+            rows = [(k, text if k == self.app.agent else agent_row(d or {}, a, i, self.app.tick, full=False)) for i, ((k, text), a) in enumerate(zip(rows, team))]
+        column.fill(rows, self.app.agent)
         a = next((a for a in team if a["id"] == self.app.agent), None)
         steps = (a.get("steps") or []) if a else []
         ids = [str(s["id"]) for s in steps]
@@ -349,6 +378,10 @@ class Panel(View):
                  _s(len(calls), "model call") if calls else "", f"{'checks' if feed.checks(d, a) else 'built on'} {feed.clean(by.get('name'), 40)}'s changes" if by else ""]
         out = Text.assemble((f"{DOT} ", agent_colour(nth)), (feed.clean(a.get("name") or "Agent", 40), f"bold {agent_colour(nth)}"),
                             "  ", feed.verdict(d, a), "\n", ("  " + " · ".join(f for f in facts if f), MUTED), "\n")
+        if why := feed.reason(d, a):
+            out.append(f"  {why}\n", RED)
+        for line in feed.stats(d, a, agent_colour(nth)):
+            out.append("  ").append_text(line).append("\n")
         if goal := feed.clean(d.get("goal"), 1_500):
             out.append("\nTask\n", "bold").append(goal + "\n")
         out.append("\nWork\n" if a.get("steps") else "\nIts steps were not recorded\n" if a["state"] != "running" else "\nStarting\n",
@@ -378,7 +411,7 @@ class Panel(View):
         if self.patch:
             self.app.push_screen(DiffScreen(self.patch))
         else:
-            self.query_one(Bar).tell(Text("This agent has no changes to show", AMBER))
+            self.query_one(Bar).hint("This agent has no changes to show")
 
     def action_back(self) -> None:
         self.app.pop_screen()
@@ -398,6 +431,67 @@ class DiffScreen(Screen):
 
     def on_mount(self) -> None:
         self.query_one(VerticalScroll).focus()
+
+
+# ---------------------------------------------------------------- messages
+
+
+def messages(d: dict | None, room: int) -> Text:
+    """Who told whom what in a swarm: the newest, under a title."""
+    said = (d or {}).get("messages") or []
+    out = Text.assemble(("Messages", "bold"), no_wrap=True, overflow="ellipsis")
+    if not said:
+        return out.append("  Loading" if d is None else "  none yet", MUTED)
+    kept = said[-max(1, room - 1):]
+    out.append(f"  {len(said) - len(kept)} earlier, m shows all" if len(said) > len(kept) else "  m shows them with all notes", MUTED)
+    for m in kept:
+        out.append("\n").append_text(feed.message(d or {}, m))
+    return out
+
+
+class Talk(View):
+    """Everything that was said in one swarm, with the notes the agents wrote for each other."""
+
+    def __init__(self, job: str) -> None:
+        super().__init__()
+        self.job, self.told = job, ""
+
+    def compose(self) -> ComposeResult:
+        yield Bar("graph")
+        with VerticalScroll():
+            yield Static(id="all", markup=False)
+        yield Static("↑↓ scroll · tab next view · esc back", classes="keys")
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        self.query_one(VerticalScroll).focus()
+
+    async def look(self) -> None:
+        await self.app.load_detail(self.job)
+
+    def draw(self) -> None:
+        d, bar = self.app.details.get(self.job), self.query_one(Bar)
+        if self.trouble or not d:
+            return bar.tell(Text(self.trouble or "Loading", AMBER))
+        bar.tell(feed.title(d.get("name")))
+        told = str([(m["id"], m["good"]) for m in d.get("messages", [])]) + d["state"]
+        if told == self.told:
+            return
+        self.told, box = told, self.query_one(VerticalScroll)
+        low, first = box.scroll_offset.y >= box.max_scroll_y - 1, not self.query_one("#all", Static).size.height
+        notes = {a["id"]: feed.clean(a.get("notes"), 8_000).strip() for a in feed.agents(d)}
+        out: list = [Text("Task", "bold"), Text(feed.clean(d.get("goal"), 1_500) + "\n")]
+        out.append(Text("Agents do not talk to each other directly. The swarm hands the changes and notes of one on to the next.\n", MUTED))
+        for m in d.get("messages", []):
+            out.append(feed.message(d, m))
+            if m["kind"] == "done" and notes.get(m["from"]):
+                out.append(Padding(Markdown(notes[m["from"]], hyperlinks=False), (0, 2, 1, 8)))
+        self.query_one("#all", Static).update(Group(*out))
+        if low and not first:
+            self.call_after_refresh(lambda: box.scroll_end(animate=False))
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
 
 
 # ---------------------------------------------------------------- the graph
@@ -434,17 +528,21 @@ class Graph(View):
     BINDINGS = [*(Binding(k, f"go({x},{y})", show=False) for k, x, y in (("left", -1, 0), ("right", 1, 0), ("up", 0, -1), ("down", 0, 1))),
                 Binding("enter", "enter", show=False), Binding("space", "fold", show=False),
                 Binding("plus,equals_sign", "deeper(1)", show=False), Binding("minus", "deeper(-1)", show=False),
-                Binding("a", "agents", show=False)]
+                Binding("a", "agents", show=False), Binding("m", "messages", show=False), Binding("r", "replay", show=False)]
 
     def __init__(self, job: str | None = None) -> None:
         super().__init__()
         self.chosen: str | None = job
         self.layout_, self.picture = graph.Layout(), graph.Picture()
         self.stale, self.free = True, False         # free: the person scrolled away from the chosen box
+        self.seen: dict[str, set[str]] = {}         # the messages of each swarm that were on their way already
+        self.now_shown: tuple[dict | None, dict[str, dict]] = None, {}
+        self.again: tuple[str, float, float] | None = None      # a swarm that is shown once more: since when, how fast
 
     def compose(self) -> ComposeResult:
         yield Bar("graph")
         yield Canvas()
+        yield Static(id="talk", markup=False)
         yield Static(id="about", markup=False)
         yield Static(id="keys", classes="keys")
 
@@ -463,13 +561,55 @@ class Graph(View):
 
     async def look(self) -> None:
         await self.app.load_world()
-        w = self.app.world
-        await asyncio.gather(*(self.app.load_detail(s["job_id"]) for s in graph.shown(w) if graph.is_open(s, w, self.app.opened)))
+        w, here = self.app.world, self.node.job if self.node else ""
+        await asyncio.gather(*(self.app.load_detail(s["job_id"]) for s in graph.shown(w)
+                               if graph.is_open(s, w, self.app.opened) or s["job_id"] == here))
+
+    def facts(self) -> tuple[dict | None, dict[str, dict]]:
+        """What to show: how it is now, or how the swarm that is shown once more was at that time."""
+        w, details = self.app.world, self.app.details
+        if not self.again or not w:
+            return w, details
+        job, since, fast = self.again
+        d, s = details.get(job), next((s for s in w["swarms"] if s["job_id"] == job), None)
+        if not d or not s or not (span := replay.span(d)):
+            self.again = None
+            return w, details
+        t = replay.later(span[0], (time.monotonic() - since) * fast)
+        then, entry = replay.at(d, s, t)
+        if t > replay.later(span[1], 4 * fast):         # its last message arrives first
+            self.again = None
+        return w | {"swarms": [entry if x is s else x for x in w["swarms"]]}, details | {job: then}
+
+    def tell(self, details: dict[str, dict]) -> None:
+        """Send what is new between the boxes on its way."""
+        for job, d in details.items():
+            if job not in self.layout_.nodes or "messages" not in d:
+                continue
+            said, first = d["messages"], job not in self.seen
+            seen = self.seen.setdefault(job, set())
+            fresh = [m for m in said if m["id"] not in seen]
+            seen.update(m["id"] for m in said)
+            if first:           # what was said before this view was opened is not news
+                now = feed.when(d.get("now"))
+                fresh = [m for m in fresh if d.get("state") != "closed" and now and (now - feed.when(m["at"])).total_seconds() < 3]
+            who = feed.names(d)
+            box = {None: job, "you": graph.ROOT} | {i: f"{job}/{i}" for i in who}
+            for n, m in enumerate(fresh[-8:]):
+                words = {"check": "passed" if m["good"] else "did not pass", "lost": "stopped", "result": "the result"}.get(m["kind"], feed.clean(m["text"], 60))
+                a, b = box.get(m["from"], ""), box.get(m["to"], "")
+                self.picture.send(self.layout_, a, b, who.get(m["from"], ("", RED if m["good"] is False else GREEN))[1], words, wait=n * 5)
+                for i in m["of"][1:] if m["kind"] == "task" else []:       # the first one's changes come along the same line
+                    self.picture.send(self.layout_, box.get(i, ""), b, who[i][1] if i in who else SAND, "notes", wait=n * 5 + 8)
 
     def draw(self) -> None:
-        w, bar, canvas = self.app.world, self.query_one(Bar), self.query_one(Canvas)
+        (w, details), bar, canvas = self.facts(), self.query_one(Bar), self.query_one(Canvas)
+        self.now_shown = w, details
         if self.trouble or not w:
             bar.tell(Text(self.trouble or "Loading", AMBER))
+        elif self.again:
+            fast = self.again[2]
+            bar.tell(Text(f"Replay of a finished swarm, {f'{fast:.0f} times as fast' if fast >= 1.5 else 'as fast as it was'} · r stops it", AMBER))
         elif w["swarms"]:
             busy = [s for s in w["swarms"] if s["state"] != "closed"]
             agents = sum(a["state"] == "running" for s in busy for a in s["agents"])
@@ -479,7 +619,7 @@ class Graph(View):
         if not w or not canvas.size.width:
             return
         self.picture.w, self.picture.h = canvas.size
-        self.layout_.show(graph.tree(w, self.app.details, self.app.opened), self.picture.w)
+        self.layout_.show(graph.tree(w, details, self.app.opened), self.picture.w)
         nodes = self.layout_.nodes
         if self.chosen not in nodes and nodes:
             up = (self.chosen or "").rpartition("/")[0]         # its branch was closed
@@ -488,12 +628,15 @@ class Graph(View):
         if self.chosen in nodes and not self.free:
             self.picture.reveal(self.layout_, self.chosen)
         self.picture.hold(self.layout_)
+        self.tell(details)
         self.say()
         self.stale = True
 
     def frame(self) -> None:
         if not self.in_front() or not (canvas := self.query_one(Canvas)).size.width or not self.picture.w:
             return
+        if self.again and self.app.tick % 3 == 0:
+            self.draw()
         moved = self.layout_.step() | self.picture.step()
         if moved or self.stale or any(n.busy for n in self.layout_.nodes.values()):
             self.stale = False
@@ -507,17 +650,18 @@ class Graph(View):
     def say(self) -> None:
         """What the chosen box is, in full."""
         n, line = self.node, Text(no_wrap=True, overflow="ellipsis")
-        d = self.app.details.get(n.job) if n else None
+        world, details = self.now_shown
+        d = details.get(n.job) if n else None
         a = next((a for a in feed.agents(d) if a["id"] == n.agent), None) if n and d else None
-        s = next((s for s in self.app.world["swarms"] if n and s["job_id"] == n.job), None) if self.app.world else None
+        s = next((s for s in world["swarms"] if n and s["job_id"] == n.job), None) if world else None
+        self.talk(world, details, n)
         if n and n.kind == "swarm" and d:
             line = Text(" ".join(feed.clean(d.get("goal"), 1_200).split()))
         elif n and n.kind == "swarm" and s:
-            line = swarm_row(s, self.app.world["now"], 0)
+            line = swarm_row(s, s.get("now") or world["now"], 0)
         elif n and d and a and n.kind == "agent":
-            line = agent_row(d, a, feed.agents(d).index(a), 0)
-            parts = line.split("\n")
-            line = Text("  ").join(parts[:2]).append("\n").append_text(parts[2])
+            who, runs, now = agent_lines(d, a, feed.agents(d).index(a))
+            line = Text("  ").join([who, runs, *([from_] if (from_ := feed.given(d, a)) else [])]).append("\n").append_text(now)
             line.no_wrap, line.overflow = True, "ellipsis"
         elif n and a and n.kind == "work":
             last = next((s for s in reversed(a.get("steps") or []) if str(s["id"]) == n.step), None)
@@ -525,13 +669,23 @@ class Graph(View):
                 line = Text.assemble((feed.clean(a.get("name"), 40), "bold"), "  ", feed.step(last))
         self.query_one("#about", Static).update(line)
         enter = "enter shows all it did · " if n and n.kind in ("agent", "work") else ""
-        keys = Text(f"arrows move · space opens and closes · {enter}+ − whole levels · esc chat    ", MUTED, no_wrap=True, overflow="ellipsis")
+        keys = Text(f"arrows move · space opens and closes · {enter}m messages · {'r replay · ' if s and s['state'] == 'closed' or self.again else ''}+ − whole levels · ↑↓ tokens in, out · esc chat    ", MUTED, no_wrap=True, overflow="ellipsis")
         chats = [k.chat for k in self.layout_.nodes.values() if k.chat]
         if len(chats) > len(set(chats)):
             keys.append("┆", SAND).append(" same conversation", MUTED)
         self.query_one("#keys", Static).update(keys)
 
+    def talk(self, world: dict | None, details: dict[str, dict], n: graph.Node | None) -> None:
+        """The newest messages of the chosen swarm, in as many lines as the screen has to spare."""
+        pane, room = self.query_one("#talk", Static), min(14, self.size.height // 5) if self.size.height >= 28 else 0
+        pane.display, pane.styles.height = room > 0, max(room, 1)
+        job = n.job if n and n.job else world["swarms"][-1]["job_id"] if world and world["swarms"] else ""
+        if room and job:
+            pane.update(messages(details.get(job), room - 1))
+
     def choose(self, node: str) -> None:
+        if (new := self.layout_.nodes[node].job) and new not in self.app.details:
+            self.wake.set()             # its messages have to be read
         self.chosen, self.stale, self.free = node, True, False
         self.picture.reveal(self.layout_, node)
         self.say()
@@ -591,6 +745,25 @@ class Graph(View):
         elif n.agent:
             self.app.job, self.app.agent = n.job, n.agent
             self.app.push_screen(Panel(n.job, n.agent, n.step))
+
+    def action_messages(self) -> None:
+        job = self.node.job if self.node and self.node.job else self.app.world["swarms"][-1]["job_id"] if self.app.world and self.app.world["swarms"] else ""
+        if job:
+            self.app.push_screen(Talk(job))
+
+    def action_replay(self) -> None:
+        """Show a finished swarm once more, from its first message to its result."""
+        d = self.app.details.get(self.node.job) if self.node else None
+        if self.again:
+            self.again = None
+        elif d and d.get("state") == "closed" and replay.span(d):
+            job = self.node.job             # type: ignore[union-attr]
+            self.again = (job, time.monotonic(), replay.speed(d))
+            self.seen[job], self.app.opened[job], self.chosen, self.free = set(), True, job, False
+            for i in [i for i in self.app.opened if i.startswith(f"{job}/")]:
+                del self.app.opened[i]          # agents open while they work
+        self.picture.flights, self.picture.arrived = [], {}
+        self.draw()
 
     def action_agents(self) -> None:
         if (n := self.node) and n.job:

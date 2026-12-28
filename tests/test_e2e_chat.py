@@ -1,6 +1,7 @@
 """A chat end to end: swarmd, real Claude Code in its container, the fake provider, the real grader."""
 from __future__ import annotations
 
+import time
 from uuid import uuid4
 
 import httpx
@@ -57,21 +58,39 @@ def test_a_conversation(swarmd, fake_stack, tmp_path):  # noqa: F811
 
 def test_every_kind_of_agent_works_and_another_one_checks(swarmd, fake_stack, tmp_path):  # noqa: F811
     """Two Claude sources and a Codex one that was connected last. The fake model only knows Claude's tools: what
-    Codex is told to run fails, so as a builder it makes nothing, and as the checker it leaves the result alone."""
+    writes the file fails in Codex, so as a builder it makes nothing, and as the checker it leaves the result alone."""
     swarmd.start()
     http = httpx.Client(base_url=swarmd.api, headers=swarmd.headers, timeout=30)
     for agent, name in (("claude", "one"), ("claude", "two"), ("codex", "last")):
         r = http.post("/sources", json={"kind": "api", "agent": agent, "name": name})
         assert r.status_code == 200, r.text
     fake_stack.script(turns=[
-        {"tool_calls": [{"name": "Bash", "input": {"command": "sleep 3; echo 'x = 1' > made.py", "description": "Write it"}}],
+        {"tool_calls": [{"name": "Bash", "input": {"command": "sleep 3; echo 'x = 1' > made.py", "description": "Write it"}},
+                        {"name": "exec_command", "input": {"cmd": "sleep 3"}}],
          "input_tokens": 900, "output_tokens": 100}, {"text": "It is there.", "input_tokens": 600, "output_tokens": 20}])
     r = http.post("/chats", json={"id": str(uuid4()), "text": "Make made.py", "strategy": "adaptive_swarm", "cap_usd": "10"})
     job = r.json()["job_id"]
-    assert swarmd.wait_closed(job, 240)["outcome"] == "accepted", swarmd.dump(job)
+    seen, until = [], time.monotonic() + 240
+    while time.monotonic() < until and (d := http.get(f"/jobs/{job}/detail").json())["state"] != "closed":
+        seen += [x["vitals"] for x in d["attempts"] if x["kind"] == "explore" and x["state"] == "running"]
+        time.sleep(0.3)
+    assert swarmd.wait_closed(job, 5)["outcome"] == "accepted", swarmd.dump(job)
     job_checks(swarmd.database_url, job, swarmd.home)
     d = http.get(f"/jobs/{job}/detail").json()
     a, b, check = [x for x in d["attempts"] if x["kind"] == "explore"]
     assert [x["source"] for x in (a, b, check)] == ["one", "last", "last"]
     assert all(x["state"] == "succeeded" for x in (a, b, check))              # nobody was stopped
     assert a["patch_digest"] and check["parent_digest"] == a["patch_digest"] == d["frozen_digest"] == check["patch_digest"]
+    # how they did, live and at the end
+    assert any(v.get("context") and v.get("box", "").startswith("swarm-agent-") and v.get("memory_used") for v in seen), seen[-3:]
+    v, w = a["vitals"], b["vitals"]
+    assert (v["input"], v["output"], v["calls"]) == (1500, 120, 2) and v["context"] == 620 and v["memory"] > 0
+    assert v["program"][0].isdigit() and w["program"][0].isdigit() and w["input"] and 0 < w["compact_at"] < w["window"]
+    assert any(x["vitals"].get("compact_at", 0) > 100_000 for x in d["attempts"] if x["source"] == "one")
+    # who told whom what
+    who = {a["id"]: "a", b["id"]: "b", check["id"]: "check", None: "swarm", "you": "you"}
+    said = [(m["kind"], who[m["from"]], who[m["to"]]) for m in d["messages"]]
+    assert said[:2] == [("task", "swarm", "a"), ("task", "swarm", "b")] and said[-1] == ("result", "swarm", "you")
+    assert ("done", "a", "swarm") in said and ("check", "swarm", "a") in said
+    task = next(m for m in d["messages"] if m["to"] == check["id"] and m["kind"] == "task")
+    assert task["of"][0] == a["id"] and task["text"].startswith("check this result and finish it, with Flint's changes")

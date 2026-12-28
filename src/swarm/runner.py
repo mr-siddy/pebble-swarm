@@ -619,6 +619,8 @@ class Runner:
             with self.conn.transaction():
                 task_id = jobs.add_task(self.conn, job_id, "explore", parent_digest=order.parent_digest,
                                         role=order.role, lane=order.lane, wave=order.wave, source=source.name)
+                self.conn.execute("UPDATE tasks SET told = %s WHERE id = %s",
+                                  (Jsonb({"brief": order.brief, "notes_from": [str(i) for i in order.notes_from]}), task_id))
                 d = scheduler.dispatch(self.conn, task_id, source.supplier, order.hold_micros, now)
         except scheduler.DispatchRefused as e:
             log.warning("job %s: explore dispatch refused (%s)", job_id, e.reason)

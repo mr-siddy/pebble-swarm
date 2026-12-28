@@ -105,6 +105,11 @@ WAVE_ASSIGNMENTS = {
     "new": "Try an approach that none of the earlier sessions in HANDOFF.md has tried.",
 }
 
+BRIEFS = {"direct": "do it the most direct way", "different": "do it a different way", "continue": "improve this result",
+          "runner_up": "improve the second-best result", "restart": "try again, knowing what failed",
+          "check": "check this result and finish it", "new": "try something new", "alone": "do it on your own",
+          "plan": "only make a plan", "implement": "do it, using the plans"}        # for people
+
 
 def min_sessions(name: str) -> int:
     """The fewest sessions with which a strategy is more than a single agent."""
@@ -186,7 +191,7 @@ def _independent(view: JobView, margin: int, min_hold: int) -> WorkOrder | None:
     alone = replace(view, sessions=(), running_attempts=0, running=(), max_sessions=1,
                     committed_micros=view.grading_reserve_micros)
     return WorkOrder(parent_digest=None, prompt=strategy.build_prompt(view, start=START_BASE),
-                     handoff=strategy.build_handoff(alone), hold_micros=hold, lane=todo[0])
+                     handoff=strategy.build_handoff(alone), hold_micros=hold, lane=todo[0], brief=BRIEFS["alone"])
 
 
 # --- planning team ---------------------------------------------------------------------------
@@ -208,7 +213,7 @@ def _planning(view: JobView, margin: int, min_hold: int) -> Decision:
                 assignment = PLAN_ASSIGNMENT.format(angle=angles[started % len(angles)])
                 return WorkOrder(parent_digest=None, handoff=PLAN_TEMPLATE, hold_micros=hold, role="plan",
                                  prompt=view.prompt.rstrip("\n") + "\n\n---\n\n" + assignment + "\n",
-                                 lane=started, session_timeout_s=timeout)
+                                 lane=started, session_timeout_s=timeout, brief=BRIEFS["plan"])
         if planning:
             return Wait()
     solo = replace(view, sessions=work, running_attempts=implementing,
@@ -219,15 +224,18 @@ def _planning(view: JobView, margin: int, min_hold: int) -> Decision:
     if not isinstance(d, WorkOrder) or not extra:
         return d
     return replace(d, prompt=strategy.build_prompt(view, assignment=IMPLEMENT_ASSIGNMENT),
-                   handoff=strategy.build_handoff(solo, extra=extra))
+                   handoff=strategy.build_handoff(solo, extra=extra), brief=BRIEFS["implement"],
+                   notes_from=strategy.ids(_planned(plans)) + d.notes_from)
+
+
+def _planned(plans: tuple[SessionRecord, ...]) -> list[SessionRecord]:
+    return [s for s in strategy.with_notes(plans) if s.handoff.strip() != PLAN_TEMPLATE.strip()]
 
 
 def _plans(plans: tuple[SessionRecord, ...]) -> str:
     out = []
-    for s in plans:
+    for s in _planned(plans):
         text = s.handoff.strip()
-        if s.lost or not text or text == PLAN_TEMPLATE.strip():
-            continue
         if len(text.encode()) > PLAN_MAX_BYTES:
             text = text.encode()[:PLAN_MAX_BYTES].decode("utf-8", "ignore") + "\n…(plan truncated)"
         out.append(f"### Plan {s.lane + 1}\n\n{text}")
@@ -256,7 +264,7 @@ def _adaptive(view: JobView, margin: int, min_hold: int) -> WorkOrder | None:
                                      start="An earlier result is already applied." if start is not None
                                      else START_BASE),
         handoff=strategy.build_handoff(view, from_base=start is None, start=start, notes_from=recent),
-        hold_micros=hold, lane=lane, wave=wave)
+        hold_micros=hold, lane=lane, wave=wave, brief=BRIEFS[task], notes_from=strategy.ids(strategy.with_notes(recent)))
 
 
 def _checked(view: JobView, best: SessionRecord, margin: int, min_hold: int) -> Decision:
@@ -280,7 +288,8 @@ def _checked(view: JobView, best: SessionRecord, margin: int, min_hold: int) -> 
         parent_digest=best.patch_digest,
         prompt=strategy.build_prompt(view, assignment=WAVE_ASSIGNMENTS["check"], start="An earlier result is already applied."),
         handoff=strategy.build_handoff(view, start=best, notes_from=list(view.sessions)),
-        hold_micros=hold, wave=max(x.wave for x in (*view.sessions, *view.running)) + 1, other_than=best.source)
+        hold_micros=hold, wave=max(x.wave for x in (*view.sessions, *view.running)) + 1, other_than=best.source,
+        brief=BRIEFS["check"], notes_from=strategy.ids(strategy.with_notes(view.sessions)))
 
 
 def _wave_start(view: JobView, wave: int, lane: int) -> tuple[SessionRecord | None, str]:

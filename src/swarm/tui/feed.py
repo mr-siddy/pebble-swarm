@@ -8,7 +8,7 @@ from rich.console import Group
 from rich.markdown import Markdown
 from rich.text import Text
 
-from swarm.tui.theme import AMBER, DOT, GREEN, MUTED, RED, SPINNER, TEAL, UNDER, agent_colour
+from swarm.tui.theme import AMBER, DOT, GREEN, LINE, MUTED, RED, SAND, SPINNER, TEAL, UNDER, agent_colour
 
 STEPS = 4               # of a working agent, unless everything is shown
 DOING = {"read": ("Reading", "Read"), "edit": ("Editing", "Edited"), "search": ("Searching for", "Searched for"),
@@ -117,6 +117,120 @@ def verdict(d: dict, a: dict) -> tuple[str, str]:
 def program(d: dict, a: dict) -> str:
     kind = next((s["agent"] for s in d.get("sources", []) if s["name"] == a["source"]), "")
     return PROGRAMS.get(kind, clean(kind, 40))
+
+
+def many(n: int) -> str:
+    """12, 3.4k, 56k, 1.2M."""
+    for size, unit in ((1_000_000, "M"), (1_000, "k")):
+        if n >= size:
+            return f"{n / size:.1f}".removesuffix(".0") + unit if n < 10 * size else f"{n // size}{unit}"
+    return str(n)
+
+
+def memory(n: int) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n // 10**6} MB"
+
+
+def gauge(part: float, width: int, colour: str) -> Text:
+    full = min(width, max(round(part * width), part > 0))
+    return Text.assemble(("━" * full, RED if part > 0.95 else AMBER if part > 0.8 else colour), ("─" * (width - full), LINE))
+
+
+def stats(d: dict, a: dict, colour: str) -> list[Text]:
+    """How an agent is doing: only what was reported, each on a line of its own."""
+    v, running = a.get("vitals") or {}, a["state"] == "running"
+    out: list[Text] = []
+
+    def line(name: str, *parts) -> None:
+        out.append(Text.assemble((f"{name:<9}", MUTED), *parts))
+
+    if v.get("model"):
+        line("model", clean(v["model"], 80))
+    if v.get("input") or v.get("output"):
+        cached = f"  {many(v['cached'])} of them from cache" if v.get("cached") else ""
+        line("tokens", f"{many(v.get('input', 0))} in · {many(v.get('output', 0))} out", (cached, MUTED))
+    context, limit = v.get("context", 0), v.get("compact_at") or v.get("window") or 0
+    if limit:
+        line("context", many(context), (f", compacts at {many(limit)}  " if v.get("compact_at") else f" of {many(limit)}  ", MUTED),
+             gauge(context / limit, 10, colour))
+    elif context:
+        line("context", many(context))
+    if v.get("compacting") and running:
+        line("", ("compacting now", AMBER))
+    elif v.get("compactions"):
+        line("", f"compacted {v['compactions']} time{'s' * (v['compactions'] != 1)}")
+    if v.get("box"):
+        line("terminal", clean(v["box"], 80), ("" if running else "  closed", MUTED))
+    if v.get("memory_used") and v.get("memory") and running:
+        line("memory", memory(v["memory_used"]), (f" of {memory(v['memory'])}", MUTED))
+    steps = len(a.get("steps") or [])
+    if steps or v.get("calls"):
+        line("work", " · ".join(x for x in (f"{steps} step{'s' * (steps != 1)}" if steps else "",
+                                             f"{v['calls']} answer{'s' * (v['calls'] != 1)} of the model" if v.get("calls") else "") if x))
+    return out
+
+
+def reason(d: dict, a: dict) -> str:
+    """Why an agent's changes did not pass."""
+    said = [m for m in d.get("messages", []) if m["kind"] == "check" and m["to"] == a["id"]]
+    return clean(said[-1]["text"], 300) if said and said[-1]["good"] is False else ""
+
+
+def names(d: dict) -> dict[str, tuple[str, str]]:
+    """Each agent's name and colour."""
+    return {a["id"]: (clean(a.get("name") or "Agent", 40), agent_colour(i)) for i, a in enumerate(agents(d))}
+
+
+def given(d: dict, a: dict) -> Text | None:
+    """What an agent was given of the others' work: whose changes and whose notes."""
+    who, task = names(d), next((m for m in d.get("messages", []) if m["kind"] == "task" and m["to"] == a["id"]), None)
+    of = [who[i] for i in (task or {}).get("of", []) if i in who]
+    if not of:
+        return None
+    out = Text("from ", MUTED)
+    for i, (name, colour) in enumerate(of):
+        out.append(", " if i else "", MUTED).append(name, f"bold {colour}")
+    return out
+
+
+def orchestrator(d: dict) -> str:
+    """What the swarm itself is doing, between its agents."""
+    team = agents(d)
+    running = [a for a in team if a["state"] == "running"]
+    seen = {e["digest"] for e in d.get("evidence", []) if e["stage"] == "screen"}
+    waiting = [a for a in team if a["patch_digest"] and a["patch_digest"] not in seen]
+    if d.get("cancel_requested"):
+        return "stopping"
+    if d.get("state") in ("grading", "settling"):
+        return "checking the result"
+    if waiting:
+        return f"checking {clean(waiting[0].get('name'), 40)}'s changes"
+    if running:
+        return f"waits for {clean(running[0].get('name'), 40)}" if len(running) == 1 else f"waits for {len(running)} agents"
+    return "deciding what is next" if team else "getting ready"
+
+
+SWARM = "Swarm"
+
+
+def message(d: dict, m: dict) -> Text:
+    """Who told whom what: 0:42  Flint → Swarm  changes and notes."""
+    who = names(d) | {None: (SWARM, SAND), "you": ("you", GREEN)}
+    start, then = when(d.get("created_at")), when(m["at"])
+    at = max(0, int((then - start).total_seconds())) if start and then else 0
+    (a, one), (b, two) = who.get(m["from"], ("Agent", MUTED)), who.get(m["to"], ("Agent", MUTED))
+    out = Text.assemble((f"{at // 60:>3}:{at % 60:02d}  ", MUTED), (a, f"bold {one}"), (" → ", MUTED), (b, f"bold {two}"), "  ")
+    said = clean(m["text"], 300).replace("\n", " ")
+    if m["kind"] == "check":
+        return out.append("your changes passed the check", TEAL) if m["good"] else out.append(f"your changes did not pass: {said}", RED)
+    if m["kind"] == "lost":
+        words, wrong = ENDS.get(said, ("stopped", False))
+        return out.append(words, RED if wrong else MUTED)
+    if m["kind"] == "result":
+        _, colour, words = standing(d)
+        of = [who[i][0] for i in m["of"] if i in who]
+        return out.append(words + (f", with {of[0]}'s changes" if of else ""), colour)
+    return out.append(said)
 
 
 def lasted(d: dict, a: dict) -> str:

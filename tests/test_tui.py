@@ -7,19 +7,20 @@ import socket
 import subprocess
 import sys
 import threading
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
-from rich.console import Console
+from rich.console import Console, Group
 
 from swarm import cli, service
 from swarm.install import InstallError
-from swarm.tui import feed, graph, logo, patches
+from swarm.tui import feed, graph, logo, patches, replay
 from swarm.tui.app import COMMANDS, SwarmApp
 from swarm.tui.client import Client
 from swarm.tui.theme import GREEN, agent_colour
-from swarm.tui.views import Agents, DiffScreen, Graph, Panel
+from swarm.tui.views import Agents, DiffScreen, Graph, Panel, Talk
 
 PATCH = b"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-x = 1\n+x = 2\n+y = 3\n"
 T0 = "2026-12-27T10:00:00+00:00"
@@ -214,8 +215,10 @@ def swarmd(monkeypatch, tmp_path):
 def drive(swarmd, folder: Path, script, **kwargs) -> SwarmApp:
     app = SwarmApp(folder / "home", folder, Client(httpx.MockTransport(swarmd)), own_service=kwargs.pop("own_service", False))
 
+    size = kwargs.pop("size", (110, 40))
+
     async def go() -> None:
-        async with app.run_test(size=(110, 40)) as pilot:
+        async with app.run_test(size=size) as pilot:
             await pilot.pause(0.2)
 
             async def type_(text: str, wait: float = 0.3) -> None:
@@ -607,6 +610,7 @@ def test_a_row_of_a_view_is_not_a_command(swarmd, tmp_path):
 
 def test_the_agent_view_follows_new_work_and_keeps_what_was_chosen(swarmd, tmp_path, monkeypatch):
     monkeypatch.setattr("swarm.tui.views.LOOK_S", 0.05)
+    monkeypatch.setattr("swarm.tui.views.LIVE_S", 0.05)
     two_swarms(swarmd)
 
     async def script(app, pilot, type_):
@@ -675,6 +679,7 @@ def test_a_view_behind_another_one_rests(swarmd, tmp_path, monkeypatch):
 
 def test_a_finished_swarm_is_asked_for_once(swarmd, tmp_path, monkeypatch):
     monkeypatch.setattr("swarm.tui.views.LOOK_S", 0.05)
+    monkeypatch.setattr("swarm.tui.views.LIVE_S", 0.05)
     swarmd.jobs, swarmd.world = {"old": DONE}, world(in_world("old", DONE))
 
     async def script(app, pilot, type_):
@@ -1086,3 +1091,103 @@ def test_a_bad_suggestion_is_not_offered(swarmd, tmp_path, detail):
 def test_the_commands_do_not_load_the_screen():
     code = "import sys, swarm.app_cli; print('textual' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout.strip() == "False"
+
+
+# ---------------------------------------------------------------- live: messages, numbers and a replay
+
+
+def told(minute, kind, a, b, text="", of=(), good=None) -> dict:
+    return {"id": f"{kind}/{a}/{b}/{minute}", "at": f"2026-12-27T10:0{minute}:00+00:00", "kind": kind, "from": a, "to": b, "text": text,
+            "of": list(of), "good": good}
+
+
+def finished() -> dict:
+    """Flint and Opal work, Flint's changes pass, Jasper checks them."""
+    t = "2026-12-27T10:0{}:00+00:00".format
+    team = [agent("Flint", "succeeded", [step("test", "pytest", True, "4 passed") | {"ended_at": t(1)}], patch_digest="d1", ended_at=t(1), vitals={"input": 1_240_000}),
+            agent("Opal", "succeeded", patch_digest="d2", ended_at=t(2)),
+            agent("Jasper", "succeeded", parent_digest="d1", patch_digest="d3", started_at=t(3), ended_at=t(5))]
+    screens = [{"digest": x, "stage": "screen", "verdict": v, "stages": {}, "at": t(m)} for x, v, m in (("d1", "pass", 2), ("d2", "rejected:gate", 2), ("d3", "pass", 5))]
+    return job("closed", team, outcome="accepted", frozen_digest="d3", evidence=screens, goal="Fix it", messages=[
+        told(0, "task", None, "Flint", "do it"), told(0, "task", None, "Opal", "do it"), told(1, "done", "Flint", None, "changes"),
+        told(2, "check", None, "Flint", good=True), told(2, "check", None, "Opal", "too large", good=False),
+        told(3, "task", None, "Jasper", "check this", ["Flint", "Opal"]), told(5, "done", "Jasper", None, "changes"), told(6, "result", None, "you", "accepted", ["Jasper"], True)])
+
+
+def test_an_agent_shows_its_tokens_its_context_and_its_terminal():
+    v = {"model": "m-1", "input": 1_240_000, "cached": 1_100_000, "output": 12_400, "context": 61_000, "compact_at": 367_000, "compactions": 2,
+         "box": "swarm-agent-1", "memory": 4_100_000_000, "memory_used": 612_000_000, "calls": 1}
+    d = job(attempts=[agent(vitals=v)])
+    out = words(Group(*feed.stats(d, d["attempts"][0], GREEN)))
+    for want in ("m-1", "1.2M in · 12k out  1.1M of them from cache", "61k, compacts at 367k", "compacted 2 times", "swarm-agent-1", "612 MB of 4.1 GB", "1 answer of"):
+        assert want in out, out
+    assert feed.stats(d, agent(), GREEN) == []              # nothing is made up
+    assert [feed.many(n) for n in (0, 999, 1_000, 9_960, 45_300, 1_000_000)] == ["0", "999", "1k", "10k", "45k", "1M"]
+
+
+def test_a_replay_knows_nothing_of_later():
+    d = finished()
+    s = in_world("j", d)
+    t = datetime.fromisoformat("2026-12-27T10:00:30+00:00")
+    then, entry = replay.at(d, s, t)
+    assert [(a["name"], a["state"], a["patch_digest"], a["vitals"]) for a in then["attempts"]] == [("Flint", "running", None, {}), ("Opal", "running", None, {})]
+    assert (then["attempts"][0]["steps"][0]["ok"], then["state"], then["frozen_digest"], then["evidence"]) == (None, "open", None, [])
+    assert len(then["messages"]) == 2 and len(entry["agents"]) == 2 and entry["state"] == "open"
+    assert feed.orchestrator(then) == "waits for 2 agents"
+    then, _ = replay.at(d, s, t + timedelta(minutes=1))
+    assert feed.orchestrator(then) == "checking Flint's changes"
+    then, entry = replay.at(d, s, t + timedelta(minutes=9))
+    assert then["state"] == entry["state"] == "closed" and then["attempts"] == d["attempts"] and then["messages"] == d["messages"]
+    assert replay.speed(d) == 8 and replay.span(job()) is None
+
+
+def test_messages_say_who_told_whom_what():
+    out = [feed.message(finished(), m).plain.strip() for m in finished()["messages"]]
+    assert out[2:] == ["1:00  Flint → Swarm  changes", "2:00  Swarm → Flint  your changes passed the check", "2:00  Swarm → Opal  your changes did not pass: too large",
+                       "3:00  Swarm → Jasper  check this", "5:00  Jasper → Swarm  changes", "6:00  Swarm → you  done, with Jasper's changes"]
+    d = finished()
+    assert feed.given(d, d["attempts"][2]).plain == "from Flint, Opal" and feed.given(d, d["attempts"][0]) is None
+    assert feed.reason(d, d["attempts"][1]) == "too large" and feed.reason(d, d["attempts"][0]) == ""
+
+
+def test_a_message_travels_along_the_lines_to_its_box():
+    d = busy_team()
+    layout, picture, _ = drawn(busy_world(d), {"j": d}, ALL, size=(170, 200))
+    picture.send(layout, "j/Opal", "j/Jasper", GREEN, "notes")
+    picture.send(layout, "j", "gone", GREEN, "nothing")
+    (f,) = picture.flights
+    assert f.way == ["j/Opal", "j", "j/Flint", "j/Jasper"]
+    inside = [(x + 1, y + 1, x + w - 1, y + h - 1) for x, y, w, h in picture.boxes.values()]
+    seen = 0
+    for _ in range(200):
+        rows = ["".join(s.text for s in r) for r in picture.draw(layout)]
+        heads = [(row.index("◆"), y) for y, row in enumerate(rows) if "◆" in row and picture.flights]
+        assert not any(a <= x < c and b <= y < e for x, y in heads for a, b, c, e in inside)
+        seen += len(heads)
+        if not picture.step():
+            break
+    assert seen > 5 and not picture.flights and not picture.arrived          # it came, was shown for a while, and went
+
+
+def test_the_graph_shows_a_finished_swarm_once_more(swarmd, tmp_path, monkeypatch):
+    monkeypatch.setattr("swarm.tui.replay.LONGEST_S", 3.0)
+    d = finished()
+    swarmd.jobs["old"], swarmd.world = d, world(in_world("old", d))
+
+    async def script(app, pilot, type_):
+        await type_("/graph", 1.5)
+        assert "Swarm → Jasper" in screen(app) and "r replay" in screen(app) and not app.screen.picture.flights        # old messages do not move
+        await pilot.press("r")
+        await pilot.pause(0.5)
+        assert "Replay of a finished swarm" in screen(app) and "Swarm → Jasper" not in screen(app) and "orchestrator" in screen(app)
+        await pilot.press("m")
+        await pilot.pause(0.5)
+        assert isinstance(app.screen, Talk) and "do not talk to each other directly" in screen(app)
+        await pilot.press("escape", "r")
+        await pilot.pause(0.5)
+        assert "Replay" not in screen(app) and "Swarm → Jasper" in screen(app)
+        await pilot.press("r")
+        await pilot.pause(7.6)       # it stays at the result for a moment
+        assert "Replay" not in screen(app) and "Swarm → you" in screen(app)      # it ends by itself
+        assert app.details["old"] == d
+    drive(swarmd, tmp_path, script, size=(150, 50))

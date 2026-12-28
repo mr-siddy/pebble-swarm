@@ -42,9 +42,11 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import shlex
 import tarfile
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -52,8 +54,8 @@ from pathlib import Path
 from typing import BinaryIO, Callable
 from uuid import UUID
 
-from swarm import activity, capacity, db, leases
-from swarm.agents import AGENT_IMAGE, LOGIN_DIR, OUTPUT_PATHS, AgentRun, CliResult, parse_cli_output
+from swarm import activity, capacity, db, leases, vitals
+from swarm.agents import AGENT_IMAGE, CODEX_HOME, LOGIN_DIR, OUTPUT_PATHS, AgentRun, CliResult, parse_cli_output
 from swarm.gate import _git, build_candidate, entries, write_blob
 from swarm.grader import repo_path
 from swarm.sandbox import RUNNER_UID, DockerSandbox, Mount, SandboxError, SandboxSpec
@@ -69,7 +71,7 @@ STATE = "/tmp/swarm-session"          # root-only (0700) under the sticky /tmp
 MARKER = f"{STATE}/marker"
 RESULT = f"{STATE}/runner.json"
 POLL_S = 15.0
-LOOK_S = 2.0                          # how often the agent's output is read for its steps
+LOOK_S = 1.0                          # how often the agent's output is read for its steps
 LOOK_BYTES = 1024 * 1024
 STOP_WAIT_S = 30.0                    # how long the runner may take to report after a stop
 RUNNER_GRACE_S = 60                   # the runner's own timeout backstop beyond session_timeout_s
@@ -135,7 +137,7 @@ def run_session(sandbox: DockerSandbox, db_url: str, spec: SessionSpec,
         _prepare(sandbox, handle, base.archive, spec)
         del base            # as large as the project, and the session can take an hour
         if leases.renew(conn, spec.attempt_id, clock()):
-            ended_by, exit_code = _run_and_watch(sandbox, handle, conn, spec, clock, poll_s)
+            ended_by, exit_code = _run_and_watch(sandbox, handle, conn, spec, clock, poll_s, image)
         else:
             ended_by, exit_code = "lease_lost", -1
         with tempfile.TemporaryFile() as changed:
@@ -189,7 +191,7 @@ def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: Ses
 
 
 def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
-                   clock: Callable[[], datetime], poll_s: float) -> tuple[str, int]:
+                   clock: Callable[[], datetime], poll_s: float, image: str) -> tuple[str, int]:
     cmd = shlex.join(spec.run.argv) + " >" + shlex.quote(spec.run.output_path)
     ex = sandbox.spawn(handle, cmd, spec.session_timeout_s + RUNNER_GRACE_S, RESULT, workdir=REPO,
                        env=spec.run.env)
@@ -197,12 +199,12 @@ def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
     t0 = last_progress = next_check = time.monotonic()
     next_check += poll_s
     ended_by = None
-    steps, next_look = _Steps(sandbox, handle, conn, spec, clock), t0
+    steps, next_look = _Follower(sandbox, handle, conn, spec, clock, image), t0
     while not sandbox.finished(ex):
         now = time.monotonic()
         if now >= next_look:
-            steps.look()
             _note_memory(sandbox, handle, spec)
+            steps.look()
             next_look = time.monotonic() + LOOK_S
         if now - t0 >= spec.session_timeout_s:
             ended_by = "timeout"
@@ -243,35 +245,108 @@ def _note_memory(sandbox: DockerSandbox, handle: str, spec: SessionSpec) -> None
         log.debug("session %s: its memory is not known: %r", spec.attempt_id, e)
 
 
-class _Steps:
-    """Follows the agent's output and records its steps. They are only for showing, so trouble here ends the
-    following, never the session."""
+class _Tail:
+    """What is new in a file of the container."""
 
-    def __init__(self, sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec, clock) -> None:
+    def __init__(self, sandbox: DockerSandbox, handle: str, path: str) -> None:
+        self.sandbox, self.handle, self.path, self.offset = sandbox, handle, path, 0
+
+    def read(self) -> bytes:
+        # `timeout`: under HOME the agent could put something in its place that never ends
+        new = self.sandbox.root(self.handle, ["timeout", "10", "sh", "-c", '[ ! -f "$2" ] || tail -c "+$1" "$2" | head -c "$3"', "sh",
+                                              str(self.offset + 1), self.path, str(LOOK_BYTES)])
+        self.offset += len(new)
+        return new
+
+
+class _Follower:
+    """Follows the agent's output and records its steps and how it is doing. That is only for showing, so trouble
+    here ends the following, never the session."""
+
+    def __init__(self, sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec, clock, image: str) -> None:
         self.sandbox, self.handle, self.conn, self.spec, self.clock = sandbox, handle, conn, spec, clock
-        self.reader, self.offset, self.broken = activity.Reader(_agent_and_model(spec.run)[0], REPO), 0, False
+        self.agent, self.model = _agent_and_model(spec.run)
+        self.limits = _Limits.of(image, self.model) if self.agent == "claude" else None
+        self.vitals = vitals.Vitals(model=self.model, box=handle, cpus=spec.size.cpus, memory=spec.size.memory)
+        ours = re.search(rb"^model_auto_compact_token_limit = (\d+)$", spec.run.files.get(f"{CODEX_HOME}/config.toml", b""), re.M)
+        self.vitals.told_limit = int(ours[1]) if ours else 0
+        listen = self.vitals.claude if self.agent == "claude" else self.vitals.codex
+        self.reader, self.output = activity.Reader(self.agent, REPO, listen), _Tail(sandbox, handle, spec.run.output_path)
+        self.record: _Tail | None = None            # Codex's own record of the session
+        self.notes = activity.Reader(self.agent, REPO, listen)
+        self.told: dict = {}
+        self.broken = False
 
     def look(self) -> int:
         """Read what is new, at most LOOK_BYTES; how much that was."""
         if self.broken:
             return 0
         try:
-            # the file is in root's /work: the agent can write to it but not put a link in its place
-            new = self.sandbox.root(self.handle, ["sh", "-c", 'tail -c "+$1" "$2" | head -c "$3"', "sh",
-                                                  str(self.offset + 1), self.spec.run.output_path, str(LOOK_BYTES)])
-            self.offset += len(new)
+            new = self.output.read()        # in root's /work: the agent can write to it but not put a link in its place
             if steps := self.reader.feed(new):
                 activity.store(self.conn, self.spec.attempt_id, steps, self.clock())
-            return len(new)
+            more = self._codex_record() if self.agent == "codex" else 0
+            if self.limits and self.limits.ask(self.sandbox, self.handle) and not self.vitals.compact_at:
+                self.vitals.limits(*self.limits.found)
+            self.vitals.memory_used = self.spec.usage.now
+            if (facts := self.vitals.facts()) != self.told:
+                vitals.store(self.conn, self.spec.attempt_id, facts, self.clock())
+                self.told = facts
+            return max(len(new), more)
         except Exception as e:  # noqa: BLE001
             log.warning("session %s: its steps are no longer followed: %r", self.spec.attempt_id, e)
             self.broken = True
             return 0
 
+    def _codex_record(self) -> int:
+        """Codex prints its tokens only at the end, but writes them down after every answer."""
+        if self.record is None:
+            found = self.sandbox.root(self.handle, ["sh", "-c", 'find "$1/sessions" -type f -name "rollout-*.jsonl" 2>/dev/null | head -n 1',
+                                                    "sh", CODEX_HOME]).decode("utf-8", "replace").strip()
+            if not found:
+                return 0
+            self.record = _Tail(self.sandbox, self.handle, found)
+        new = self.record.read()
+        self.notes.feed(new)
+        return len(new)
+
     def finish(self) -> None:
         for _ in range(32):      # the end of the output, up to a bound: the agent may have printed without end
             if self.look() < LOOK_BYTES:
                 return
+
+
+class _Limits:
+    """When Claude Code compacts a conversation with a model. It says so itself (`/context`), without a request to
+    anybody: asked once for each image and model, beside the first agent that uses them."""
+    _known: dict[tuple[str, str], "_Limits"] = {}
+    _lock = threading.Lock()
+
+    def __init__(self, model: str) -> None:
+        self.model, self.asked, self.found = model, False, None
+
+    @classmethod
+    def of(cls, image: str, model: str) -> "_Limits":
+        with cls._lock:
+            return cls._known.setdefault((image, model), cls(model))
+
+    def ask(self, sandbox: DockerSandbox, handle: str) -> bool:
+        with self._lock:
+            first, self.asked = not self.asked, True
+        if first:
+            threading.Thread(target=self._ask, args=(sandbox, handle), daemon=True, name="swarm-limits").start()
+        return self.found is not None
+
+    def _ask(self, sandbox: DockerSandbox, handle: str) -> None:
+        try:        # as a user of its own: neither root nor the agent, with none of the agent's files and no login
+            said = sandbox.root(handle, ["sh", "-c", 'd=$(mktemp -d /tmp/ask.XXXXXX) && chown 65534:65534 "$d" && cd "$d" && '
+                                         'setpriv --reuid=65534 --regid=65534 --clear-groups timeout -k 2 30 env -i PATH="$PATH" HOME="$d" TMPDIR="$d" '
+                                         "DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ANTHROPIC_AUTH_TOKEN=none "
+                                         'ANTHROPIC_BASE_URL=http://127.0.0.1:9 claude -p --model "$1" /context; cd /; rm -rf "$d"', "sh", self.model])
+            self.found = vitals.claude_limits(said.decode("utf-8", "replace"))
+        except Exception as e:  # noqa: BLE001 - the session may have ended meanwhile: the next one asks again
+            log.debug("when Claude Code compacts %s is not known: %r", self.model, e)
+            self.asked = False
 
 
 def _last_progress(conn, attempt_id: UUID):

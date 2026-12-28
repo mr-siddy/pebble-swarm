@@ -171,7 +171,9 @@ def decide(view: JobView, *, grade_margin_s: int = GRADE_MARGIN_S,
             or deadline_guard(view, grade_margin_s)):
         return Freeze(best.patch_digest) if best is not None else Stop("no_candidate")
     return WorkOrder(parent_digest=best.patch_digest if best is not None else None,
-                     prompt=build_prompt(view), handoff=build_handoff(view), hold_micros=hold)
+                     prompt=build_prompt(view), handoff=build_handoff(view), hold_micros=hold,
+                     brief="go on from the best result" if best is not None else "try again" if view.sessions else "do it",
+                     notes_from=ids(with_notes(view.sessions)[-1:]))
 
 
 # --- prompt and handoff ----------------------------------------------------------------------
@@ -300,6 +302,14 @@ def _tail_bytes(text: str, limit: int) -> str:
     return text if len(data) <= limit else data[-limit:].decode("utf-8", "ignore")
 
 
+def with_notes(sessions) -> list[SessionRecord]:
+    return [s for s in sessions if s.handoff.strip() and not s.lost]
+
+
+def ids(sessions) -> tuple:
+    return tuple(s.attempt_id for s in sessions)
+
+
 def build_handoff(view: JobView, *, from_base: bool = False, start: SessionRecord | None = None,
                   extra: str = "", notes_from: list[SessionRecord] | None = None) -> str:
     """HANDOFF.md for the next session (≤ HANDOFF_MAX_BYTES): task status, previous sessions,
@@ -360,9 +370,9 @@ def build_handoff(view: JobView, *, from_base: bool = False, start: SessionRecor
     base = assemble(skip, None)
 
     if notes_from is None:
-        notes_from = [s for s in view.sessions if s.handoff.strip() and not s.lost][-1:]
+        notes_from = with_notes(view.sessions)[-1:]
     else:   # fenced output never counts (§9.3)
-        notes_from = [s for s in notes_from if s.handoff.strip() and not s.lost]
+        notes_from = with_notes(notes_from)
     if not notes_from:
         return base   # fits: the loop above dropped old sessions until it did
     left = HANDOFF_MAX_BYTES - len(base.encode())

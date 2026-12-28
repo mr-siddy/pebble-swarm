@@ -90,8 +90,8 @@ To see your project work, ask for it: `start the server`. An agent says how to s
 Tab goes through three views:
 
 - **Chat**: say what to do, and read the result.
-- **Agents**: your swarms, the agents of one, and each step of their work, live. Enter opens an agent: its task, all its steps, its answer and its changes.
-- **Graph**: everything as a tree that grows from left to right: your swarms, their agents, the agents that went on from another one's changes, and what each one did. The arrows move, space opens and closes a box, `+` and `-` open and close whole levels, and enter on an agent shows all of its work.
+- **Agents**: your swarms, the agents of one, and each step of their work, live. For each agent: its tokens, how full its context is and when it is compacted, its model, and its container. Enter opens an agent: its task, all its steps, its answer and its changes.
+- **Graph**: everything as a tree that grows from left to right: your swarms, their agents, the agents that went on from another one's changes, and what each one did. While a swarm works you see its messages travel: what each agent was asked to do, what it handed in, and whether that passed. `m` shows all messages with the agents' notes, and `r` plays a finished swarm once more. The arrows move, space opens and closes a box, `+` and `-` open and close whole levels, and enter on an agent shows all of its work.
 
 `/agents` and `/graph` open them too, and `/logins` lists your logins.
 

@@ -85,6 +85,7 @@ def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_ur
     links: dict[str, str] = {}
     if agent == "claude":
         cli = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--thinking-display", "omitted",
+               "--include-partial-messages",         # only they count the output of an answer (swarm.vitals)
                "--model", model, "--max-turns", str(max_turns), "--dangerously-skip-permissions", "--", prompt]
         # With stream-json it would also ask for updates about the thinking: a beta the gateway refuses, and unused.
         env["CLAUDE_CODE_THINKING_DISPLAY_UPDATES"] = "0"

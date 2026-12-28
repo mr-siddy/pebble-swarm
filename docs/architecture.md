@@ -49,7 +49,7 @@ All in [`src/swarm`](../src/swarm).
 | Module | What it does |
 | - | - |
 | `app_cli.py`, `cli.py` | the commands; they talk to `swarmd` over HTTP |
-| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that pass into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, the tree of the graph view, its columns and its drawing in `tui/graph.py` |
+| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that pass into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, the tree of the graph view, its columns and its drawing in `tui/graph.py`, a finished swarm as it was at some moment in `tui/replay.py` |
 | `local_setup.py`, `ollama.py`, `models.py` | `setup` and local models |
 | `service.py`, `install.py`, `doctor.py` | start, stop and check an installed app |
 | `daemon.py`, `api.py`, `webui.py` | `swarmd`, its HTTP API, the web app's sign-in |
@@ -59,6 +59,7 @@ All in [`src/swarm`](../src/swarm).
 | `capacity.py` | measures the computer: how many agents fit, and how large a container and a project may be |
 | `session.py`, `agents.py`, `sandbox.py` | runs one agent in one container |
 | `activity.py` | what each agent does, step by step, read from its CLI's output while it runs; only shown, never trusted |
+| `vitals.py` | how each agent is doing: tokens, how full its context is, when its CLI compacts it, its container. From the CLI's output, and for Codex also from the record it keeps of its session. Only shown; what was not reported is left out |
 | `grader.py`, `gate.py` | checks a patch |
 | `gateway.py`, `gateway_policy.py`, `metering.py` | what agents may ask a model for, and what it costs |
 | `scheduler.py`, `leases.py`, `ledger.py`, `settlement.py` | starting sessions, leases, money, closing a job |

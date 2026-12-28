@@ -19,7 +19,7 @@ from uuid import UUID
 
 import psycopg
 
-from swarm import activity, bill, gate, names
+from swarm import activity, bill, gate, names, vitals
 from swarm.grader import repo_path
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.tasks import Task
@@ -158,12 +158,12 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
             "output_tokens": 0, "cost_micros": 0, "estimated": False})
 
     called = names.of_job(conn, jid)
-    steps = activity.of_attempts(conn, list(called))
+    steps, doing = activity.of_attempts(conn, list(called)), vitals.of_attempts(conn, list(called))
     attempts = []
     for a in conn.execute(
             """
             SELECT a.id, a.state, a.epoch, a.supplier, a.created_at, a.output_digest, a.result,
-                   t.kind, t.role, t.lane, t.wave, t.source, t.parent_digest,
+                   t.kind, t.role, t.lane, t.wave, t.source, t.parent_digest, t.told,
                    (SELECT ja.digest FROM job_artifacts ja WHERE ja.producing_attempt_id = a.id
                     AND ja.kind = 'handoff' ORDER BY ja.created_at DESC LIMIT 1) AS handoff_digest
             FROM attempts a JOIN tasks t ON t.id = a.task_id
@@ -182,6 +182,7 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
         }
         if a["kind"] == "explore":   # a grade's result holds hidden-test details: never copied
             out |= {"name": called[a["id"]], "steps": steps.get(a["id"], []),
+                    "vitals": doing.get(a["id"], {}), "told": a["told"] or {},
                     "patch_digest": (a["output_digest"] or None) if a["state"] == "succeeded" else None,
                     "ended_by": res.get("ended_by"), "cli_ok": res.get("cli_ok"),
                     "summary": res.get("summary") or "", "error": res.get("error"),
@@ -194,6 +195,7 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
                             "WHERE job_id = %s ORDER BY id", (jid,)).fetchall()
     base = conn.execute("SELECT created_at FROM job_baselines WHERE job_id = %s", (jid,)).fetchone()
     typed = conn.execute("SELECT chat_id, text FROM chat_messages WHERE job_id = %s", (jid,)).fetchone()
+    checks = [_evidence(e) for e in evidence]
     return {
         "name": job_name(job["task_path"]), "kind": task.kind if task else None,
         # a typed task's prompt also repeats the conversation: show only what was asked now
@@ -207,11 +209,76 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
         "held_micros": sum(x["held_micros"] for x in attempts),
         "shadow_micros": the_bill.shadow_total,
         "attempts": attempts,
-        "evidence": [_evidence(e) for e in evidence],
+        "evidence": checks,
+        "messages": messages(attempts, checks, events, job),
         "frozen_digest": frozen["parent_digest"] if frozen else None,
         "events": [{"id": e["id"], "topic": e["topic"], "at": _iso(e["created_at"]),
                     "payload": {k: v for k, v in e["payload"].items() if k != "job_id"}} for e in events],
     }
+
+
+def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: dict) -> list[dict]:
+    """Who told whom what, oldest first. Agents never talk to each other directly: the swarm hands one agent's
+    changes and notes on to the next. `from` and `to` are agents' ids; None is the swarm, "you" the person.
+    `of`: whose changes or notes come along."""
+    team = [a for a in attempts if a["kind"] == "explore"]
+    names_, passed = {a["id"]: a["name"] for a in team}, {}
+    maker: dict[str, str] = {}
+    for a in sorted((a for a in team if a["patch_digest"]), key=lambda a: a["ended_at"] or ""):
+        maker.setdefault(a["patch_digest"], a["id"])
+    for c in checks:
+        if c["stage"] == "screen":
+            passed.setdefault(c["digest"], c["verdict"] == "pass")
+    out: list[dict] = []
+    times: dict[str, int] = {}
+
+    def say(at: str | None, kind: str, a: str | None, b: str | None, text: str, of: list[str] = (), good: bool | None = None) -> None:
+        if at:
+            key = f"{kind}/{a or ''}/{b or ''}"         # stays the same while more are added
+            times[key] = times.get(key, 0) + 1
+            out.append({"id": f"{key}/{times[key]}", "at": at, "kind": kind, "from": a, "to": b, "text": clip(text, 300),
+                        "of": list(of), "good": good})
+
+    for a in team:
+        start = maker.get(a["parent_digest"] or "")
+        notes = [i for i in a["told"].get("notes_from", []) if i in names_]
+        brief = a["told"].get("brief") or ("only make a plan" if a["role"] == "plan" else "do it" if not start else
+                                           "check this result and finish it" if passed.get(a["parent_digest"]) else "improve this result")
+        along = ([f"{names_[start]}'s changes"] if start else []) + ([f"notes from {_and([names_[i] for i in notes])}"] if notes else [])
+        say(a["started_at"], "task", None, a["id"], brief + (f", with {_and(along)}" if along else ""), [x for x in dict.fromkeys([start, *notes]) if x])
+        if a["state"] == "succeeded":
+            what = ("changes and notes" if a["notes"] else "changes") if a["patch_digest"] else \
+                "a plan" if a["role"] == "plan" else "notes, no changes" if a["notes"] else "no changes"
+            say(a["ended_at"], "done", a["id"], None, what)
+        elif a["state"] == "lost":
+            say(a["ended_at"], "lost", a["id"], None, a["lost_reason"] or a["ended_by"] or "")
+    for c in checks:
+        if c["stage"] == "screen" and (to := maker.get(c["digest"])):
+            good = c["verdict"] == "pass"
+            say(c["at"], "check", None, to, "" if good else why(c), good=good)
+    end = next((e for e in events if e["topic"] == "job.closed"), None)
+    if end:
+        best = next((a["parent_digest"] for a in attempts if a["kind"] == "grade"), None)
+        by = maker.get(best or "") if job["outcome"] in ("accepted", "inconclusive") else None
+        say(_iso(end["created_at"]), "result", None, "you", job["outcome"] or "", [by] if by else [], job["outcome"] == "accepted")
+    return sorted(out, key=lambda m: datetime.fromisoformat(m["at"]))
+
+
+def why(check: dict) -> str:
+    """Why changes did not pass, from the public part of their check."""
+    if check["verdict"].startswith("error:"):
+        return "the check itself failed"
+    for name in ("gate", "build", "visible", "perf"):
+        d = check["stages"].get(name) or {}
+        if d.get("reason"):
+            return str(d["reason"])
+        if bad := (d.get("failures") or 0) + (d.get("errors") or 0):
+            return f"{bad} of {d.get('executed') or bad} tests fail"
+    return check["verdict"].removeprefix("rejected:").replace("_", " ")
+
+
+def _and(words: list[str]) -> str:
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
 
 
 def patch_bytes(conn: psycopg.Connection, job_id: UUID, digest: str, objects: ObjectStore) -> bytes | None:

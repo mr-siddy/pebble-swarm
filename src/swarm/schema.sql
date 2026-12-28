@@ -350,3 +350,13 @@ CREATE TABLE IF NOT EXISTS activity (
     ended_at    TIMESTAMPTZ,
     UNIQUE (attempt_id, key)
 );
+
+-- ---- how each agent is doing: tokens, context, its container (swarm.vitals) ----
+CREATE TABLE IF NOT EXISTS vitals (
+    attempt_id  UUID        PRIMARY KEY REFERENCES attempts(id),
+    facts       JSONB       NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL
+);
+
+-- What an agent was asked to do, in a few words, and whose notes it was given: {"brief": …, "notes_from": [attempt ids]}
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS told JSONB;

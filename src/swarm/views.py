@@ -80,6 +80,8 @@ class WorkOrder:
     wave: int = 0
     session_timeout_s: int | None = None       # None = the job's session timeout
     other_than: str | None = None    # a source whose work this checks: another kind of agent is better
+    brief: str = ""                  # what it is asked to do, in a few words for people
+    notes_from: tuple[UUID, ...] = ()          # the sessions whose notes are in `handoff`
 
 
 @dataclass(frozen=True)

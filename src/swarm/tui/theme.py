@@ -41,8 +41,8 @@ Agents, Graph, Panel {{ background: ansi_default; }}
 #columns {{ height: 1fr; border-top: solid {LINE}; background: ansi_default; }}
 #columns > Vertical {{ background: ansi_default; border-left: solid {LINE}; }}
 #columns > Vertical:first-child {{ border-left: none; }}
-#one {{ width: 27%; min-width: 22; }}
-#two {{ width: 27%; min-width: 22; }}
+#one {{ width: 23%; min-width: 22; }}
+#two {{ width: 36%; min-width: 24; max-width: 70; }}
 #three {{ width: 1fr; }}
 #columns Static {{ height: auto; padding: 0 1; margin-bottom: 1; background: ansi_default; }}
 #columns OptionList {{ height: 1fr; border: none; padding: 0; background: ansi_default;
@@ -54,4 +54,8 @@ Panel VerticalScroll > Static {{ height: auto; background: ansi_default; }}
 Panel VerticalScroll > .chosen {{ background: #45423a; color: #f4efe2; }}
 #canvas {{ height: 1fr; margin-top: 1; background: ansi_default; }}
 #about {{ height: 3; padding: 0 2; border-top: solid {LINE}; background: ansi_default; }}
+#talk {{ height: 8; padding: 0 2; border-top: solid {LINE}; background: ansi_default; }}
+Talk {{ background: ansi_default; }}
+Talk VerticalScroll {{ height: 1fr; padding: 1 2; background: ansi_default; }}
+Talk VerticalScroll > Static {{ height: auto; background: ansi_default; }}
 """
