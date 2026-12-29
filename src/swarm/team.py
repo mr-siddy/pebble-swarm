@@ -17,7 +17,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import names
+from swarm import attached, names
 from swarm.money import Usage
 
 ORCHESTRATOR, WORKER = "orchestrator", "worker"
@@ -89,8 +89,9 @@ def running(conn: psycopg.Connection, agent_id: UUID) -> UUID | None:
 # ---- what is said while it works ----
 
 def mail(conn: psycopg.Connection, attempt_id: UUID) -> list[dict[str, Any]]:
-    return [{"id": str(r["id"]), "text": from_person(r["text"])} for r in conn.execute(
-        "SELECT id, text FROM chat_messages WHERE attempt_id = %s AND told_at IS NULL AND dropped_at IS NULL "
+    return [{"id": str(r["id"]), "text": from_person(attached.noted(r["text"], r["files"], r["position"])),
+             "position": r["position"], "files": r["files"]} for r in conn.execute(
+        "SELECT id, text, position, files FROM chat_messages WHERE attempt_id = %s AND told_at IS NULL AND dropped_at IS NULL "
         "ORDER BY position", (attempt_id,)).fetchall()]
 
 

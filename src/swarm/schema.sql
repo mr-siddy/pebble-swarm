@@ -394,6 +394,7 @@ ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attempt_id UUID REFERENCES at
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS told_at TIMESTAMPTZ;
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS dropped_at TIMESTAMPTZ;                    -- taken back, or it could not start
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS request JSONB NOT NULL DEFAULT '{}';       -- strategy, sources, limits
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS files JSONB NOT NULL DEFAULT '[]';         -- see swarm.attached
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS facts JSONB NOT NULL DEFAULT '{}';         -- {"changed", "set_aside", "failed"}
 CREATE INDEX IF NOT EXISTS chat_messages_open ON chat_messages (chat_id) WHERE job_id IS NULL AND told_at IS NULL AND dropped_at IS NULL;
 

@@ -60,7 +60,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 from uuid import UUID
 
-from swarm import activity, capacity, db, leases, vitals
+from swarm import activity, attached, capacity, db, leases, vitals
 from swarm.agents import (AGENT_IMAGE, CODEX_HOME, INBOX, LOGIN_DIR, OUTPUT_PATHS, TALK_DIR, TALK_SCRIPT, AgentRun, CliResult,
                           parse_cli_output)
 from swarm.gate import _git, build_candidate, entries, write_blob
@@ -108,6 +108,8 @@ class Conversation:
     before: dict[str, Usage] = field(default_factory=dict)      # tokens it had used already, for each model
     mail: Callable[[Any], list[dict]] = lambda conn: []
     told: Callable[[Any, str], None] = lambda conn, message: None
+    files: dict[str, bytes] = field(default_factory=dict)       # what the person added to messages (swarm.attached)
+    load: Callable[[dict], dict[str, bytes]] = lambda message: {}       # the same, of one from `mail`
 
 
 @dataclass(frozen=True)
@@ -214,6 +216,7 @@ def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: Ses
         kept = gzip.decompress(spec.talk.file.read_bytes()) if spec.talk.resume else _tar({}, 0o600)
         sandbox.put_tree(handle, TALK_DIR, kept, RUNNER_UID)
         sandbox.root(handle, ["mkdir", "-m", "755", INBOX])
+        sandbox.put_files(handle, attached.FOLDER, spec.talk.files, 0)
         sandbox.root(handle, ["sh", "-c", 'cat > "$1" && chmod 644 "$1"', "sh", TALK_SCRIPT], stdin=TALK.encode())
     for path, target in spec.run.links.items():
         sandbox.root(handle, ["install", "-d", "-o", str(RUNNER_UID), "-g", str(RUNNER_UID), "-m", "700", os.path.dirname(path)])
@@ -308,7 +311,11 @@ class _Post:
             if m["id"] in self.sent:
                 continue
             to = f"{INBOX}/{len(self.sent) + 1}"
-            try:                    # complete or not at all
+            try:                    # complete or not at all, and its files first
+                if files := self.talk.load(m):
+                    folder = f"{attached.FOLDER}/{m['position']}"
+                    self.sandbox.root(self.handle, ["rm", "-rf", folder])       # left by a try that failed
+                    self.sandbox.put_files(self.handle, folder, {n.split("/", 1)[1]: data for n, data in files.items()}, 0)
                 self.sandbox.root(self.handle, ["sh", "-c", 'cat > "$1.new" && chmod 644 "$1.new" && mv "$1.new" "$1.json"', "sh", to],
                                   stdin=json.dumps({"id": m["id"], "text": m["text"]}).encode())
             except SandboxError as e:       # it stays waiting, and becomes the agent's next task

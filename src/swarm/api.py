@@ -72,9 +72,9 @@ from uuid import UUID
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import Base64Bytes, BaseModel, ConfigDict
 
-from swarm import capacity, chats, connecting, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, sources, store, strategies, webui
+from swarm import attached, capacity, chats, connecting, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, sources, store, strategies, webui
 from swarm.agents import AGENT_IMAGE, AGENTS, AUTH_MODES
 from swarm.config import Settings, command, instance_id
 from swarm.money import format_micros, usd_to_micros
@@ -234,6 +234,15 @@ class SubmitRequest(BaseModel):
     idempotency_key: str | None = None
 
 
+class FileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str                                     # what stands for it in the text: [Image #1], @notes.pdf
+    path: str | None = None                        # it is in the project; else:
+    name: str = ""
+    data: Base64Bytes = b""
+
+
 class MessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -244,6 +253,7 @@ class MessageRequest(BaseModel):
     cap_usd: str | int | float | None = None
     to: UUID | None = None                         # the agent it is for; None: the orchestrator
     message_id: UUID | None = None                 # chosen by the client: a repeated request is the same message
+    files: list[FileRequest] = []
 
 
 class ChatRequest(MessageRequest):
@@ -636,7 +646,8 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             except sources.SourceError as e:
                 raise _bad(str(e)) from None
             sent = swarms.send(conn, chat_id, req.text, new=new, folder=folder, to=req.to,
-                               message_id=req.message_id or (chat_id if new else None), request=asked)
+                               message_id=req.message_id or (chat_id if new else None), request=asked,
+                               files=[attached.Given(f.label, f.name, f.data, f.path) for f in req.files])
             kept = chats.show(conn, config.tenant, sent.chat_id)
         return {"id": str(sent.chat_id), "message_id": str(sent.message_id), "state": sent.state,
                 "job_id": str(sent.job_id) if sent.job_id else None, "left_out": kept["left_out"], "too_large": kept["too_large"]}

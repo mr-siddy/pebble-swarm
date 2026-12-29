@@ -21,12 +21,13 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.strip import Strip
 from textual.widget import Widget
-from textual.widgets import OptionList, Static
+from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from swarm.names import ORCHESTRATOR
 from swarm.tui import feed, graph, replay
 from swarm.tui.client import ApiError
+from swarm.tui.attach import AttachError
 from swarm.tui.prompt import Prompt
 from swarm.tui.terminal import Terminal, head, stay_at_end
 from swarm.tui.theme import AMBER, DOT, GREEN, MUTED, PROMPT, RED, SAND, SPINNER
@@ -73,7 +74,7 @@ class Bar(Static):
 class View(Screen):
     """A screen that asks for its facts again and again while it is in front."""
     app: "SwarmApp"
-    BINDINGS = [Binding("escape", "back", show=False), Binding("tab", "app.turn(1)", show=False, priority=True)]
+    BINDINGS = [Binding("escape", "back", show=False), Binding("tab", "next_view", show=False, priority=True)]
 
     def __init__(self) -> None:
         super().__init__()
@@ -116,6 +117,9 @@ class View(Screen):
 
     def action_back(self) -> None:
         self.app.show("chat")
+
+    def action_next_view(self) -> None:
+        self.app.turn(1)
 
 
 def _s(n: int, what: str) -> str:
@@ -304,7 +308,10 @@ class AgentPrompt(Prompt):
     """While it is empty, the arrows look at the agent's work or go to the next agent."""
 
     def taken(self, key: str) -> bool:
-        return not self.text and self.screen.action_look_at(key)        # type: ignore[attr-defined]
+        return super().taken(key) or not self.text and self.screen.action_look_at(key)        # type: ignore[attr-defined]
+
+    def tell(self, words: str) -> None:
+        self.screen.query_one(Bar).hint(words)
 
 
 class Panel(View):
@@ -325,12 +332,29 @@ class Panel(View):
         with Horizontal(id="tell"):
             yield Static(PROMPT)
             yield AgentPrompt(id="to-agent")
+        yield OptionList(id="menu")
         yield Static(id="keys", classes="keys")
 
     def on_mount(self) -> None:
         super().on_mount()
+        self.query_one("#menu").can_focus = False
         self.query_one(AgentPrompt).focus()
         self.set_interval(FRAME_S, self.spin)
+
+    @on(TextArea.Changed)
+    def typed(self, event: TextArea.Changed) -> None:
+        event.stop()
+        prompt = self.query_one(AgentPrompt)
+        prompt.offer(self.app.files_for(prompt))
+
+    @on(OptionList.OptionSelected, "#menu")
+    def clicked(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self.query_one(AgentPrompt).take(send=True)
+
+    def action_next_view(self) -> None:
+        if not self.query_one(AgentPrompt).taken("tab"):
+            super().action_next_view()
 
     def action_look_at(self, key: str) -> bool:
         """Whether the key looks at the agent's work, or goes to the next agent."""
@@ -384,12 +408,14 @@ class Panel(View):
             return
         body = {"text": event.text, "message_id": str(uuid4()), "to": d["id"] if d["kind"] == "worker" else None, "sources": self.app.chosen or None}
         try:
+            if files := await self.app.gather(event.text):
+                body["files"] = files
             r = await self.app.client.post(f"/chats/{d['chat_id']}/messages", body)
-        except ApiError as e:
+        except (ApiError, AttachError) as e:
             prompt.fill(event.text)         # nothing is lost
             self.query_one(Bar).hint(feed.clean(e, 200))
             return
-        self.sent.append({"id": r["message_id"], "text": event.text, "state": r["state"], "job_id": r["job_id"], "attempt_id": None, "facts": {},
+        self.sent.append({"id": r["message_id"], "text": event.text, "state": r["state"], "job_id": r["job_id"], "attempt_id": None, "facts": {}, "files": files,
                           "told_at": None, "at": "~"})
         self.step = None
         self.draw()
@@ -425,7 +451,10 @@ class Panel(View):
             self.query_one(Bar).hint(feed.clean(e, 200))
 
     def action_back(self) -> None:
-        self.app.pop_screen()
+        if self.query_one("#menu").display:
+            self.query_one(AgentPrompt).offer([])
+        else:
+            self.app.pop_screen()
 
 
 class DiffScreen(Screen):

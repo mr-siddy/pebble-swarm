@@ -69,6 +69,7 @@ All in [`src/swarm`](../src/swarm).
 | `names.py` | what an agent is called: Flint, Opal, ... |
 | `detail.py` | What the web app draws: one swarm in full, and every swarm with its agents (`GET /world`) |
 | `runner.py`, `strategies.py` | moves each job forward; decides on the next session |
+| `attached.py` | images and files that come with a message: kept in the object store, put into each agent's container under `/work/attached`, outside the project |
 | `orchestrator.py`, `team.py` | what an orchestrator is told and how its plan is read; the agents of a project |
 | `capacity.py` | measures the computer: how many agents fit, and how large a container and a project may be |
 | `session.py`, `agents.py`, `sandbox.py`, `talk_script.py` | runs one turn of an agent in one container, and tells it what you write meanwhile |

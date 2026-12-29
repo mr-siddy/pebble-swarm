@@ -29,8 +29,8 @@ class Entry:
     made: str
 
 
-def _told(who: str, text: str, note: str = "", tone: str = MUTED) -> Text:
-    out = Text.assemble((f"{PROMPT} ", MUTED), (f"{who}  ", "bold"), feed.clean(text).strip())
+def _told(who: str, text: str, note: str = "", tone: str = MUTED, given: list[dict] = ()) -> Text:
+    out = Text.assemble((f"{PROMPT} ", MUTED), (f"{who}  ", "bold"), feed.clean(text).strip(), *feed.with_files(given))
     if note:
         out.append(f"\n  {note}", tone)
     return out
@@ -106,10 +106,10 @@ def entries(d: dict, tick: int = 0, everything: bool = False) -> list[Entry]:
         heard, steps, over = told.pop(t["id"], []), t.get("steps") or [], t["state"] != "running"
         for s in steps:
             while heard and heard[0]["told_at"] <= s["started_at"]:
-                add((m := heard.pop(0))["id"], _told, "You", m["text"], classes="mine")
+                add((m := heard.pop(0))["id"], _told, "You", m["text"], "", MUTED, m.get("files", ()), classes="mine")
             add(f"{t['id']}/{s['id']}", step, s, tick if s["ok"] is None and not over else 0, everything)
         for m in heard:
-            add(m["id"], _told, "You", m["text"], classes="mine")
+            add(m["id"], _told, "You", m["text"], "", MUTED, m.get("files", ()), classes="mine")
         if not over and not steps:
             add(f"{t['id']}/start", lambda n: Text(f"  {SPINNER[n % len(SPINNER)]} Starting", MUTED), tick)
         last = steps[-1] if steps and steps[-1]["kind"] == "say" else None
@@ -125,9 +125,9 @@ def entries(d: dict, tick: int = 0, everything: bool = False) -> list[Entry]:
             continue
         if m["state"] in WAITS and m.get("job_id") not in jobs:
             note = f"{feed.clean(d['name'], 40)} {WAITS['telling']}" if m["state"] == "telling" else WAITS[m["state"]]
-            add(m["id"], _told, "You", m["text"], note, AMBER, classes="mine")
+            add(m["id"], _told, "You", m["text"], note, AMBER, m.get("files", ()), classes="mine")
         elif m["state"] == "failed":
-            add(m["id"], _told, "You", m["text"], feed.clean(m["facts"].get("failed"), 500), RED, classes="mine")
+            add(m["id"], _told, "You", m["text"], feed.clean(m["facts"].get("failed"), 500), RED, m.get("files", ()), classes="mine")
     return out
 
 

@@ -89,7 +89,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import (agents, bill, capacity, chats, faults, gate, jobs, leases, ledger, metering, orchestrator, receipts, scheduler,
+from swarm import (agents, attached, bill, capacity, chats, faults, gate, jobs, leases, ledger, metering, orchestrator, receipts, scheduler,
                    session, settlement, sources, store, strategies, strategy, team)
 from swarm import grader as grader_mod
 from swarm.agents import AGENT_IMAGE
@@ -700,7 +700,7 @@ class Runner:
                 session_timeout_s=timeout_s,
                 idle_timeout_s=int(settings.get("idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)),
                 login_volume=sources.login_volume(self.instance, source.supplier) if login else None,
-                size=size, usage=usage, stop=stop, talk=self._conversation(member, d.attempt_id, resumed) if member else None)
+                size=size, usage=usage, stop=stop, talk=self._conversation(member, job_id, d.attempt_id, resumed) if member else None)
         except Exception as e:  # noqa: BLE001 - a session that cannot start is a lost session
             log.exception("job %s: cannot start session", job_id)
             self._fail_attempt(self.conn, d.attempt_id, "session_error", e)
@@ -714,10 +714,11 @@ class Runner:
         faults.point("container_start")
         return True
 
-    def _conversation(self, member: team.Member, attempt_id: UUID, resumed: bool) -> session.Conversation:
+    def _conversation(self, member: team.Member, job_id: UUID, attempt_id: UUID, resumed: bool) -> session.Conversation:
         return session.Conversation(
             team.file(self.config.home, member), resumed, dict(member.spent) if resumed else {},
-            mail=lambda conn: team.mail(conn, attempt_id), told=lambda conn, message: team.told(conn, attempt_id, message, self.clock()))
+            mail=lambda conn: team.mail(conn, attempt_id), told=lambda conn, message: team.told(conn, attempt_id, message, self.clock()),
+            files=attached.of_turn(self.conn, self.objects, member.chat_id, job_id), load=lambda m: attached.load(self.objects, [m]))
 
     def _joined(self, job_id: UUID, task: Task, order: WorkOrder) -> WorkOrder:
         """Put several results together, as one patch that a session can start from."""

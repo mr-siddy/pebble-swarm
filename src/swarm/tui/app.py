@@ -23,12 +23,11 @@ from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.css.query import NoMatches
 from textual.widgets import OptionList, Static, TextArea
-from textual.widgets.option_list import Option
 
 from swarm import cli, service
 from swarm.install import InstallError
 from swarm.names import ORCHESTRATOR
-from swarm.tui import feed, logo, patches, running
+from swarm.tui import attach, feed, logo, patches, running
 from swarm.tui.kept import Kept
 from swarm.tui.client import ApiError, Client
 from swarm.tui.prompt import Prompt
@@ -39,6 +38,7 @@ from swarm.tui.views import VIEWS, Agents, Bar, DiffScreen, Graph
 
 POLL_S, TICK_S = 1.0, 0.12
 LISTEN = 3              # looks at a quiet swarm: one of so many; a message may come from another window
+NAMES_S = 5.0           # how old the list of files may be that @ offers
 SHOWN = 4               # earlier messages when the app opens
 
 # how the agents work together: shift+tab goes to the next one
@@ -63,6 +63,7 @@ COMMANDS = {"login": "sign in with another Claude or Codex account",
             "resume": "go on with an earlier conversation that has no folder", "web": "open the web app in the browser",
             "help": "commands and keys", "quit": "leave; a working swarm goes on"}
 KEYS = (("enter", "send"), ("@Flint …", "write to one agent, also while it works; its page in the agents view does the same"),
+        ("@file", "give agents a file or folder; ~/ and / find those outside this one"), ("ctrl+v", "paste an image, also a file you copied"),
         ("ctrl+j", "new line"), ("tab", "chat, agents, graph"), ("shift+tab", "how the agents work together"),
         ("ctrl+o", "show every step"), ("esc", "stop the swarm"), ("↑ ↓", "earlier messages"),
         ("ctrl+c", "clear, then leave"))
@@ -85,6 +86,7 @@ class Turn:
     detail: dict = field(default_factory=dict)
     patch: bytes | None = None
     files: list[tuple[str, int, int]] = field(default_factory=list)
+    given: list[dict] = field(default_factory=list)         # what the person added to it
     applied: bool = False
     problem: str = ""                   # why it could not be put in the folder
 
@@ -102,17 +104,17 @@ class ChatPrompt(Prompt):
     """The arrows also walk the menu, and tab goes to the next view."""
 
     def taken(self, key: str) -> bool:
-        menu = self.app.query_one("#menu", OptionList)
-        if menu.display and key in ("up", "down", "tab", "enter"):
-            if key in ("up", "down"):
-                menu.action_cursor_up() if key == "up" else menu.action_cursor_down()
-            else:
-                self.app.take(send=key == "enter")
-        elif key == "tab":
+        if super().taken(key):
+            return True
+        if key == "tab":
             self.app.turn(1)
-        else:
-            return False
-        return True
+        return key == "tab"
+
+    def take(self, send: bool) -> None:
+        self.app.take(send)
+
+    def tell(self, words: str) -> None:
+        self.app.flash(words, 5)
 
 
 def while_open(job):
@@ -142,7 +144,10 @@ class SwarmApp(App[None]):
         self.chat, self.started = str(uuid4()), False       # started: swarmd knows it
         self.turns: list[Turn] = []
         self.team: list[dict] = []          # the agents of this swarm, the orchestrator first
-        self.queue: list[tuple[str, str]] = []      # messages that could not be sent yet, with their ids
+        self.queue: list[tuple[str, str, list[dict]]] = []      # messages that could not be sent yet, with their ids and files
+        self.images: dict[int, tuple[str, bytes]] = {}          # pasted: [Image #1] and so on
+        self.names: list[str] = []          # the files of the folder, for @
+        self.named_at = 0.0
         self.sources: list[dict] = []
         self.chosen: list[str] = []         # empty: every one
         self.mode = self.tick = 0
@@ -368,12 +373,12 @@ class SwarmApp(App[None]):
         return next((t for t in self.turns if t.working), None)
 
     def turn_of(self, m: dict, view: Static) -> Turn:
-        return Turn(m["text"], view, m["id"], m["state"], m["to_name"], m["job_id"], m["facts"], applied=m["job_id"] in self.kept.applied())
+        return Turn(m["text"], view, m["id"], m["state"], m["to_name"], m["job_id"], m["facts"], given=m.get("files", []), applied=m["job_id"] in self.kept.applied())
 
     def echo(self, turn: Turn) -> None:
         """The message as it was written, and room for what comes of it."""
         to = f"@{turn.to} " if turn.to else ""
-        self.add(Text.assemble((f"{PROMPT} ", MUTED), (feed.clean(to), f"bold {feed.tint(turn.to)}" if to else ""), feed.clean(turn.text)), "mine")
+        self.add(Text.assemble((f"{PROMPT} ", MUTED), (feed.clean(to), f"bold {feed.tint(turn.to)}" if to else ""), feed.clean(turn.text), *feed.with_files(turn.given)), "mine")
         self.query_one("#feed", VerticalScroll).mount(turn.view)
         self.bottom()
 
@@ -400,11 +405,49 @@ class SwarmApp(App[None]):
             self.add(Text.assemble((f"{PROMPT} ", MUTED), feed.clean(event.text)), "mine")
             self.ask_to_run(what, message=event.text)
             return
-        self.queue.append((event.text, str(uuid4())))
+        try:
+            files = await self.gather(event.text)
+        except attach.AttachError as e:
+            self.flash(str(e), 6)
+            if not self.prompt.text:        # nothing is lost; else it is one key up
+                self.prompt.fill(event.text)
+            return
+        self.queue.append((event.text, str(uuid4()), files))
         if not self.ready and not self.starting():
             self.connect_service()
         await self.send_next()
         self.draw_foot()
+
+    def add_image(self, name: str, data: bytes) -> str:
+        """Keep a pasted image, and what stands for it in a message."""
+        before = [int(n) for t in self.turns for n in attach.IMAGE.findall(t.text)]
+        nth = max([0, *before, *self.images]) + 1
+        self.images[nth] = name, data
+        return f"[Image #{nth}]"
+
+    async def gather(self, text: str) -> list[dict]:
+        return await asyncio.to_thread(attach.gather, text, self.folder, self.images, not self.whole_disk)
+
+    def files_for(self, prompt: Prompt) -> list[tuple[str, str, str]]:
+        """What the menu offers for the path that is typed after @. The folder is read again now and then, beside the keys."""
+        typed = prompt.typing()
+        if typed is None:
+            return []
+        if not self.whole_disk and not typed.startswith(attach.ELSEWHERE) and time.monotonic() - self.named_at > NAMES_S:
+            self.named_at = time.monotonic()
+            self.read_names(prompt)
+        if self.whole_disk and not typed.startswith(attach.ELSEWHERE):
+            typed = "./" + typed
+        found = [] if attach.whole(typed, self.names, self.folder) else attach.offers(typed, self.names, self.folder)
+        return [(f, feed.clean(f, 300), "") for f in found]
+
+    @work(group="names", exclusive=True)
+    async def read_names(self, prompt: Prompt) -> None:
+        names = await asyncio.to_thread(attach.in_project, self.folder)
+        if names != self.names and self.is_running:
+            self.names = names
+            if prompt.is_attached and prompt.typing() is not None:
+                prompt.post_message(TextArea.Changed(prompt))
 
     async def send_next(self) -> None:
         """Hand the messages to swarmd, which knows whether one starts at once, waits, or reaches an agent at work."""
@@ -417,13 +460,13 @@ class SwarmApp(App[None]):
                     self.queue.clear()
                     self.say("No agent is connected yet. Type /login first, then send it again.", AMBER)
                     return
-                (text, mid), (words, to) = self.queue[0], self.addressed(self.queue[0][0])
-                turn = Turn(words, Static(Text("Sending", MUTED), markup=False), mid, "waiting", to["name"] if to else None)
+                (text, mid, files), (words, to) = self.queue[0], self.addressed(self.queue[0][0])
+                turn = Turn(words, Static(Text("Sending", MUTED), markup=False), mid, "waiting", to["name"] if to else None, given=files)
                 if not any(t.id == mid for t in self.turns):
                     self.echo(turn)
                     self.turns.append(turn)
                 try:
-                    await self.send(words, mid, to["id"] if to else None)
+                    await self.send(words, mid, to["id"] if to else None, files)
                 except ApiError as e:
                     if e.status is None:        # it stays in the queue, and with its id it is never two messages
                         self.ready = False
@@ -437,8 +480,8 @@ class SwarmApp(App[None]):
             self.sending = False
             self.draw_foot()
 
-    async def send(self, text: str, mid: str, to: str | None) -> None:
-        body = {"text": text, "strategy": MODES[self.mode][0], "sources": self.chosen or None, "message_id": mid, "to": to}
+    async def send(self, text: str, mid: str, to: str | None, files: list[dict]) -> None:
+        body = {"text": text, "strategy": MODES[self.mode][0], "sources": self.chosen or None, "message_id": mid, "to": to, **({"files": files} if files else {})}
         if self.started:
             r = await self.client.post(f"/chats/{self.chat}/messages", body)
         else:
@@ -617,24 +660,23 @@ class SwarmApp(App[None]):
         text = self.prompt.text
         if text.startswith("/") and not any(c.isspace() for c in text):
             self.open_menu("", [(name, about) for name, about in COMMANDS.items() if name.startswith(text[1:])])
-        elif text.startswith("@") and not any(c.isspace() for c in text) and self.team:
-            self.open_menu("@", [(a["name"], "gives the work to the others" if a["kind"] == "orchestrator" else
-                                  "working now: it hears you at once" if a["working"] else feed.clean(a["source"], 60))
-                                 for a in self.team if a["name"].lower().startswith(text[1:].lower())])
+        elif self.prompt.typing() is not None:
+            agents = [(a["name"], f"@{a['name']}", "gives the work to the others" if a["kind"] == "orchestrator" else
+                       "working now: it hears you at once" if a["working"] else feed.clean(a["source"], 60))
+                      for a in self.team if text.startswith("@") and not any(c.isspace() for c in text) and a["name"].lower().startswith(text[1:].lower())]
+            called = {a[0] for a in agents}
+            self.show_menu("@", agents + [f for f in self.files_for(self.prompt) if f[0] not in called])
         elif self.menu_for in ("", "@"):
             self.close_menu()
         elif self.menu_for and text:
             self.close_menu()
 
     def open_menu(self, choosing: str, rows: list[tuple[str, str]]) -> None:
-        menu = self.query_one("#menu", OptionList)
-        menu.clear_options()
-        wide = max((len(r[0]) for r in rows), default=0) + 3
-        for name, about in rows:
-            shown = f"/{name}" if choosing == "" else f"@{name}" if choosing == "@" else name
-            menu.add_option(Option(Text.assemble(f"{shown:<{wide}}", (about, MUTED), no_wrap=True, overflow="ellipsis"), id=name))
-        menu.display, self.menu_for = bool(rows), choosing if rows else None
-        menu.highlighted = 0 if rows else None
+        self.show_menu(choosing, [(name, f"/{name}" if choosing == "" else name, about) for name, about in rows])
+
+    def show_menu(self, choosing: str, rows: list[tuple[str, str, str]]) -> None:
+        self.prompt.offer(rows)
+        self.menu_for = choosing if rows else None
 
     def close_menu(self) -> None:
         self.query_one("#menu").display, self.menu_for = False, None
@@ -653,8 +695,11 @@ class SwarmApp(App[None]):
         if choosing == "approve":
             self.answered(name)
             return
-        if choosing == "@" or choosing == "" and not send:
-            self.prompt.fill(f"@{name} " if choosing == "@" else f"/{name} ")
+        if choosing == "@":
+            self.prompt.complete(name)
+            return
+        if choosing == "" and not send:
+            self.prompt.fill(f"/{name} ")
             return
         self.prompt.fill("")
         self.prompt.post_message(Prompt.Sent(f"/{name}" if choosing == "" else f"/{choosing} {name}"))
@@ -909,7 +954,7 @@ class SwarmApp(App[None]):
         if choice == "yes" and what:
             self.launch(what)
         elif choice == "ask":
-            self.queue.append((self.asked_with, str(uuid4())))
+            self.queue.append((self.asked_with, str(uuid4()), []))
             self.run_worker(while_open(SwarmApp.send_next)(self))
         else:
             self.say("It was not run", MUTED)

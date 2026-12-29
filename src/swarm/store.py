@@ -13,7 +13,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import chats, jobs, leases, ledger, orchestrator, outbox, team
+from swarm import attached, chats, jobs, leases, ledger, orchestrator, outbox, team
 from swarm.tasks import Task
 from swarm.views import AgentView, BaselineRecord, JobView, RoundView, RunningSession, SessionRecord, SwarmView
 
@@ -278,15 +278,15 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID) -> SwarmView | None:
                                 tuple((called[w["agent_id"]], orchestrator.without_plan(w["said"] or "")) for w in work),
                                 _told(conn, r["job_id"], called), r["ended"]))
     facts = now["facts"]
-    return SwarmView(now["text"], known.get(now["to_agent"]), next((known[m.id] for m in seen if m.kind == team.ORCHESTRATOR), None),
+    return SwarmView(attached.noted(now["text"], now["files"], now["position"]), known.get(now["to_agent"]), next((known[m.id] for m in seen if m.kind == team.ORCHESTRATOR), None),
                      tuple(known[m.id] for m in seen if m.kind == team.WORKER and m.id not in mine - old), tuple(rounds[-ROUNDS_KNOWN:]),
                      tuple(facts.get("changed", ())[:chats.CHANGED_SHOWN]), bool(facts.get("set_aside")), _told(conn, job_id, called))
 
 
 def _told(conn: psycopg.Connection, job_id: UUID, called: dict[UUID, str]) -> tuple[tuple[str, str], ...]:
-    rows = conn.execute("SELECT t.agent_id, m.text FROM chat_messages m JOIN attempts a ON a.id = m.attempt_id JOIN tasks t ON t.id = a.task_id "
+    rows = conn.execute("SELECT t.agent_id, m.text, m.files, m.position FROM chat_messages m JOIN attempts a ON a.id = m.attempt_id JOIN tasks t ON t.id = a.task_id "
                         "WHERE a.job_id = %s AND m.told_at IS NOT NULL ORDER BY m.position", (job_id,)).fetchall()
-    return tuple((called.get(r["agent_id"], ""), r["text"]) for r in rows)
+    return tuple((called.get(r["agent_id"], ""), attached.noted(r["text"], r["files"], r["position"])) for r in rows)
 
 
 

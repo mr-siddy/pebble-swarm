@@ -5,6 +5,7 @@ agent reaches it while it works."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 
 from tests.swarmd_stack import e2e_db, fake_stack, job_checks, swarmd  # noqa: F401
 from tests.test_agents import agent_image  # noqa: F401 - fixture
+from tests.test_tui_attach import png
 
 pytestmark = pytest.mark.docker
 
@@ -53,10 +55,10 @@ class Swarm:
     def routes(self, message, says, **block):
         self.cases.insert(0, {"when": ROUTE + message, "turns": plan(says, **block)})
 
-    def say(self, text, to=None) -> dict:
+    def say(self, text, to=None, files=()) -> dict:
         self.fake.script(cases=self.cases)
         r = self.http.post("/chats", json={"id": self.id, "text": text, "folder": str(self.folder), "cap_usd": "3", "to": to,
-                                           "message_id": str(uuid4())})
+                                           "message_id": str(uuid4()), "files": list(files)})
         assert r.status_code == 200, r.text
         return r.json()
 
@@ -260,3 +262,45 @@ def test_the_terminal_app_has_one_swarm_for_its_folder(swarmd, fake_stack, tmp_p
     asyncio.run(opened(first))
     asyncio.run(opened(again))
     assert len(s.http.get("/chats").json()["chats"]) == len(s.http.get("/world").json()["swarms"]) == 1
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+def test_agents_see_the_images_and_files_of_a_message(swarmd, fake_stack, tmp_path, cli):  # noqa: F811
+    folder = tmp_path / "shop"
+    folder.mkdir()
+    (folder / "app.py").write_text("x = 1\n")
+    s = Swarm(swarmd, fake_stack, folder, (cli, "main"))
+
+    def given(label, name, data) -> dict:
+        return {"label": label, "name": name, "data": base64.b64encode(data).decode()}
+
+    def looks(when, path, *commands, says):
+        s.does(when, *commands, says=says)
+        tool = {"name": "Read", "input": {"file_path": path}} if cli == "claude" else {"name": "view_image", "input": {"path": path}}
+        s.cases[0]["turns"].insert(0, {"tool_calls": [tool], "input_tokens": 100, "output_tokens": 10})
+
+    def pictures() -> int:
+        """In the longest request so far."""
+        return max(q["body"].count('"type":"image"') + q["body"].count('"type":"input_image"') for q in fake_stack.requests())
+    s.routes("Make it like", "Flint does.", **work(("new", "Copy the design")))
+    looks(FIRST + "Copy the design", "/work/attached/1/2-image.png", "cat /work/attached/1/1-spec.txt > spec.py; touch /work/attached/1/x || echo locked",
+          "sleep 60", says="Copied.")
+    looks(TOLD + "Now like", "/work/attached/2/1-image.png", "echo done > told.py", says="Changed.")
+    r = s.say("Make it like [Image #1], see @~/spec.txt and @app.py", files=[
+        given("@~/spec.txt", "spec.txt", b"y = 2\n"), given("[Image #1]", "image.png", png()), {"label": "@app.py", "path": "app.py"}])
+    s.until(lambda: "Flint" in s.agents())
+    s.until(lambda: any("sleep 60" in x["text"] + x["detail"] for x in s.look("Flint")["turns"][-1]["steps"]))
+    assert pictures() == 1
+    asked = [q["body"] for q in fake_stack.requests() if "The person writes now" in q["body"]]
+    assert asked and all("/work/attached/1/2-image.png" in q and "app.py in the project" in q for q in asked)
+    s.say("Now like [Image #2]", s.agents()["Flint"]["id"], [given("[Image #2]", "image.png", png((0, 0, 200)))])
+    d = s.end(r["job_id"])
+    assert s.file(d, "spec.py") == "y = 2\n" and s.file(d, "told.py") == "done\n"
+    assert pictures() == 2 and "locked" in str(s.look("Flint")["turns"][0]["steps"])
+    assert http_files(s, d) == ["spec.py", "told.py"]                  # nothing of what was given is a result
+    assert [m["files"][-1]["label"] for m in s.http.get(f"/chats/{s.id}").json()["messages"]] == ["@app.py", "[Image #2]"]
+
+
+def http_files(s, d) -> list[str]:
+    patch = s.http.get(f"/jobs/{d['job_id']}/patches/{d['frozen_digest']}").text
+    return sorted(line.split(" b/")[1] for line in patch.splitlines() if line.startswith("diff --git"))

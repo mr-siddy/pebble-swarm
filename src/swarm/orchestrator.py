@@ -21,6 +21,7 @@ import json
 import re
 from dataclasses import dataclass, replace
 
+from swarm.attached import clip as _clip, without
 from swarm.strategy import CANDIDATE_VERDICTS, best_candidate, deadline_guard, failure
 from swarm.views import AgentView, Decision, Freeze, JobView, RoundView, SessionRecord, Stop, Wait, WorkOrder
 
@@ -178,7 +179,7 @@ def _work(view: JobView, plan: Plan, margin: int, least: int) -> Decision:
             others = tuple(p for p in parts if p is not part)
             return WorkOrder(parent_digest=None, prompt=task_prompt(view, part, others), again=task_prompt(view, part, others, goes_on=True),
                              handoff="", hold_micros=hold, lane=lane, wave=1, brief=_brief(part.task),
-                             task="" if part.direct else part.task, agent=part.agent.id if part.agent else None)
+                             task="" if part.direct else without(part.task), agent=part.agent.id if part.agent else None)
     if running:
         return Wait()
     later = [s for s in work if s.wave > 1]
@@ -222,7 +223,7 @@ def _request(view: JobView) -> str:
 
 
 def _brief(task: str) -> str:
-    line = " ".join(task.split())
+    line = " ".join(without(task).split())
     return line if len(line) <= 200 else line[:199].rstrip() + "…"
 
 
@@ -286,11 +287,6 @@ The project in the current directory is as it is now, which can differ from what
 you change it. You are in a new container, so nothing you started before is running. The rules are the same as before: only files are kept, \
 the tests must pass, and your final message is for the person.
 """
-
-
-def _clip(text: str, limit: int) -> str:
-    text = text.strip()
-    return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
 def _missed(view: JobView, name: str) -> list[RoundView]:

@@ -45,13 +45,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import gate, names, team
+from swarm import attached, gate, names, team
+from swarm.attached import clip as _clip
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.sandbox import FSIZE_LIMIT
 
@@ -406,11 +407,6 @@ def slug(text: str) -> str:
     return out or "task"
 
 
-def _clip(text: str, limit: int) -> str:
-    text = text.strip()
-    return text if len(text) <= limit else text[:limit].rstrip() + "…"
-
-
 def build_prompt(text: str, earlier: list[dict], too_large: int = 0) -> str:
     """The message, after what was said before it (the latest first to be kept)."""
     if too_large:
@@ -451,7 +447,7 @@ def rounds(conn: psycopg.Connection, chat_id: UUID, after: int = 0) -> list[dict
     counts: the finalist's maker, else the last agent that finished."""
     rows = conn.execute(
         """
-        SELECT m.id, m.position, m.text, m.base_commit, m.job_id, m.to_agent, m.created_at, j.state, j.outcome, j.outcome_reason,
+        SELECT m.id, m.position, m.text, m.files, m.base_commit, m.job_id, m.to_agent, m.created_at, j.state, j.outcome, j.outcome_reason,
                (SELECT t.parent_digest FROM tasks t WHERE t.job_id = j.id AND t.kind = 'grade'
                 ORDER BY t.created_at, t.id LIMIT 1) AS finalist
         FROM chat_messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = %s AND m.position > %s ORDER BY m.position
@@ -462,6 +458,7 @@ def rounds(conn: psycopg.Connection, chat_id: UUID, after: int = 0) -> list[dict
             "WHERE a.job_id = %s AND t.kind = 'explore' AND t.role IN ('work', 'route') AND a.state = 'succeeded' "
             "ORDER BY (a.output_digest = %s) DESC NULLS LAST, t.role = 'work' DESC, a.created_at DESC LIMIT 1",
             (r["job_id"], r["finalist"])).fetchone()
+        r["text"] = attached.noted(r["text"], r["files"], r["position"])
         r["answer"] = _plain((said and said["s"]) or "")
         r["ended"] = ENDED.get(r["outcome_reason"]) or ENDED.get(r["outcome"], NOTHING)
     return rows
@@ -522,7 +519,8 @@ class Chats:
         return self.home / "chats" / str(chat_id)
 
     def send(self, conn: psycopg.Connection, chat_id: UUID, text: str, *, new: bool = False, folder: Path | None = None,
-             to: UUID | None = None, message_id: UUID | None = None, request: dict | None = None) -> Sent:
+             to: UUID | None = None, message_id: UUID | None = None, request: dict | None = None,
+             files: Sequence[attached.Given] = ()) -> Sent:
         """Take a message. `new`: make the chat if it is not there; the swarm of `folder` if it has one already.
         `to`: the agent it is for; None is the orchestrator. The same `message_id` twice is one message."""
         text = text.strip()
@@ -530,6 +528,8 @@ class Chats:
             raise ChatError("write what you want done first")
         if len(text) > MAX_TEXT:
             raise ChatError(f"a message can have at most {MAX_TEXT:,} characters")
+        if wrong := attached.problem(files):
+            raise ChatError(wrong)
         with conn.transaction():
             if new and folder is not None:
                 _lock(conn, folder)
@@ -552,11 +552,11 @@ class Chats:
             attempt = team.running(conn, hears.id) if hears else None
             waits = not made and (conn.execute(OPEN_ROUND, (chat_id,)).fetchone() is not None or self._next(conn, chat_id) is not None)
             m = conn.execute(
-                "INSERT INTO chat_messages (id, chat_id, position, text, to_agent, attempt_id, request, created_at) "
-                "SELECT %(id)s, %(c)s, COALESCE(max(position), 0) + 1, %(t)s, %(to)s, %(a)s, %(r)s, clock_timestamp() "
+                "INSERT INTO chat_messages (id, chat_id, position, text, to_agent, attempt_id, request, files, created_at) "
+                "SELECT %(id)s, %(c)s, COALESCE(max(position), 0) + 1, %(t)s, %(to)s, %(a)s, %(r)s, %(f)s, clock_timestamp() "
                 "FROM chat_messages WHERE chat_id = %(c)s RETURNING *",
                 {"id": message_id or uuid4(), "c": chat_id, "t": text, "to": member and member.id, "a": attempt,
-                 "r": Jsonb(request or {})}).fetchone()
+                 "r": Jsonb(request or {}), "f": Jsonb(attached.keep(self.objects, files))}).fetchone()
             if attempt is not None:
                 return Sent(chat_id, m["id"], None, "telling")
             if waits:
@@ -630,7 +630,7 @@ class Chats:
         repo = self._root(chat["id"]) / "repo"
         now = self._look(conn, chat) if look else Synced(_rev(repo, "refs/heads/main"), LeftOut(chat["left_out"], chat["too_large"]))
         task = self._root(chat["id"]) / "tasks" / str(m["position"]) / slug(m["text"])
-        write_task(task, now.base, build_prompt(m["text"], rounds(conn, chat["id"], chat["fresh_from"]), now.left_out.large))
+        write_task(task, now.base, build_prompt(attached.noted(m["text"], m["files"], m["position"]), rounds(conn, chat["id"], chat["fresh_from"]), now.left_out.large))
         job_id = self.submit(conn, task, f"chat-{chat['id']}-{m['position']}", m["request"])
         # ahead: it starts from earlier results that are not in the folder, so its own one needs them there first
         facts = now.facts() | ({"ahead": not same_files(repo, now.base, "refs/heads/folder")} if chat["folder"] else {})
@@ -760,4 +760,5 @@ def message(m: dict) -> dict:
             "job_id": str(m["job_id"]) if m["job_id"] else None,
             "attempt_id": str(m["attempt_id"]) if m["attempt_id"] else None,
             "to": str(m["to_agent"]) if m["to_agent"] else None, "to_name": names.called(m["kind"], m["nth"]) if m["to_agent"] else None,
-            "told_at": m["told_at"].isoformat() if m["told_at"] else None, "facts": m["facts"]}
+            "told_at": m["told_at"].isoformat() if m["told_at"] else None, "facts": m["facts"],
+            "files": [{k: f[k] for k in ("label", "path", "size") if k in f} for f in m["files"]]}

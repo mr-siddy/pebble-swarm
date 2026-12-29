@@ -32,6 +32,11 @@ def clean(text: object, limit: int = 20_000) -> str:
     return "".join(c for c in str(text or "")[:limit] if c.isprintable() or c in "\n\t")
 
 
+def with_files(files: list[dict]) -> tuple:
+    """What the person added to a message."""
+    return ((f"\n  {UNDER} with " + clean(", ".join(f["label"] for f in files), 1_000), MUTED),) if files else ()
+
+
 def took(seconds: float) -> str:
     s = max(0, int(seconds))
     return f"{s}s" if s < 60 else f"{s // 60}m {s % 60:02d}s" if s < 3600 else f"{s // 3600}h {s % 3600 // 60:02d}m"
