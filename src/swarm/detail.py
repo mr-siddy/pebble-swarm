@@ -19,7 +19,7 @@ from uuid import UUID
 
 import psycopg
 
-from swarm import activity, bill, chats, gate, names, orchestrator, sources, strategies, vitals
+from swarm import activity, bill, chats, gate, names, orchestrator, sources, strategies, talk, vitals
 from swarm.grader import repo_path
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.tasks import Task, TaskError, load_task
@@ -45,9 +45,9 @@ def list_jobs(conn: psycopg.Connection, tenant: str, limit: int = LIST_LIMIT) ->
                COALESCE((SELECT sum(amount_micros) FROM ledger l
                          WHERE l.job_id = j.id AND l.entry_type = 'charge'), 0) AS spent,
                (SELECT count(*) FROM attempts a JOIN tasks t ON t.id = a.task_id
-                WHERE a.job_id = j.id AND t.kind = 'explore') AS sessions,
+                WHERE a.job_id = j.id AND t.kind = 'explore' AND t.role <> 'reply') AS sessions,
                (SELECT count(*) FROM attempts a JOIN tasks t ON t.id = a.task_id
-                WHERE a.job_id = j.id AND t.kind = 'explore' AND a.state = 'running') AS running,
+                WHERE a.job_id = j.id AND t.kind = 'explore' AND t.role <> 'reply' AND a.state = 'running') AS running,
                (SELECT count(DISTINCT e.artifact_digest) FROM evidence e
                 WHERE e.job_id = j.id AND e.stage = 'screen') AS checked,
                (SELECT count(DISTINCT e.artifact_digest) FROM evidence e
@@ -123,7 +123,7 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
         one = {"job_id": str(r["id"]), "text": _first_line(r["text"]) if r["text"] else job_name(r["task_path"]), "state": r["state"],
                "outcome": r["outcome"], "reason": r["outcome_reason"], "strategy": r["strategy"], "created_at": _iso(r["created_at"]),
                "closed_at": _iso(r["closed_at"]), "tested": r["tested"], "cancel_requested": r["cancel_requested_at"] is not None,
-               "agents": list(dict.fromkeys(str(a["agent_id"] or a["id"]) for a in turns[r["id"]]))}
+               "agents": list(dict.fromkeys(str(a["agent_id"] or a["id"]) for a in turns[r["id"]] if a["role"] != "reply"))}
         s = swarms.pop(key, None) or {"created_at": one["created_at"], "spent_micros": 0, "rounds": [], "agents": {}}
         s |= {k: v for k, v in one.items() if k not in ("text", "agents", "created_at")}         # of the latest round
         s |= {"id": str(key), "name": chats.name_of(r) if r["chat_id"] else job_name(r["task_path"]), "folder": r["folder"],
@@ -133,6 +133,10 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
         for a in turns[r["id"]]:
             aid = str(a["agent_id"] or a["id"])
             old = s["agents"].get(aid)
+            if a["role"] == "reply" and old:        # it only answers another agent: what it did last is what stays of it
+                now_ = {"role": "route" if old["role"] == "route" else "reply", "state": a["state"], "ended_at": None, "attempt_id": str(a["id"]), "job_id": str(a["job_id"])} if a["state"] == "running" else {}
+                s["agents"][aid] = old | now_ | {"worked": old["worked"] + [[_iso(a["created_at"]), _iso(a["ended_at"])]]}
+                continue
             parts = [maker[a["job_id"], x] for x in (a["told"] or {}).get("joins", []) if (a["job_id"], x) in maker]
             by = parts[0] if parts else maker.get((a["job_id"], a["parent_digest"]))
             s["agents"][aid] = {
@@ -191,11 +195,11 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
         WHERE t.agent_id = %(a)s OR (%(one)s AND a.id = %(a)s) ORDER BY a.created_at DESC, a.id LIMIT %(n)s
         """, {"a": agent_id, "one": g is None, "n": TURNS_SHOWN}).fetchall()[::-1]
     ids = [r["id"] for r in rows]
-    steps, doing = activity.of_attempts(conn, ids, output=True), vitals.of_attempts(conn, ids)
+    steps, doing, words = activity.of_attempts(conn, ids, output=True), vitals.of_attempts(conn, ids), talk.of_attempts(conn, ids)
     turns = []
     for r in rows:
         res, told = r["result"] or {}, r["told"] or {}
-        asked = r["role"] == "route" or r["to_agent"] == agent_id and not told.get("brief", "").startswith("repair")   # their words are its task
+        asked = r["role"] == "route" or r["role"] != "reply" and r["to_agent"] == agent_id and not told.get("brief", "").startswith("repair")   # their words are its task
         done = r["state"] == "succeeded"
         turns.append({
             "id": str(r["id"]), "job_id": str(r["job_id"]), "state": r["state"], "role": r["role"], "source": r["source"],
@@ -205,7 +209,8 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
             "task": (r["asked"] or "") if asked else told.get("task") or told.get("brief") or (_goal(alone["task_path"]) if alone else ""),
             "summary": orchestrator.without_plan(res.get("summary") or ""), "error": res.get("error"),
             "patch_digest": (r["output_digest"] or None) if done else None, "verdict": r["verdict"] if done else None,
-            "told": {k: told[k] for k in ("model", "effort", "by") if told.get(k)}, "vitals": doing.get(r["id"], {}), "steps": _steps(steps.get(r["id"], []), r["role"])})
+            "told": {k: told[k] for k in ("model", "effort", "by") if told.get(k)}, "vitals": doing.get(r["id"], {}), "steps": _steps(steps.get(r["id"], []), r["role"]),
+            "said": words[r["id"]]})
     said = conn.execute(f"SELECT m.*, {chats.WAITS} AS waits, 'worker' AS kind, 0 AS nth FROM chat_messages m WHERE m.to_agent = %(a)s "
                         "OR (m.to_agent IS NULL AND m.chat_id = %(c)s AND m.position > %(p)s) ORDER BY m.position DESC LIMIT 50",
                         {"a": agent_id, "c": g["chat_id"] if g and g["kind"] == "orchestrator" else None,
@@ -310,7 +315,7 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
         "shadow_micros": the_bill.shadow_total,
         "attempts": attempts,
         "evidence": checks,
-        "messages": messages(attempts, checks, events, job, typed, told),
+        "messages": messages(attempts, checks, events, job, typed, told, talk.heard(conn, jid)),
         "frozen_digest": frozen["parent_digest"] if frozen else None,
         "events": [{"id": e["id"], "topic": e["topic"], "at": _iso(e["created_at"]),
                     "payload": {k: v for k, v in e["payload"].items() if k != "job_id"}} for e in events],
@@ -318,11 +323,13 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
 
 
 def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: dict, asked: dict | None = None,
-             told: list[dict] = ()) -> list[dict]:
-    """Who told whom what, oldest first. Agents never talk to each other directly: the orchestrator gives them their tasks, and
-    the swarm hands one agent's changes and notes on to the next. `from` and `to` are attempts' ids; None is the swarm, "you"
-    the person. `of`: whose changes or notes come along. `asked`: the person's message; `told`: what they wrote to
-    agents meanwhile."""
+             told: list[dict] = (), heard: list[dict] = ()) -> list[dict]:
+    """Who told whom what, oldest first. The orchestrator gives the agents their tasks, the swarm hands one agent's changes
+    and notes on to the next, and what agents write to each other (`heard`, swarm.talk) is of kind `say`, from when it got
+    there; an answer, too. A turn in which an agent only answers has no other messages. `from` and `to` are attempts' ids;
+    None is the swarm, "you" the person. A `handover` can come from an agent that has no turn in this round: then `from` is
+    its own id. `of`: whose changes or notes come along. `asked`: the person's message; `told`: what they wrote to agents
+    meanwhile."""
     team = [a for a in attempts if a["kind"] == "explore"]
     names_, passed = {a["id"]: a["name"] for a in team}, {}
     maker: dict[str, str] = {}
@@ -347,12 +354,14 @@ def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: 
         say(_iso(job["created_at"]), "ask", "you", first, asked["text"])
     for m in told:
         say(_iso(m["told_at"]), "ask", "you", str(m["attempt_id"]), m["text"])
+    for m in heard:
+        say(_iso(m["told_at"]), "say", str(m["from_attempt"]), str(m["told_attempt"]), m["text"])
     for a in route:
         if a["state"] == "lost":
             say(a["ended_at"], "lost", a["id"], None, a["lost_reason"] or a["ended_by"] or "")
     giver = next((a["id"] for a in reversed(route) if a["state"] == "succeeded"), None)
     for a in team:
-        if a["role"] == "route":
+        if a["role"] in ("route", "reply"):
             continue
         starts = [maker[x] for x in a["told"].get("joins") or [a["parent_digest"]] if x in maker and maker[x] != a["id"]]
         notes = [i for i in a["told"].get("notes_from", []) if i in names_]
@@ -360,6 +369,8 @@ def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: 
                                            "check this result and finish it" if passed.get(a["parent_digest"]) else "improve this result")
         along = ([f"{_and([names_[i] + "'s" for i in starts])} changes"] if starts else []) + ([f"notes from {_and([names_[i] for i in notes])}"] if notes else [])
         say(a["started_at"], "task", giver, a["id"], brief + (f", with {_and(along)}" if along else ""), list(dict.fromkeys([*starts, *notes])))
+        for h in a["told"].get("handed", []):
+            say(a["started_at"], "handover", next((x["id"] for x in team if x["agent_id"] == h["agent"]), h["agent"]), a["id"], h["about"])
         if a["state"] == "succeeded":
             what = ("changes and notes" if a["notes"] else "changes") if a["patch_digest"] else \
                 "a plan" if a["role"] == "plan" else "notes, no changes" if a["notes"] else "no changes"
@@ -374,7 +385,7 @@ def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: 
     if end:
         best = next((a["parent_digest"] for a in attempts if a["kind"] == "grade"), None)
         by = maker.get(best or "") if job["outcome"] in ("accepted", "inconclusive") else None
-        who = next((a for a in reversed(team) if a["state"] == "succeeded"), None) if job["outcome_reason"] == "answered" else None
+        who = next((a for a in reversed(team) if a["state"] == "succeeded" and a["role"] != "reply"), None) if job["outcome_reason"] == "answered" else None
         if who:
             say(_iso(end["created_at"]), "answer", who["id"], "you", who["summary"])
         else:

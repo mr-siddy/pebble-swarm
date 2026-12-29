@@ -7,8 +7,9 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from psycopg.types.json import Jsonb
 
-from swarm import sources, team
+from swarm import sources, store, team
 from swarm.agents import CliResult
 from swarm.db import connect
 from swarm.session import SessionResult
@@ -185,3 +186,47 @@ def test_what_cannot_be_chosen_is_said(lab):
     assert lab.client.post(f"/chats/{uuid4()}/model", json={"who": "claude", "model": "opus"}).status_code == 404
     assert lab.client.post("/models", json={"who": "orchestrator", "model": "opus"}).json()["pick"]["model"] == OPUS
     assert team.picks(lab.db, lab.id) == {}
+
+
+# ---- agents are used again ----
+
+def test_agents_there_take_the_next_tasks_check_put_together_and_hand_over(lab):
+    def remember(*full):
+        """The played sessions keep no conversation and report nothing: give them both."""
+        for name, percent in full:
+            aid = lab.agents()[name]["id"]
+            lab.db.execute("UPDATE agents SET session = 's' WHERE id = %s", (aid,))
+            lab.db.execute("INSERT INTO vitals (attempt_id, facts, updated_at) SELECT a.id, %s, now() FROM attempts a JOIN tasks t ON t.id = a.task_id "
+                           "WHERE t.agent_id = %s ORDER BY a.created_at DESC LIMIT 1 ON CONFLICT (attempt_id) DO UPDATE SET facts = EXCLUDED.facts",
+                           (Jsonb({"context": percent * 10, "compact_at": 1000, "window": 5000}), aid))
+
+    def who() -> list[str]:
+        return [x[0] for x in lab.plays.seen if x[0] != "Orchestrator"]
+    lab.round(route=says(do="work", agents=[{"name": "new", "on": "claude", "why": "nobody is there", "task": "the cart"}, {"name": "new", "on": "codex", "task": "the tax"}]))
+    assert sorted(who()) == ["Flint", "Jasper", "Opal"]                 # nobody was there who made none of the parts
+    remember(("Flint", 40), ("Opal", 30), ("Jasper", 50))
+    lab.db.execute("UPDATE evidence SET metrics = %s", (Jsonb({"gate": {"changes": [{"path": "cart.py"}, {"path": "b.py"}]}}),))
+
+    d = lab.round(route=says(do="work", agents=[{"name": "Flint", "from": ["Opal"], "task": "the bill"}], check=True))
+    assert who() == ["Flint", "Opal"]                                   # the other kind checks
+    remember(("Flint", 90), ("Opal", 90))                               # what this round did to them changes nothing in its view
+    seen = store.swarm_view(lab.db, lab.db.execute("SELECT id FROM jobs ORDER BY created_at DESC LIMIT 1").fetchone()["id"])
+    flint, opal, jasper = sorted(seen.agents, key=lambda a: ("Flint", "Opal", "Jasper").index(a.name))
+    assert (flint.tasks, flint.task, flint.said, flint.full) == (("the cart",), "the cart", "Done.", 40)      # as before the round
+    assert flint.files == ("cart.py", "b.py")
+    assert (opal.tasks, opal.full, opal.on) == (("the tax",), 30, "codex") and jasper.tasks == ("put the parts together and check the whole",)
+
+    team_ = {a["name"]: a for a in d["attempts"] if a["kind"] == "explore"}
+    [over] = [m for m in d["messages"] if m["kind"] == "handover"]
+    assert (over["to"], over["text"], over["of"], over["good"], over["at"]) == (team_["Flint"]["id"], "the tax", [], None, team_["Flint"]["started_at"])
+    assert over["from"] == team_["Opal"]["id"]                          # it has a turn in this round, too: it checked
+    assert team_["Flint"]["told"]["handed"] == [{"agent": lab.agents()["Opal"]["id"], "about": "the tax"}]
+
+    remember(("Flint", 40), ("Opal", 30), ("Jasper", 50))
+    lab.round(route=says(do="work", agents=[{"name": "Flint", "task": "one"}, {"name": "Opal", "from": ["Jasper"], "task": "two"}]))
+    assert sorted(who()[:2]) == ["Flint", "Opal"] and who()[2] == "Jasper"
+    d = lab.round(route=says(do="work", agents=[{"name": "new", "why": "all are full", "from": ["Jasper"], "task": "three"}]))
+    assert who() == ["Slate"]
+    [over] = [m for m in d["messages"] if m["kind"] == "handover"]
+    assert over["from"] == lab.agents()["Jasper"]["id"]                   # no turn here: the agent itself
+    assert [a["told"]["why"] for a in d["attempts"] if a.get("name") == "Slate"] == ["all are full"]

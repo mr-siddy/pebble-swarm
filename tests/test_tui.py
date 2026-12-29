@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import socket
 import subprocess
@@ -14,6 +15,7 @@ from pathlib import Path
 import httpx
 import pytest
 from rich.console import Console, Group
+from textual.widgets import Static
 
 from swarm import cli, service
 from swarm.install import InstallError
@@ -88,8 +90,9 @@ def test_a_working_agent_shows_its_newest_steps_and_its_login():
     d = job(attempts=[agent(steps=[step("read", f"f{i}.py") for i in range(6)] + [step("test", "pytest -q", None)])])
     short, full = words(feed.swarm(d)), words(feed.swarm(d, everything=True))
     assert "Flint  Claude Code · spare · 42s" in short and "Testing with pytest -q" in short
-    assert "3 earlier steps" in short and "f0.py" not in short
+    assert "3 earlier steps (" in short and "f0.py" not in short
     assert "f0.py" in full and "earlier" not in full
+    assert "1 earlier step (" in words(feed.swarm(job(attempts=[agent(steps=d["attempts"][0]["steps"][-5:])])))
 
 
 @pytest.mark.parametrize("d, want", [
@@ -888,6 +891,44 @@ def test_who_scrolls_up_just_as_something_arrives_is_not_pulled_back(swarmd, tmp
     drive(swarmd, tmp_path, script)
 
 
+def test_the_chat_is_at_its_end_after_a_look_at_the_graph(swarmd, tmp_path):
+    two_swarms(swarmd)
+
+    async def script(app, pilot, type_):
+        box = app.query_one("#feed")
+
+        async def meanwhile():
+            """Something long arrives while another view is open."""
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert len(app.screen_stack) == 2
+            terminal.stay_at_end(box)
+            await box.mount(Static("\n".join("a long result" for _ in range(80))))
+            await pilot.pause(0.1)
+            terminal.stay_at_end(box)
+            await pilot.press("escape")
+            await pilot.pause(0.3)
+        await meanwhile()
+        assert box.max_scroll_y > 40 and box.scroll_offset.y == box.max_scroll_y
+        await meanwhile()
+        assert box.scroll_offset.y == box.max_scroll_y
+        app.say("one more")                             # and what is added right before they look elsewhere
+        await pilot.pause(0.1)
+        terminal.stay_at_end(box)
+        await pilot.press("tab")
+        await box.mount(Static("\n".join("and more" for _ in range(30))))      # as the block of a message that was just sent
+        await pilot.pause(0.1)
+        terminal.stay_at_end(box)
+        await pilot.press("escape")
+        await pilot.pause(0.3)
+        assert box.scroll_offset.y == box.max_scroll_y
+        box.scroll_to(y=20, animate=False)              # who reads further up is still there afterwards
+        await pilot.pause(0.1)
+        await meanwhile()
+        assert box.scroll_offset.y == 20
+    drive(swarmd, tmp_path, script)
+
+
 def test_an_agent_is_written_to_on_its_page_while_it_works(swarmd, tmp_path, monkeypatch):
     monkeypatch.setattr("swarm.tui.views.LOOK_S", 0.05)
     monkeypatch.setattr("swarm.tui.views.LIVE_S", 0.05)
@@ -1187,21 +1228,22 @@ def test_the_boxes_of_a_tree_stand_in_columns_and_nothing_crosses_them(width):
             if m is not n and m not in n.all() and n not in m.all():
                 assert m.top + m.tall <= n.top or n.top + n.tall <= m.top or m.level < n.level and n.parent is not m.parent, (n.id, m.id)
     for level, (x, w) in enumerate(zip(layout.xs, layout.widths)):
-        assert level == 0 or x == layout.xs[level - 1] + layout.widths[level - 1] + graph.GUTTER
+        assert level == 0 or x == layout.xs[level - 1] + layout.widths[level - 1] + graph.GUTTER + layout.lane * (level == 3)
         column = sorted((n.y, n.h) for n in nodes if n.level == level)
         assert all(a + h <= b for (a, h), (b, _) in zip(column, column[1:]))
     assert len({n.level for n in nodes if n.kind == "work"}) == 1
-    assert layout.w <= width or layout.widths == [graph.WIDTHS[k][0] for k in ("root", "swarm", "agent", "agent", "work")]
+    assert layout.w <= width or layout.widths == [graph.WIDTHS[k][0] for k in ("root", "swarm", "agent", "work")]
 
 
 def test_a_tree_says_who_did_what():
     d = busy_team()
     layout, _, out = drawn(busy_world(d), {"j": d}, ALL, size=(170, 200))
-    for want in ("Build a chess app with", "Flint", "Claude Code · spare", "changes passed", "checks Flint", "its login reached", "Next agents 7",
+    for want in ("Build a chess app with", "Flint", "Claude Code · spare", "changes passed", "checks Flint", "its login reached", "Agents 21",
                  "Read 5 files", "Edited 5 files", "2 earlier", "edit4.py", "+2 −1", "Ran 5 commands", "Tested 5 times", "builds on Flint"):
         assert want in out or want == "its login reached" and "login reached its limit" in out, want
     assert "read1.py" not in out and "read2.py" in out
-    assert [k.kind for k in layout.nodes["j/Flint"].kids] == ["work"] * 4 + ["agent"]
+    assert [k.kind for k in layout.nodes["j/Flint"].kids] == ["work"] * 4
+    assert "Next agents" not in out and {n.level for n in layout.nodes.values() if n.kind == "agent"} == {2}
     assert {k.colour for k in layout.nodes["j/Opal"].all()} == {layout.nodes["j/Opal"].colour, GREEN}       # the test passed
     names = {n.agent: n.rows[0].parts[1][1] for n in layout.nodes.values() if n.swarm == "j" and n.kind == "agent"}
     assert names == {"Flint": agent_colour(0), "Opal": agent_colour(1), "Jasper": agent_colour(2)}
@@ -1268,14 +1310,14 @@ def test_a_project_is_one_box_with_its_orchestrator_and_the_agents_of_now():
 def test_who_is_looked_at_now_and_who_is_earlier():
     s, _ = project(rounds=3)
     ids = lambda s: [[a["id"] for a in part] for part in feed.focus(s)]             # noqa: E731
-    assert [ids(s)[0], sorted(ids(s)[1])] == [["o", "w2", "w3"], ["w0", "w1"]]
+    assert [ids(s)[0], ids(s)[1], sorted(ids(s)[2])] == [["o", "w2", "w3"], [], ["w0", "w1"]]
     deciding = s | {"rounds": s["rounds"] + [s["rounds"][-1] | {"job_id": "j3"}]}       # no agent has work of the new round yet
     assert ids(deciding)[0] == ["o", "w2", "w3"]
     w0 = next(a for a in s["agents"] if a["id"] == "w0")
     w0 |= {"state": "running", "ended_at": None}                                        # whoever works is never put away
     assert "w0" in ids(s)[0]
     anew = s | {"agents": s["agents"] + [s["agents"][0] | {"id": "o2", "job_id": "j3"}]}        # after /new
-    assert ids(anew)[0][0] == "o2" and "o" in ids(anew)[1]
+    assert ids(anew)[0][0] == "o2" and "o" in ids(anew)[2]
 
 
 def earlier_agents(swarmd) -> None:
@@ -1415,9 +1457,9 @@ def test_words_are_put_on_lines(text, width, want):
 
 def test_the_arrows_go_to_the_parent_the_kids_and_along_a_column():
     layout, _, _ = drawn(many(3))
-    assert layout.beside("j2/2Opal", -1, 0) == "j2/2Flint" and layout.beside("j2/2Flint", -1, 0) == "j2"
-    assert layout.beside("j2/2Flint", 1, 0) == "j2/2Opal" and layout.beside("j1", 1, 0) == "j1"
-    assert layout.beside("j2/2Flint", 0, 1) == "j2/2Jasper" == layout.beside("j2/2Jasper", 0, 1)
+    assert layout.beside("j2/2Opal", -1, 0) == "j2" and layout.beside("j2", 1, 0) == "j2/2Opal"
+    assert layout.beside("j2/2Flint", 1, 0) == "j2/2Flint" and layout.beside("j1", 1, 0) == "j1"
+    assert layout.beside("j2/2Flint", 0, 1) == "j2/2Opal" and layout.beside("j2/2Opal", 0, 1) == "j2/2Jasper" == layout.beside("j2/2Jasper", 0, 1)
     assert layout.beside(graph.ROOT, -1, 0) == graph.ROOT and layout.beside("j2", 0, -1) == "j2"
 
 
@@ -1465,6 +1507,209 @@ def test_the_graph_view_opens_branches_and_an_agent(swarmd, tmp_path):
         await pilot.pause(0.2)
         assert isinstance(app.screen, Graph) and app.screen.chosen == "old"
     drive(swarmd, tmp_path, script)
+
+
+# ---- agents that talk
+
+
+def says(second, kind, a, b, text="", of=()) -> dict:
+    return told(0, kind, a, b, text, of) | {"id": f"{kind}/{a}/{b}/{second}", "at": f"2026-12-27T10:00:{second:02d}+00:00"}
+
+
+def talking(said, crew=("Onyx", "Ruby"), state="open", replies=(), **over) -> tuple[dict, dict[str, dict]]:
+    """A project in its second round: `crew` works, and Cobalt and Flint worked in the first. An agent X has the id aX, and its
+    turn in this round tX. `replies`: who was woken to answer."""
+    def one(name, state="running" if state == "open" else "succeeded", **more):
+        return agent(name, state, [step("read", "a.py")], id=f"t{name}", agent_id=f"a{name}", **more)
+    details = {"j0": job("closed", [one("Cobalt", "succeeded", patch_digest="p"), one("Flint", "succeeded")], outcome="accepted"),
+               "j1": job(state, [one("Orchestrator", "succeeded", role="route"), *map(one, crew), *(one(n, "succeeded", role="reply", summary="Yes") | {"id": f"r{n}"} for n in replies)],
+                         goal="Do it", messages=list(said), outcome="accepted" if state == "closed" else None) | over}
+    s = in_world("j1", details["j1"], "chess", "/chess")
+    turns = {a["id"]: a for d, j in ((details["j0"], "j0"), (details["j1"], "j1")) for a in in_world(j, d)["agents"]}
+    s |= {"agents": sorted(turns.values(), key=lambda a: a["role"] != "route"), "rounds": [s["rounds"][0] | {"job_id": "j0"}, *s["rounds"]]}
+    return s, details
+
+
+def ends(layout) -> set[tuple[str, str, frozenset]]:
+    return {(k.a.rpartition("/a")[2], k.b.rpartition("/a")[2], frozenset(i.rpartition("/a")[2] for i in k.into)) for k in layout.links}
+
+
+def test_what_agents_say_is_in_their_boxes_and_joins_them_by_a_link():
+    said = [says(1, "say", "tOnyx", "tRuby", "Which fields?"), says(2, "say", "tRuby", "tOnyx", "move and score"), says(3, "say", "tRuby", "tOrchestrator", "All is well")]
+    s, details = talking(said[:1])
+    layout, _, out = drawn(world(s), details, size=(160, 50))
+    assert "→ Ruby  Which fields?" in out and "← Onyx  Which fields?" in out and out.count("◀") == 1
+    assert ends(layout) == {("Onyx", "Ruby", frozenset({"Ruby"}))} and layout.lane > 0
+    assert [n.id for n in layout.nodes.values() if n.kind == "agent"] == ["s-chess/aOnyx", "s-chess/aRuby"]
+    s, details = talking(said)
+    both, _, out = drawn(world(s), details, size=(160, 50))
+    assert ends(both) == {("Onyx", "Ruby", frozenset({"Onyx", "Ruby"}))} and out.count("◀") == 2
+    assert "← Ruby  All is well" in out and "→ Orchestrator  All is well" in out        # on the lines of the tree
+    assert [[m.text for m in both.nodes[f"s-chess/a{n}"].said] for n in ("Onyx", "Ruby")] == [["Which fields?", "move and score"], ["move and score", "All is well"]]
+    assert both.widths == layout.widths and out == drawn(world(s), details, size=(160, 50))[2]
+    s, details = talking([])
+    quiet, _, out = drawn(world(s), details, size=(160, 50))
+    assert quiet.lane == 0 and not quiet.links and "◀" not in out
+
+
+def test_who_goes_on_from_whom_is_a_link_too():
+    s, details = talking([says(5, "task", "tOrchestrator", "tJasper", "join", ["tOnyx", "tRuby", "gone"])], ("Onyx", "Ruby", "Jasper", "Amber"))
+    next(a for a in s["agents"] if a["name"] == "Amber")["built_on"] = "aRuby"
+    layout, _, out = drawn(world(s), details, size=(160, 70))
+    assert ends(layout) == {("Onyx", "Jasper", frozenset({"Jasper"})), ("Ruby", "Jasper", frozenset({"Jasper"})), ("Ruby", "Amber", frozenset({"Amber"}))}
+    assert "builds on Ruby" in out
+
+
+def test_an_earlier_agent_is_in_the_graph_as_long_as_it_has_a_say():
+    ids = lambda s, d: [[a["name"] for a in part] for part in feed.focus(s, d)]             # noqa: E731
+    s, details = talking([says(1, "handover", "aCobalt", "tRuby", "the opening book")])
+    assert ids(s, details) == [["Orchestrator", "Onyx", "Ruby"], ["Cobalt"], ["Flint"]]
+    layout, _, out = drawn(world(s), details, size=(160, 60))
+    assert "← Cobalt  handed over: the opening" in out and "1 earlier agent" in out and layout.nodes["s-chess/aCobalt"].faint and not layout.nodes["s-chess/aRuby"].faint
+    s, details = talking([says(1, "say", "tOnyx", "rFlint", "Why?"), says(2, "say", "rFlint", "tOnyx", "Because")], replies=["Flint"])
+    assert ids(s, details) == [["Orchestrator", "Onyx", "Ruby"], ["Flint"], ["Cobalt"]] and "has answered" in drawn(world(s), details, size=(160, 60))[2]
+    # who works in this round and answers in it, too, is told by GET /world with its answer
+    s, details = talking([says(1, "say", "tOnyx", "rRuby", "Why?")], replies=["Ruby"])
+    assert next(a for a in s["agents"] if a["name"] == "Ruby")["role"] == "reply" and ids(s, details)[:2] == [["Orchestrator", "Onyx", "Ruby"], []]
+    ruby = next(a for a in feed.whole(s, details)["attempts"] if a["name"] == "Ruby")
+    assert ruby["role"] == "work" and ruby["steps"]
+    s, details = talking([says(1, "say", "tRuby", "rRuby", "Why?")], ["Ruby"], replies=["Ruby"])
+    assert ids(s, details)[0] == ["Orchestrator", "Ruby"]               # also if nobody else works
+    # the next round has begun, and nobody has work in it; then somebody has
+    s, details = talking([says(1, "handover", "aCobalt", "tRuby", "the book")])
+    s |= {"job_id": "j2", "rounds": s["rounds"] + [s["rounds"][-1] | {"job_id": "j2"}]}
+    details["j2"] = job()
+    assert ids(s, details)[1] == ["Cobalt"]
+    details["j2"] = job(attempts=[agent("Amber", id="tAmber", agent_id="aAmber")])
+    s["agents"] = s["agents"] + in_world("j2", details["j2"])["agents"]
+    assert ids(s | {"agents": [a | {"state": "succeeded"} if a["job_id"] == "j1" else a for a in s["agents"]]}, details)[:2] == [["Orchestrator", "Amber"], []]
+
+
+def crowd(n=8, links=30, seed=1) -> tuple[dict, dict[str, dict]]:
+    crew, rng = feed.NAMES[4:4 + n], random.Random(seed)
+    return talking([says(i, "say", *(f"t{x}" for x in rng.sample(crew, 2)), f"words {i} " * 9) for i in range(links)], crew)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_no_link_crosses_a_box_or_runs_in_another_one(seed):
+    s, details = crowd(3 + seed % 6, 2 + 2 * seed, seed)
+    for opened in ({}, {f"s-chess/a{n}": False for n in feed.NAMES}):
+        layout, picture, _ = drawn(world(s), details, opened, size=(170, 300))
+        cells = [picture.course(k) for k in layout.links]
+        assert cells and all(not (x <= cx < x + w and y <= cy < y + h) for way in cells for cx, cy in way for x, y, w, h in picture.boxes.values())
+        assert max(x for way in cells for x, _ in way) < layout.xs[2] - round(picture.x) + layout.widths[2] + layout.lane
+        upright = [{c for c in way[k.track:-k.track]} for k, way in zip(layout.links, cells)]
+        for i, (a, k) in enumerate(zip(upright, layout.links)):
+            for b, m in zip(upright[:i], layout.links):
+                assert not a & b or {k.a, k.b} & {m.a, m.b} and len(a & b) == 0, (k, m)
+        order = [n.id for n in layout.nodes.values() if n.kind == "agent"]
+        over = max(sum(order.index(k.a) <= i < order.index(k.b) for k in layout.links) for i in range(len(order)))
+        assert len({k.track for k in layout.links}) == over              # as few tracks as possible
+        middle = {(n.id, n.h // 2) for n in layout.nodes.values()}
+        assert not middle & {end for k in layout.links for end in ((k.a, k.rows[0]), (k.b, k.rows[1]))}
+
+
+def test_every_moment_of_links_can_be_drawn():
+    s, details = crowd()
+    for size in ((1, 1), (7, 3), (31, 9), (120, 30)):
+        layout, picture = graph.Layout(), graph.Picture()
+        picture.w, picture.h = size
+        layout.show(graph.tree(world(s), details, {}), size[0])
+        for k in layout.links:
+            picture.send(layout, k.b, k.a, GREEN, "")
+        for tick in range(40):
+            picture.move(layout, 3, 2)
+            layout.step(), picture.step()
+            rows = picture.draw(layout, layout.links[tick % len(layout.links)].a, tick)
+            assert len(rows) == size[1] and all(sum(s.cell_length for s in r) == size[0] for r in rows), (size, tick)
+
+
+def test_a_message_travels_along_the_link_and_shines_in_the_box():
+    said = [says(1, "say", "tOnyx", "tRuby", "Which fields?"), says(2, "say", "tRuby", "tOnyx", "move and score")]
+    s, details = talking(said[:1])
+    layout, picture, _ = drawn(world(s), details, size=(160, 50))
+    assert not any(any(n.fresh.values()) for n in layout.nodes.values())          # what was there is not news
+    details["j1"]["messages"] = said
+    late = graph.Layout()                       # a swarm that is only now read, or opened, has no news either
+    for known, opened in ({}, {}), (details, {}), (details, {"s-chess": False}), (details, {}):
+        late.show(graph.tree(world(s), known, opened), 160)
+        assert not any(any(n.fresh.values()) for n in late.nodes.values())
+    layout.show(graph.tree(world(s), details, {}), 160)
+    assert all([bool(left) for left in layout.nodes[i].fresh.values()] == [False, True] for i in ("s-chess/aOnyx", "s-chess/aRuby"))
+    for a, b in (("aOnyx", "aRuby"), ("aRuby", "aOnyx")):
+        picture.send(layout, f"s-chess/{a}", f"s-chess/{b}", GREEN, "")
+        heads = []
+        while picture.flights:
+            heads += [(row.index("◆"), y) for y, row in enumerate("".join(s.text for s in r) for r in picture.draw(layout)) if "◆" in row]
+            layout.step(), picture.step()
+        way = picture.course(layout.links[0])
+        assert len(heads) > 2 and set(heads) <= set(way) and way.index(heads[0]) != way.index(heads[-1])
+        assert (way.index(heads[0]) < way.index(heads[-1])) == (a == "aOnyx") and not picture.arrived        # the words are in the box
+    layout.settle()
+    assert not any(any(n.fresh.values()) for n in layout.nodes.values())
+
+
+def test_new_messages_are_shown_in_words_and_in_a_replay():
+    s, details = talking([says(1, "handover", "aCobalt", "tRuby", "the book"), says(3, "say", "tOnyx", "rFlint", "Why?"), says(9, "say", "rFlint", "tOnyx", "Because")],
+                         state="closed", replies=["Flint"])
+    d = feed.whole(s, details)
+    out = [feed.message(d, m).plain[7:] for m in feed.talk(s, details, d)]
+    assert out == ["Cobalt → Ruby  handed over: the book", "Onyx → Flint  Why?", "Flint → Onyx  Because"]
+    details["j1"]["attempts"][-1]["started_at"] = "2026-12-27T10:00:05+00:00"
+    for second, want in ((0, []), (2, ["the book"]), (4, ["the book", "Why?"]), (10, ["the book", "Why?", "Because"])):
+        then, entry = replay.at(details["j1"], s, datetime.fromisoformat(T0) + timedelta(seconds=second))
+        now = details | {"j1": then}
+        assert [m["text"] for m in feed.talk(entry, now, feed.whole(entry, now))] == want
+        layout = drawn(world(entry), now, size=(160, 80))[0]
+        assert ("s-chess/aFlint" in layout.nodes) == (second >= 4) and ("s-chess/aCobalt" in layout.nodes) == (second >= 2)
+    text = words(feed.swarm(details["j1"]))
+    assert "answered another agent" in text and "2 agents" in text and "Yes" in text
+
+
+def test_a_terminal_shows_what_agents_say_to_each_other():
+    s, details = talking([])
+    d = person(details["j1"], details["j1"]["attempts"][1], "j1")
+    d["turns"][0]["steps"] = [step("run", "ls") | {"id": 1}, step("run", "pwd") | {"id": 2, "started_at": "2026-12-27T10:00:20+00:00"}]
+    plain = words(Group(*(e.draw() for e in terminal.entries(d))))
+    d["turns"][0]["said"] = [{"id": 1, "at": "2026-12-27T10:00:10+00:00", "way": "from", "name": "Ruby", "text": "Which\x1b[2J fields?"},
+                             {"id": 2, "at": "2026-12-27T10:00:30+00:00", "way": "to", "name": "Ruby", "text": "move and score"}]
+    out = words(Group(*(e.draw() for e in terminal.entries(d))))
+    assert "Ruby" not in plain and "\x1b" not in out
+    assert out.index("$ ls") < out.index("❯ Ruby  Which") < out.index("$ pwd") < out.index("→ Ruby  move and score")
+    d["turns"][0] |= {"role": "reply", "state": "succeeded", "ended_at": T0, "summary": "move and score", "task": "A long prompt"}
+    out = words(Group(*(e.draw() for e in terminal.entries(d))))
+    assert "❯ Ruby asks  Which" in out and out.count("move and score") == 1 and "A long prompt" not in out
+    del d["turns"][0]["said"]
+    assert "Another agent asks  A long prompt" in words(Group(*(e.draw() for e in terminal.entries(d))))
+
+
+def test_the_views_show_agents_that_talk(swarmd, tmp_path):
+    text = "Which fields does it return? " * 9 + "END"
+    s, swarmd.jobs = talking([says(1, "handover", "aCobalt", "tRuby", "the book"), says(3, "say", "tOnyx", "tRuby", text)])
+    swarmd.world = world(s)
+    swarmd.people = {a["agent_id"]: person(d, a, j) for j, d in swarmd.jobs.items() for a in d["attempts"]}
+
+    async def script(app, pilot, type_):
+        await type_("/graph", 1.5)
+        page = app.screen
+        assert "▸ 1 earlier agent " in screen(app) and "s-chess/aCobalt" in page.layout_.nodes
+        await pilot.press("right")
+        assert page.chosen == "s-chess/aRuby"           # the nearest one, in the middle
+        await pilot.press("up")
+        assert page.chosen == "s-chess/aOnyx" and "END" in str(page.query_one("#about").render()) and "END" in screen(app)
+        await pilot.press("down", "down")
+        assert page.chosen == "s-chess/aCobalt" and "handed over: the book" in str(page.query_one("#about").render())
+        swarmd.jobs["j1"]["messages"].append(says(9, "say", "tRuby", "tOnyx", "All of them"))
+        await soon(pilot, lambda: page.picture.flights)
+        assert page.picture.flights[0].way == ["s-chess/aRuby", "s-chess/aOnyx"] and page.layout_.nodes["s-chess/aOnyx"].fresh
+        await pilot.press("m")
+        await pilot.pause(0.4)
+        assert "Cobalt → Ruby  handed over: the book" in screen(app) and "Ruby → Onyx  All of them" in screen(app)
+        await pilot.press("escape")
+        await type_("/agents") if app.screen is not page else app.show("agents")
+        await pilot.pause(0.5)
+        assert app.screen.column("team").ids == ["aOrchestrator", "aOnyx", "aRuby", "aCobalt"] and "Cobalt  1m 05s  earlier agent" in screen(app)
+    drive(swarmd, tmp_path, script, size=(150, 60))
 
 
 # ---------------------------------------------------------------- running the project here
@@ -1695,7 +1940,7 @@ def test_a_message_travels_along_the_lines_to_its_box():
     picture.send(layout, "j/Opal", "j/Jasper", GREEN, "notes")
     picture.send(layout, "j", "gone", GREEN, "nothing")
     (f,) = picture.flights
-    assert f.way == ["j/Opal", "j", "j/Flint", "j/Jasper"]
+    assert f.way == ["j/Opal", "j", "j/Jasper"]          # they have nothing to do with each other: over the orchestrator
     inside = [(x + 1, y + 1, x + w - 1, y + h - 1) for x, y, w, h in picture.boxes.values()]
     seen = 0
     for _ in range(200):

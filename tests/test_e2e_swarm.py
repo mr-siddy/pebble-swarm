@@ -181,6 +181,32 @@ def test_several_agents_do_parts_that_are_put_together(swarmd, fake_stack, tmp_p
     assert task["text"] == "put the parts together and check the whole, with Flint's and Opal's changes" and len(task["of"]) == 2
     assert s.agents()["Jasper"]["joins"] == [s.agents()[n]["id"] for n in ("Flint", "Opal")]
 
+    # the same three do the next round: one takes over from another, and the third goes on with its conversation to put it together
+    s.routes("Add a shop", "Two of them.", do="work", agents=[{"name": "Flint", "task": "The cart"}, {"name": "Opal", "from": ["Flint"], "task": "The menu"}])
+    s.does(NEXT + "The cart", "echo 3 > cart.py", says="Cart done.")
+    s.does(NEXT + "The menu", "echo 4 > menu.py", says="Menu done.")
+    s.does("make one whole of it", "echo 5 > whole.py", says="A site with a shop.")
+    d = s.end(s.say("Add a shop")["job_id"])
+    assert [a["name"] for a in team(d)][:1] + sorted(a["name"] for a in team(d)) == ["Orchestrator", "Flint", "Jasper", "Opal", "Orchestrator"]
+    assert (s.file(d, "cart.py"), s.file(d, "menu.py"), s.file(d, "whole.py")) == ("3\n", "4\n", "5\n")
+    ids = {a["name"]: a["id"] for a in team(d)}
+    assert [(m["from"], m["to"], m["text"]) for m in d["messages"] if m["kind"] == "handover"] == [(ids["Flint"], ids["Opal"], "The front")]
+    asked = [q["body"] for q in fake_stack.requests()]
+    [took, *_] = [b for b in asked if "Flint worked on this before and hands it over to you" in b]
+    assert "Its last task: The front" in took and "It said at the end: Front done." in took and "front.py" in took and "Back done." in took
+    joined = [b for b in asked if "Menu done." in b and "make one whole of it" in b and "A whole site." in b]
+    assert joined and all("{conflicts}" not in b for b in joined)                                   # it remembers the first time
+    routed = [b for b in asked if "The person writes now" in b and "Add a shop" in b][-1]
+    assert "Its last tasks: The front" in routed and "Files it changed: front.py, page.py" in routed and "% full" in routed
+
+    # and what one of them makes is checked by another, not by its maker
+    s.routes("Add a blog", "Flint does.", **work(("Flint", "The blog")), check=True)
+    s.does(NEXT + "The blog", "echo 6 > blog.py", says="Blog done.")
+    s.does("Another agent has done this already", "echo 7 > checked.py", says="The blog is right.")
+    d = s.end(s.say("Add a blog")["job_id"])
+    assert [a["name"] for a in team(d)][:2] == ["Orchestrator", "Flint"] and team(d)[2]["name"] in ("Opal", "Jasper") and len(team(d)) == 3
+    assert (s.file(d, "blog.py"), s.file(d, "checked.py")) == ("6\n", "7\n") and sorted(s.agents()) == ["Flint", "Jasper", "Opal", "Orchestrator"]
+
     # an answer of the orchestrator is the whole round; started anew, nobody knows anything
     s.routes("What is here?", "A site.", do="answer")
     d = s.end(s.say("What is here?")["job_id"], "no_candidate")

@@ -1208,15 +1208,15 @@ def job_status(conn: psycopg.Connection, job_id: UUID, now: datetime) -> dict:
         task, out["task_error"] = None, str(e)
     if task is None:
         return out
-    from swarm import strategy   # pure; imported here so the API module stays light
+    from swarm import orchestrator, strategy   # pure; imported here so the API module stays light
 
     view = store.build_view(conn, job_id, task, now)
     if view.baseline is not None:
         b = view.baseline
         out["baseline"] = {"ok": b.ok, "check_seconds": b.check_seconds, "visible_tests": b.visible_tests}
-    called = names.of_job(conn, job_id)
-    out["sessions"] = [_session(s) | {"name": called[s.attempt_id]} for s in view.sessions]
-    out["running_sessions"] = view.running_attempts
+    called, work = names.of_job(conn, job_id), orchestrator.without_replies(view)
+    out["sessions"] = [_session(s) | {"name": called[s.attempt_id]} for s in work.sessions]
+    out["running_sessions"] = work.running_attempts
     best = strategy.best_candidate(view)
     out["best"] = _session(best) if best is not None else None
     return out

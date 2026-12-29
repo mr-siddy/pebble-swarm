@@ -34,9 +34,19 @@ A project folder has one swarm: its agents, their logins and everything said abo
 1. A message is stored first. If it is for an agent that is working, that agent is told at once. Otherwise, if a round is open, the message waits, and `swarmd` starts it when the round ends.
 2. The swarm looks at the folder again and merges what you changed there into its own copy. If you both changed the same lines, yours stay.
 3. The orchestrator gets the message. It is an agent like the others, but its changes are thrown away. It ends with a short plan that [`orchestrator.py`](../src/swarm/orchestrator.py) reads: answer, give work to any number of agents, or let some try the same. For each agent it can name a kind (Claude Code, Codex or another source), a model and an effort; what the person chose with `/model` wins ([`crew.py`](../src/swarm/crew.py)). An agent whose login is busy waits, and the others start.
-4. Each agent gets its own task. Parts are put together by git, and one more agent checks the whole and settles what does not fit. What fails its check goes back to the agent that made it, at most twice.
+
+   Agents that are there come first. The orchestrator is told what each one did last, which files it changed and how full its memory is. It starts a new one only if nobody fits, those who fit are busy or their memory is nearly full, and says why. An agent can take over from others (`"from"`): it gets their last task, last words, changed files and notes in its prompt, and they do nothing for it. All of this is from before the round, so a restarted runner decides the same.
+4. Each agent gets its own task. Parts are put together by git, and one more agent checks the whole and settles what does not fit. For this, and for checking one agent's result, the swarm takes an agent that is there if one is free, remembers, has room in its memory and made none of it, if possible of another kind than the maker. Otherwise a new one does it. What fails its check goes back to the agent that made it, at most twice.
 
 Agents last longer than their containers. The conversation that Claude Code or Codex keeps is copied out after each turn and put back before the next. To tell an agent something while it works, a small script in its container ([`talk_script.py`](../src/swarm/talk_script.py)) interrupts the CLI and goes on with your words.
+
+Agents of a round can write to each other ([`talk.py`](../src/swarm/talk.py)). An agent runs `swarm-say NAME "text"` in its container, which leaves a file in an outbox. `swarmd` reads it, believes nothing in it and stores the message.
+
+- An agent that works is told the same way as by you, but when no command of it runs, or after a minute.
+- One that does not work is woken for a short turn of role `reply`. Its conversation goes on, what it changes is thrown away, and its final message is the answer. Such a turn costs like any other, but is no part of the round's work, and the round does not wait for it. It wakes nobody else.
+- New agents get their names in the order of their parts, so the others know them before they start.
+
+So one agent can influence another. [Security](../SECURITY.md) says what limits that.
 
 Jobs from `submit` and experiments belong to no project. They have no orchestrator.
 
@@ -62,7 +72,7 @@ All in [`src/swarm`](../src/swarm).
 | Module | What it does |
 | - | - |
 | `app_cli.py`, `cli.py` | the commands; they talk to `swarmd` over HTTP |
-| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that pass into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, an agent's terminal in `tui/terminal.py`, the line you write on in `tui/prompt.py`, the tree of the graph view, its columns and its drawing in `tui/graph.py`, a finished swarm as it was at some moment in `tui/replay.py` |
+| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that pass into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, an agent's terminal in `tui/terminal.py`, the line you write on in `tui/prompt.py`, the graph view in `tui/graph.py`: its four columns, the lane beside the agents where the links between them run, and its drawing, a finished swarm as it was at some moment in `tui/replay.py` |
 | `local_setup.py`, `ollama.py`, `models.py` | `setup` and local models |
 | `service.py`, `install.py`, `doctor.py` | start, stop and check an installed app |
 | `daemon.py`, `api.py`, `webui.py` | `swarmd`, its HTTP API, the web app's sign-in |
@@ -73,6 +83,7 @@ All in [`src/swarm`](../src/swarm).
 | `orchestrator.py`, `team.py` | what an orchestrator is told and how its plan is read; the agents of a project |
 | `crew.py` | what agents can be with the connected logins: kinds, models, effort; and whose choice counts |
 | `capacity.py` | measures the computer: how many agents fit, and how large a container and a project may be |
+| `talk.py`, `say_script.py` | what agents write to each other: takes it, gives it to who works, and answers from who was woken; the command `swarm-say` |
 | `session.py`, `agents.py`, `sandbox.py`, `talk_script.py` | runs one turn of an agent in one container, and tells it what you write meanwhile |
 | `activity.py` | what each agent does, step by step, read from its CLI's output while it runs; only shown, never trusted |
 | `vitals.py` | how each agent is doing: tokens, how full its context is, when its CLI compacts it, its container. From the CLI's output, and for Codex also from the record it keeps of its session. Only shown; what was not reported is left out |

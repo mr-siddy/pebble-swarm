@@ -30,7 +30,9 @@ def at(d: dict, s: dict, t: datetime) -> tuple[dict, dict]:
     over = t >= (span(d) or (t, t))[1]
     team = []
     for a in d["attempts"]:
-        if not before(a["started_at"]):
+        # who only answers is there from the moment something is said to it
+        asked = [m["at"] for m in d.get("messages", []) if m["kind"] == "say" and m["to"] == a["id"]] if a.get("role") == "reply" else []
+        if not any(before(x) for x in (a["started_at"], *asked)):
             continue
         steps = [x if before(x.get("ended_at") or x["started_at"]) else x | {"ok": None, "detail": ""}
                  for x in a.get("steps") or [] if before(x["started_at"])]
@@ -42,7 +44,7 @@ def at(d: dict, s: dict, t: datetime) -> tuple[dict, dict]:
                 "evidence": [e for e in d.get("evidence", []) if over or before(e.get("at"))]}
     turn = {a.get("agent_id") or a["id"]: a for a in team}          # the last one that had begun
     entry = s | {"now": now, "agents": [
-        b if b["job_id"] != s["job_id"] else b | {"attempt_id": a["id"], "state": a["state"], "patch": bool(a["patch_digest"])}
+        b if b["job_id"] != s["job_id"] else b | {"attempt_id": a["id"], "role": a["role"], "state": a["state"], "patch": bool(a["patch_digest"])}
         for b in s["agents"] if b["job_id"] != s["job_id"] or (a := turn.get(b["id"]))]}
     if not over:
         unknown = {"state": "open", "outcome": None, "reason": None, "cancel_requested": False}

@@ -60,11 +60,13 @@ def of_chat(conn: psycopg.Connection, chat_id: UUID, *, retired: bool = False) -
         "SELECT * FROM agents WHERE chat_id = %s AND (%s OR retired_at IS NULL) ORDER BY kind, nth", (chat_id, retired)).fetchall()]
 
 
-def add(conn: psycopg.Connection, chat_id: UUID, kind: str, source: str, cli: str) -> Member:
+def add(conn: psycopg.Connection, chat_id: UUID, kind: str, source: str, cli: str, nth: int | None = None) -> Member:
+    """`nth`: its number, if that is free; else the next one."""
     return _member(conn.execute(
-        "INSERT INTO agents (chat_id, kind, nth, source, cli) SELECT %(c)s, %(k)s, COALESCE(max(nth) + 1, 0), %(s)s, %(a)s "
+        "INSERT INTO agents (chat_id, kind, nth, source, cli) SELECT %(c)s, %(k)s, CASE WHEN %(n)s::int IS NULL OR %(n)s = ANY(array_agg(nth)) "
+        "THEN COALESCE(max(nth) + 1, 0) ELSE %(n)s END, %(s)s, %(a)s "
         "FROM agents WHERE chat_id = %(c)s AND kind = %(k)s RETURNING *",
-        {"c": chat_id, "k": kind, "s": source, "a": cli}).fetchone())
+        {"c": chat_id, "k": kind, "s": source, "a": cli, "n": nth}).fetchone())
 
 
 def move(conn: psycopg.Connection, agent_id: UUID, source: str, cli: str) -> Member:
@@ -99,10 +101,11 @@ def file(home: Path, m: Member) -> Path:
     return Path(home).resolve() / "chats" / str(m.chat_id) / "agents" / f"{m.id}.tgz"
 
 
-def running(conn: psycopg.Connection, agent_id: UUID) -> UUID | None:
-    """The turn it is in now."""
+def running(conn: psycopg.Connection, agent_id: UUID, *, reply: bool = False) -> UUID | None:
+    """The turn it is in now. One in which it only answers another agent (swarm.talk) counts if `reply`: nothing can be told
+    to it there, because what it changes is thrown away."""
     r = conn.execute("SELECT a.id FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN jobs j ON j.id = a.job_id "
-                     "WHERE t.agent_id = %s AND a.state = 'running' AND j.state = 'open' LIMIT 1", (agent_id,)).fetchone()
+                     "WHERE t.agent_id = %s AND a.state = 'running' AND j.state = 'open' AND (%s OR t.role <> 'reply') LIMIT 1", (agent_id, reply)).fetchone()
     return r["id"] if r else None
 
 

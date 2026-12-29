@@ -235,7 +235,9 @@ class SwarmApp(App[None]):
         return view
 
     def bottom(self) -> None:
-        self.query_one("#feed", VerticalScroll).scroll_end(animate=False)
+        box = self.query_one("#feed", VerticalScroll)
+        box.anchor()
+        box.scroll_end(animate=False)
 
     def say(self, text: str, colour: str = "") -> Static:
         return self.add(Text.assemble((f"  {UNDER} ", MUTED), (feed.clean(text), colour)))

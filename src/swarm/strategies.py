@@ -135,7 +135,8 @@ def default_max_sessions(name: str, task_default: int) -> int:
 
 def decide(view: JobView, *, grade_margin_s: int = GRADE_MARGIN_S,
            min_hold_micros: int = MIN_HOLD_MICROS) -> Decision:
-    if view.running_attempts == 0 and any(s.ended_by == orchestrator.REFUSED for s in view.sessions) and not any(s.patch_digest for s in view.sessions):
+    work = orchestrator.without_replies(view)
+    if work.running_attempts == 0 and any(s.ended_by == orchestrator.REFUSED for s in work.sessions) and not any(s.patch_digest for s in work.sessions):
         return Stop("cancelled" if view.cancel_requested else orchestrator.REFUSED)      # trying again would end the same way
     if view.strategy == ORCHESTRATED and view.swarm is not None:
         def compete(v: JobView) -> Decision:

@@ -769,7 +769,7 @@ def show(conn: psycopg.Connection, tenant: str, chat_id: UUID) -> dict | None:
             "too_large": chat["too_large"], "fresh_from": chat["fresh_from"], "picks": chat["picks"],
             "created_at": chat["created_at"].isoformat(),
             "agents": [{"id": str(m.id), "name": m.name, "kind": m.kind, "source": m.source, "cli": m.cli, "pick": m.pick.kept(), "given": m.given.kept(),
-                        "working": team.running(conn, m.id) is not None}
+                        "working": team.running(conn, m.id, reply=True) is not None}
                        for m in team.of_chat(conn, chat["id"])],
             "messages": [message(m) for m in said]}
 

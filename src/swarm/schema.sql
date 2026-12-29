@@ -370,7 +370,8 @@ CREATE TABLE IF NOT EXISTS vitals (
 );
 
 -- What an agent was asked to do, in a few words, and whose notes it was given: {"brief": …, "notes_from": [attempt ids],
--- "task": what the orchestrator wrote, "joins": [the patches that were put together for it]}
+-- "task": what the orchestrator wrote, "joins": [the patches that were put together for it],
+-- "handed": [{"agent", "about"}: whose earlier work it takes over], "why": why the orchestrator wanted a new agent}
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS told JSONB;
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS output TEXT NOT NULL DEFAULT '';     -- the end of what a command printed
 
@@ -400,7 +401,7 @@ ALTER TABLE agents ADD COLUMN IF NOT EXISTS given JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent_id UUID REFERENCES agents(id);
 CREATE INDEX IF NOT EXISTS tasks_agent ON tasks (agent_id) WHERE agent_id IS NOT NULL;
 ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_role_check;
-ALTER TABLE tasks ADD CONSTRAINT tasks_role_check CHECK (role IN ('work', 'plan', 'route'));
+ALTER TABLE tasks ADD CONSTRAINT tasks_role_check CHECK (role IN ('work', 'plan', 'route', 'reply'));
 ALTER TABLE chat_messages ALTER COLUMN base_commit DROP NOT NULL;
 ALTER TABLE chat_messages ALTER COLUMN job_id DROP NOT NULL;                           -- the round it started
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS id UUID NOT NULL DEFAULT gen_random_uuid();
@@ -447,3 +448,19 @@ WITH old AS (
         SELECT agent_id, chat_id, 'worker', nth, source, created_at FROM old RETURNING id
 )
 UPDATE tasks t SET agent_id = old.agent_id FROM old WHERE t.id = old.task_id AND (SELECT count(*) FROM made) > 0;
+
+-- ---- what agents write to each other (swarm.talk) ----
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id            UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    job_id        UUID        NOT NULL REFERENCES jobs(id),
+    from_attempt  UUID        NOT NULL REFERENCES attempts(id),
+    to_agent      UUID        NOT NULL REFERENCES agents(id),
+    text          TEXT        NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL,
+    told_at       TIMESTAMPTZ,                               -- NULL: it has not got it
+    told_attempt  UUID        REFERENCES attempts(id),       -- the turn in which it got it
+    answers       UUID        REFERENCES agent_messages(id), -- the message it is an answer to
+    failed        TEXT,                                      -- why it never will
+    CHECK ((told_at IS NULL) = (told_attempt IS NULL))
+);
+CREATE INDEX IF NOT EXISTS agent_messages_job ON agent_messages (job_id);
