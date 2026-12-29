@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, Mapping
 from uuid import UUID
+
+from swarm.crew import Kind, Want
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,7 @@ class AgentView:
     name: str
     cli: str = ""
     goes_on: bool = False            # its conversation is kept: it remembers what it did
+    on: str = ""                     # its kind (swarm.crew)
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,9 @@ class SwarmView:
     changed: tuple[str, ...] = ()    # files the person changed since the last round
     set_aside: bool = False          # earlier results that no longer fit to the folder are not in it
     told: tuple[tuple[str, str], ...] = ()     # what the person wrote to agents since this round began
+    kinds: tuple[Kind, ...] = ()     # the agents that can be started
+    picks: Mapping[str, Any] = field(default_factory=dict)     # the model the person chose for each kind
+    room: int | None = None          # how many more agents this computer has memory for now, about
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,8 @@ class JobView:
     strategy: str = "restarted_solo"
     running: tuple[RunningSession, ...] = ()   # the running_attempts, one entry each
     swarm: SwarmView | None = None   # None: the job belongs to no project
+    width: int = 2                   # agents in a wave of adaptive_swarm
+    waiting: frozenset[tuple[int, int]] = frozenset()     # (wave, lane) that cannot start now: their login is busy
 
 
 @dataclass(frozen=True)
@@ -122,6 +130,7 @@ class WorkOrder:
     agent: UUID | None = None        # who does it; None: a new agent
     again: str = ""                  # the prompt if that agent's conversation goes on, instead of `prompt`
     join: tuple[str, ...] = ()       # start from these patches put together, instead of `parent_digest`
+    want: Want = Want()              # kind, model and effort the orchestrator asked for
 
 
 @dataclass(frozen=True)

@@ -8,6 +8,8 @@ GET  /jobs/{id}/result     404 until the job is closed; then the bundle path and
 GET  /sources              connected sources, and what `swarm connect` needs to log a CLI in
 POST /sources              connect one (a subscription must already be logged in)
 GET  /local-models         the models Ollama has on this computer (swarm.models)
+GET  /models               what agents can be with the connected sources: kinds, models, effort levels (swarm.crew)
+POST /chats/{id}/model     choose the model of the orchestrator, of a kind of agents or of one agent
 POST /local-models/connect begin to make one ready and connect it (202); GET says how it goes (swarm.connecting)
 DELETE /sources/{name}     disconnect it (409 while an unfinished job uses it)
 GET  /jobs/{id}/detail     one job in full, for the web UI (swarm.detail)
@@ -74,7 +76,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import Base64Bytes, BaseModel, ConfigDict
 
-from swarm import attached, capacity, chats, connecting, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, sources, store, strategies, webui
+from swarm import attached, capacity, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, sources, store, strategies, webui
 from swarm.agents import AGENT_IMAGE, AGENTS, AUTH_MODES
 from swarm.config import Settings, command, instance_id
 from swarm.money import format_micros, usd_to_micros
@@ -256,9 +258,18 @@ class MessageRequest(BaseModel):
     files: list[FileRequest] = []
 
 
+class PickRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    who: str                                       # orchestrator, a kind, or an agent's id
+    model: str | None = None                       # "opus", "codex/gpt-6.2-sol"; None: no choice any more
+    effort: str = ""
+
+
 class ChatRequest(MessageRequest):
     id: UUID                                       # chosen by the client: a repeated request is the same chat
     folder: str | None = None                      # copied, never changed; None: a new, empty project
+    picks: list[PickRequest] = []                  # models chosen before there was a chat
 
 
 class ExperimentRequest(BaseModel):
@@ -380,6 +391,13 @@ def _patch(conn_factory: Callable[[], psycopg.Connection], jid: UUID, digest: st
     return patch
 
 
+def _is_uuid(text: str) -> bool:
+    try:
+        return bool(UUID(text))
+    except ValueError:
+        return False
+
+
 def _job_uuid(job_id: str) -> UUID:
     try:
         return UUID(job_id)
@@ -390,15 +408,16 @@ def _job_uuid(job_id: str) -> UUID:
 def _settings(req: SubmitRequest, task: Task, ttl_s: int, limits: Limits) -> dict:
     """jobs.settings: task [defaults] overridden by the request, within `limits`. ttl_s is kept so
     a retry with a different ttl under the same idempotency key is a conflict, not the same request."""
-    default = min(strategies.default_max_sessions(req.strategy, task.defaults.max_sessions),
-                  max(limits.max_sessions, task.defaults.max_sessions))
+    default = strategies.default_max_sessions(req.strategy, task.defaults.max_sessions)
+    if default != strategies.NO_LIMIT:
+        default = min(default, max(limits.max_sessions, task.defaults.max_sessions))
     settings = {"max_sessions": default,
                 "session_timeout_s": task.defaults.session_timeout_s, "ttl_s": ttl_s}
     if req.max_sessions is not None:
         if req.max_sessions < 1:
             raise _bad("max_sessions must be >= 1")
         settings["max_sessions"] = req.max_sessions
-    if settings["max_sessions"] > limits.max_sessions:
+    if limits.max_sessions < settings["max_sessions"] != strategies.NO_LIMIT or (req.max_sessions or 0) > limits.max_sessions:
         raise _bad(f"max_sessions {settings['max_sessions']} is above the limit {limits.max_sessions}")
     if settings["max_sessions"] < strategies.min_sessions(req.strategy):
         raise _bad(f"strategy {req.strategy} needs max_sessions of at least "
@@ -647,10 +666,46 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
                 raise _bad(str(e)) from None
             sent = swarms.send(conn, chat_id, req.text, new=new, folder=folder, to=req.to,
                                message_id=req.message_id or (chat_id if new else None), request=asked,
-                               files=[attached.Given(f.label, f.name, f.data, f.path) for f in req.files])
+                               files=[attached.Given(f.label, f.name, f.data, f.path) for f in req.files],
+                               picks={p.who: w.kept() for p in getattr(req, "picks", []) if (w := pick_of(conn, p))})
             kept = chats.show(conn, config.tenant, sent.chat_id)
         return {"id": str(sent.chat_id), "message_id": str(sent.message_id), "state": sent.state,
                 "job_id": str(sent.job_id) if sent.job_id else None, "left_out": kept["left_out"], "too_large": kept["too_large"]}
+
+    def kinds_now(conn: psycopg.Connection) -> tuple[crew.Kind, ...]:
+        return sources.kinds(conn, sources.list_all(conn), config.rate_version, app.state.clock())
+
+    def pick_of(conn: psycopg.Connection, p: PickRequest) -> crew.Want | None:
+        if p.model is None:
+            return None
+        kinds = kinds_now(conn)
+        try:
+            return crew.chosen(kinds, p.model, p.effort, p.who if p.who in [k.id for k in kinds] else None)
+        except crew.WantError as e:
+            raise _bad(str(e)) from None
+
+    @app.get("/models")
+    def list_models() -> dict:
+        with conn_factory() as conn:
+            return {"kinds": [{"id": k.id, "cli": k.cli, "how": k.how, "logins": list(k.logins), "default": k.default, "efforts": list(k.efforts),
+                               "at_once": k.at_once, "blocked": k.blocked,
+                               "models": [{"id": m, "about": about, "refused": m in k.refused} for m, about in k.models]} for k in kinds_now(conn)]}
+
+    @app.post("/models")
+    def check_model(req: PickRequest) -> dict:
+        """Whether this can be chosen; for a chat that does not exist yet."""
+        with conn_factory() as conn:
+            want = pick_of(conn, req)
+        return {"pick": want.kept() if want else None}
+
+    @app.post("/chats/{chat_id}/model")
+    def pick_model(chat_id: UUID, req: PickRequest) -> dict:
+        with conn_factory() as conn, swarm_errors():
+            want = pick_of(conn, req)
+            if req.who != crew.ORCHESTRATOR and req.who not in [k.id for k in kinds_now(conn)] and not _is_uuid(req.who):
+                raise _bad(f"there is no agent or kind of agents {req.who[:100]!r}")
+            swarms.pick(conn, chat_id, req.who, want)
+        return {"pick": want.kept() if want else None}
 
     @app.get("/chats")
     def list_chats() -> dict:

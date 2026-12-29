@@ -93,12 +93,13 @@ class CliResult:
 def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_url: str | None,
               lease_token: str | None, owner_token: str | None, timeout_s: int, max_turns: int,
               max_output_tokens: int = CLAUDE_MAX_OUTPUT_TOKENS, login: bool = False,
-              context_window: int | None = None, talk: Talk | None = None) -> AgentRun:
+              context_window: int | None = None, talk: Talk | None = None, effort: str = "") -> AgentRun:
     """`max_output_tokens`: per request, claude in api mode only (the gateway limits codex).
     `login`: owner_subscription through the login volume at LOGIN_DIR instead of `owner_token`; the
     CLI reads and refreshes its login there, while its config and history stay in the container.
     `context_window`: for models codex does not know (api mode).
-    `talk`: keep the conversation, and go on with the one it names."""
+    `talk`: keep the conversation, and go on with the one it names.
+    `effort`: how much the model thinks; "" is the CLI's own default."""
     _check_args(agent, auth_mode, prompt, model, gateway_url, lease_token, owner_token, timeout_s, max_turns, login)
     api = auth_mode == "api"
     base = gateway_url.rstrip("/") if api else ""
@@ -109,7 +110,8 @@ def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_ur
     if agent == "claude":
         cli = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--thinking-display", "omitted",
                "--include-partial-messages",         # only they count the output of an answer (swarm.vitals)
-               "--model", model, "--max-turns", str(max_turns), "--dangerously-skip-permissions"]
+               "--model", model, "--max-turns", str(max_turns), "--dangerously-skip-permissions",
+               *(["--effort", effort] if effort else [])]
         if talk:
             resume = (*cli, "--resume", "{session}", "--", "{message}")
             links[f"{HOME}/.claude/projects"] = TALK_DIR
@@ -131,7 +133,7 @@ def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_ur
             resume = ("codex", "exec", "resume", *options, "{session}", "--", "{message}")
             links[f"{CODEX_HOME}/sessions"] = TALK_DIR
         env["CODEX_HOME"] = CODEX_HOME
-        files[f"{CODEX_HOME}/config.toml"] = _codex_config(model, base if api else None, context_window).encode()
+        files[f"{CODEX_HOME}/config.toml"] = _codex_config(model, base if api else None, context_window, effort).encode()
         if api:
             env[LEASE_ENV] = lease_token
         elif login:
@@ -185,12 +187,14 @@ def _compact_at(window: int) -> int | None:
     return window - window // 4 - window // 16 if window >= MIN_COMPACT_WINDOW else None
 
 
-def _codex_config(model: str, gateway_base: str | None, context_window: int | None = None) -> str:
+def _codex_config(model: str, gateway_base: str | None, context_window: int | None = None, effort: str = "") -> str:
     lines = [
         f"model = {_toml_str(model)}",
         "check_for_update_on_startup = false",
         'cli_auth_credentials_store = "file"',
     ]
+    if effort:
+        lines.append(f"model_reasoning_effort = {_toml_str(effort)}")
     if context_window is not None:
         lines.append(f"model_context_window = {int(context_window)}")
         if (limit := _compact_at(int(context_window))) is not None:

@@ -51,7 +51,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import attached, gate, names, team
+from swarm import attached, crew, gate, names, team
 from swarm.attached import clip as _clip
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.sandbox import FSIZE_LIMIT
@@ -94,7 +94,7 @@ visible_tests = "python -m pytest -q -p no:cacheprovider || [ $? -eq 5 ]"
 
 [defaults]
 cap_usd = "5"
-ttl = "60m"
+ttl = "4h"
 session_timeout = "20m"
 max_sessions = 4
 """
@@ -520,9 +520,10 @@ class Chats:
 
     def send(self, conn: psycopg.Connection, chat_id: UUID, text: str, *, new: bool = False, folder: Path | None = None,
              to: UUID | None = None, message_id: UUID | None = None, request: dict | None = None,
-             files: Sequence[attached.Given] = ()) -> Sent:
+             files: Sequence[attached.Given] = (), picks: dict[str, dict] | None = None) -> Sent:
         """Take a message. `new`: make the chat if it is not there; the swarm of `folder` if it has one already.
-        `to`: the agent it is for; None is the orchestrator. The same `message_id` twice is one message."""
+        `to`: the agent it is for; None is the orchestrator. The same `message_id` twice is one message.
+        `picks`: the models chosen before there was a chat (swarm.crew)."""
         text = text.strip()
         if not text:
             raise ChatError("write what you want done first")
@@ -546,6 +547,8 @@ class Chats:
             elif chat["id"] != chat_id:
                 chat_id = chat["id"]
                 _lock(conn, chat_id)
+            for who, pick in (picks or {}).items():
+                team.picked(conn, chat_id, who, crew.want(pick))
             member = self._member(conn, chat_id, to)
             # what is for the orchestrator reaches it at once only while it decides; later it is a round of its own
             hears = member or next((m for m in team.of_chat(conn, chat_id) if m.kind == team.ORCHESTRATOR), None)
@@ -574,6 +577,23 @@ class Chats:
         if m["text"] != text:
             raise ChatBusy("this id is that of another message already")
         return Sent(m["chat_id"], m["id"], m["job_id"], "started" if m["job_id"] else "waiting" if m["waits"] else "telling")
+
+    def pick(self, conn: psycopg.Connection, chat_id: UUID, who: str, want: crew.Want | None) -> None:
+        """The person chooses a model for the orchestrator, a kind of agents, or one agent. It counts from the next turn."""
+        with conn.transaction():
+            _lock(conn, chat_id)
+            chat = find(conn, self.tenant, chat_id)
+            if chat is None:
+                raise LookupError(str(chat_id))
+            try:
+                member = self._member(conn, chat["id"], UUID(who))
+            except ValueError as e:         # not an id
+                if isinstance(e, ChatError):
+                    raise
+                member = None
+            if member is not None and member.kind == team.ORCHESTRATOR:
+                who, member = crew.ORCHESTRATOR, None
+            team.picked(conn, chat["id"], member.id if member else who, want)
 
     def _member(self, conn: psycopg.Connection, chat_id: UUID, to: UUID | None) -> team.Member | None:
         if to is None:
@@ -746,9 +766,10 @@ def show(conn: psycopg.Connection, tenant: str, chat_id: UUID) -> dict | None:
         f"SELECT m.*, {WAITS} AS waits, j.state AS round, g.kind, g.nth FROM chat_messages m LEFT JOIN jobs j ON j.id = m.job_id "
         "LEFT JOIN agents g ON g.id = m.to_agent WHERE m.chat_id = %s ORDER BY m.position", (chat["id"],)).fetchall()
     return {"id": str(chat["id"]), "title": chat["title"], "name": name_of(chat), "folder": chat["folder"], "left_out": chat["left_out"],
-            "too_large": chat["too_large"], "fresh_from": chat["fresh_from"],
+            "too_large": chat["too_large"], "fresh_from": chat["fresh_from"], "picks": chat["picks"],
             "created_at": chat["created_at"].isoformat(),
-            "agents": [{"id": str(m.id), "name": m.name, "kind": m.kind, "source": m.source, "working": team.running(conn, m.id) is not None}
+            "agents": [{"id": str(m.id), "name": m.name, "kind": m.kind, "source": m.source, "cli": m.cli, "pick": m.pick.kept(), "given": m.given.kept(),
+                        "working": team.running(conn, m.id) is not None}
                        for m in team.of_chat(conn, chat["id"])],
             "messages": [message(m) for m in said]}
 

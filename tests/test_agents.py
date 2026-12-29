@@ -102,6 +102,15 @@ def test_prompt_must_be_nonempty_and_fit_in_one_argv_entry(agent):
         api_run(agent, prompt="a\x00b")
 
 
+def test_effort_goes_to_the_cli_only_if_one_was_chosen():
+    for run in (api_run, owner_run):
+        argv = run("claude", effort="high").argv
+        assert argv[argv.index("--effort") + 1] == "high" and argv.index("--effort") < argv.index("--")
+        config = next(v for k, v in run("codex", effort="low").files.items() if k.endswith("config.toml")).decode()
+        assert tomllib.loads(config)["model_reasoning_effort"] == "low"
+        assert "--effort" not in run("claude").argv and "reasoning_effort" not in str(run("codex").files)
+
+
 # --- build_run: claude -----------------------------------------------------------------------
 
 

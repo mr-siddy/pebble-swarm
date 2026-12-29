@@ -8,8 +8,10 @@ from datetime import timedelta
 import pytest
 
 from swarm import strategies
-from swarm.orchestrator import CHECK, JOIN, ORCHESTRATED, PARTS, REPAIR, read, with_conflicts, without_plan
+from swarm.crew import Want, kinds
+from swarm.orchestrator import CHECK, JOIN, ORCHESTRATED, REPAIR, read, with_conflicts, without_plan
 from swarm.strategies import decide, default_max_sessions
+from swarm.sources import build
 from swarm.views import AgentView, BaselineRecord, Freeze, RoundView, RunningSession, Stop, SwarmView, Wait, WorkOrder
 from tests.test_strategy import INC, NOW, PASS, RCOR, RGATE, USD, sess, uid, view
 
@@ -56,7 +58,7 @@ def test_reading_the_plan():
 
 @pytest.mark.parametrize("said", ["", "I would do it", "```swarm\n{nope}\n```", '```swarm\n{"do": "answer"}\n```', "```swarm\n[1]\n```",
                                   block(do="fly"), block(do="work", agents=[]), block(do="work", agents=["Flint"]), block(do="compete"),
-                                  work(("Flint", " ")), work(*[("new", "x")] * (PARTS + 1))])
+                                  work(("Flint", " "))])
 def test_what_is_no_plan(said):
     assert read(said, ()) is None
 
@@ -218,3 +220,69 @@ def test_each_hears_what_it_missed_and_not_its_own_words():
     assert "The person to Flint, meanwhile: Use tabs" in d.again and "did not fit" in d.again
     assert "Flint does it." in d.prompt and "- Opal (codex): Made b.py." in d.prompt
     assert BaselineRecord(True, 1.0, 1).ok
+
+
+# ---- the team is its choice ----
+
+TEAM = kinds([build(kind="subscription", agent="claude", model="claude-sonnet-5-5"), build(kind="subscription", agent="codex", model="gpt-6.2-sol")])
+
+
+def swarm_with(**kw):
+    return SwarmView("Make a shop", None, BOSS, (replace(FLINT, on="claude"), replace(OPAL, on="codex")), kinds=TEAM, **kw)
+
+
+def many(n, **more):
+    return block(do="work", agents=[{"name": "new", "on": "codex" if i % 2 else "claude", "task": f"part {i}"} for i in range(n)], **more)
+
+
+def test_as_many_agents_as_it_wants_all_at_once():
+    said, running = many(12), []
+    for i in range(12):
+        d = decide(v(route(said), running=running, swarm=swarm_with()))
+        assert isinstance(d, WorkOrder) and (d.lane, d.task, d.want.on) == (i, f"part {i}", "codex" if i % 2 else "claude")
+        running.append(RunningSession("work", i, 1))
+    assert decide(v(route(said), running=running, swarm=swarm_with())) == Wait()
+
+
+def test_who_has_to_wait_holds_up_nobody_and_is_not_forgotten():
+    said = many(3)
+    d = decide(v(route(said), swarm=swarm_with(), waiting=frozenset({(1, 0), (1, 1)})))
+    assert d.lane == 2
+    done = s(2, lane=2)
+    assert decide(v(route(said), done, swarm=swarm_with(), waiting=frozenset({(1, 0), (1, 1)}))) == Wait()        # not put together yet
+
+
+def test_kind_model_and_effort_go_with_the_order():
+    said = block(do="work", agents=[{"name": "new", "on": "codex", "model": "gpt-6.3-astra", "effort": "high", "task": "x"}], check={"on": "claude", "effort": "low"})
+    assert decide(v(route(said), swarm=swarm_with())).want == Want("codex", "gpt-6.3-astra", "high")
+    d = decide(v(route(said), s(2), swarm=swarm_with()))
+    assert (d.lane, d.want) == (CHECK, Want("claude", "", "low"))
+
+
+def test_any_number_can_compete():
+    said, running = block(do="compete", task="x", agents=[{"on": "claude"}, {"on": "codex"}, {"on": "codex", "effort": "low"}]), []
+    for lane, want in enumerate((Want("claude"), Want("codex"), Want("codex", "", "low"))):
+        d = decide(v(route(said), running=running, swarm=swarm_with()))
+        assert (d.wave, d.lane, d.want) == (0, lane, want) and "3 agents" in d.prompt
+        running.append(RunningSession("work", lane, 0))
+    assert not isinstance(decide(v(route(said), running=running, swarm=swarm_with())), WorkOrder)
+    assert len(read(block(do="compete", task="x"), ()).parts) == 2
+
+
+def test_the_prompts_name_the_choices_and_fit_with_many_agents():
+    d = decide(v(baseline=None, swarm=swarm_with(room=5, picks={"codex": {"on": "codex", "model": "gpt-7"}})))
+    assert "memory for about 5 more agents" in d.prompt and "gpt-7 for all of these" in d.prompt and "claude-opus-5-6" in d.prompt
+    said = block(do="work", agents=[{"name": "new", "task": "y" * 5_000} for _ in range(60)])
+    assert len(decide(v(route(said), swarm=swarm_with())).prompt.encode()) < 100_000
+    done = [s(i + 2, lane=i, said="z" * 9_000) for i in range(60)]
+    d = decide(v(route(said), *done, swarm=swarm_with(), cap_micros=50 * USD))
+    assert d.lane == JOIN and len(d.prompt.encode()) < 100_000
+
+
+def test_a_model_the_login_may_not_use_ends_the_round_unless_others_made_something():
+    no = s(2, None, patch=False, lost=True, ended_by="model_refused")
+    assert decide(v(route(many(1)), no, swarm=swarm_with())) == Stop("model_refused")
+    assert decide(v(replace(route(""), lost=True, ended_by="model_refused"), swarm=swarm_with())) == Stop("model_refused")
+    assert decide(v(route(many(2)), no, s(3, lane=1), swarm=swarm_with())).lane == JOIN
+    other = s(2, None, patch=False, lost=True, ended_by="model_unavailable")                  # the orchestrator's choice: with the usual one
+    assert decide(v(route(many(1)), other, swarm=swarm_with())).lane == 0

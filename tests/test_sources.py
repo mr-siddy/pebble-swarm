@@ -75,10 +75,13 @@ def test_choose_rotates_and_skips_blocked():
 
 def test_a_busy_source_hands_its_turn_to_the_freest_but_never_to_one_that_costs_money():
     logins = select([SUB, SUB2, CODEX], None, "independent_branches")
-    assert picks(logins, [0], running={"claude": 2, "claude-2": 1}) == ["codex"]
+    assert picks(logins, [0], running={"claude": 2, "claude-2": 1}) == ["claude"]             # a Claude login has no limit
     assert picks(logins, [1], running={"codex": 1, "claude": 1}) == ["claude-2"]
+    set_limit = [replace(s, max_parallel=2) for s in (SUB, SUB2)]
+    logins = select([*set_limit, CODEX], None, "independent_branches")
+    assert picks(logins, [0], running={"claude": 2, "claude-2": 1}) == ["codex"]
     assert picks(logins, [0], running={"claude": 2, "claude-2": 2, "codex": 1}) == [None]
-    paid = select([SUB, API_SRC], None, "independent_branches")
+    paid = select([set_limit[0], replace(API_SRC, max_parallel=4)], None, "independent_branches")
     assert picks(paid, [0], running={"claude": 2}) == [None]              # the plan is waited for
     assert picks(paid, [1], running={"claude-api": 4}) == ["claude"]
     # and a limit still is not dodged: claude's turn passes to codex, which is busy
@@ -95,7 +98,7 @@ def test_a_limit_is_not_dodged_with_another_login_of_the_same_provider():
 
 
 def test_a_codex_login_runs_one_session_at_a_time():
-    assert CODEX.max_parallel == 1 and SUB.max_parallel == 2
+    assert CODEX.max_parallel == 1 and SUB.max_parallel is API_SRC.max_parallel is None
     with pytest.raises(SourceError, match="--name"):
         build(kind="subscription", agent="codex", model="m", max_parallel=2)
     assert build(kind="api", agent="codex", model="m", max_parallel=3).max_parallel == 3
@@ -147,7 +150,54 @@ def test_block_reason(text, reason):
     assert block_reason(CliResult(False, {}, text), "timeout", 124) is None
 
 
+@pytest.mark.parametrize("text,no", [
+    ("error: There's an issue with the selected model (claude-x). It may not exist or you may not have access to it.", True),
+    ("The 'gpt-9' model is not supported when using Codex with a ChatGPT account.", True),
+    ("You've hit your usage limit. Upgrade to Pro", False), ("The model of the shop is wrong", False), ("stream disconnected", False),
+])
+def test_a_refused_model(text, no):
+    assert sources.refused_model(CliResult(False, {}, text), "completed", 1) is no
+    assert not sources.refused_model(CliResult(True, {}, text), "completed", 0)
+
+
+def test_of_kind_waits_for_a_busy_login_and_goes_elsewhere_from_a_blocked_one():
+    srcs = select([SUB, SUB2, CODEX, API_SRC], None, "independent_branches")
+
+    def got(kind, blocked=(), running=None, of=srcs):
+        s = sources.of_kind(of, kind, "work", 0, set(blocked), running or {})
+        return s and s.name
+    assert got("codex") == "codex" and got("claude-api") == "claude-api"
+    assert got("codex", running={"codex": 1}) is None                       # it is what was asked for, so it is waited for
+    assert got("codex", blocked=["codex"]) in ("claude", "claude-2")
+    assert got("claude", blocked=["claude", "claude-2"]) == "codex"
+    assert got("codex", blocked=["codex"], of=select([CODEX, API_SRC], None, "independent_branches")) is None      # never for money
+
+
 # ---- storage ----
+
+def test_limits_that_were_a_default_go_once(db):
+    db.execute("DELETE FROM sources")
+    for s in (SUB, SUB2, API_SRC, CODEX, OLLAMA):
+        sources.save(db, replace(s, max_parallel={"claude": 2, "claude-2": 3, "claude-api": 4}.get(s.name, 1)))
+    db.execute("ALTER TABLE sources ALTER COLUMN max_parallel SET NOT NULL")
+    apply_schema(db)
+    assert {s.name: s.max_parallel for s in sources.list_all(db)} == {"claude": None, "claude-2": 3, "claude-api": None, "codex": 1, "ollama": 1}
+    sources.save(db, replace(SUB, max_parallel=2))
+    apply_schema(db)
+    assert sources.get(db, "claude").max_parallel == 2                      # a limit the person set stays
+
+
+def test_a_refused_model_is_remembered_until_it_works_or_the_login_changes(db):
+    sources.save(db, SUB)
+    for _ in range(2):
+        sources.refuse_model(db, "claude", "x")
+    assert sources.refused(db)["claude"] == ["x"]
+    sources.allow_model(db, "claude", "x")
+    assert sources.refused(db)["claude"] == []
+    sources.refuse_model(db, "claude", "x")
+    sources.save(db, SUB)
+    assert sources.refused(db)["claude"] == []
+
 
 def test_save_update_and_several_logins(db, now):
     sources.save(db, SUB)

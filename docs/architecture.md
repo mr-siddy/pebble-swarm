@@ -33,7 +33,7 @@ A project folder has one swarm: its agents, their logins and everything said abo
 
 1. A message is stored first. If it is for an agent that is working, that agent is told at once. Otherwise, if a round is open, the message waits, and `swarmd` starts it when the round ends.
 2. The swarm looks at the folder again and merges what you changed there into its own copy. If you both changed the same lines, yours stay.
-3. The orchestrator gets the message. It is an agent like the others, but its changes are thrown away. It ends with a short plan that [`orchestrator.py`](../src/swarm/orchestrator.py) reads: answer, give work to agents, or let two try the same.
+3. The orchestrator gets the message. It is an agent like the others, but its changes are thrown away. It ends with a short plan that [`orchestrator.py`](../src/swarm/orchestrator.py) reads: answer, give work to any number of agents, or let some try the same. For each agent it can name a kind (Claude Code, Codex or another source), a model and an effort; what the person chose with `/model` wins ([`crew.py`](../src/swarm/crew.py)). An agent whose login is busy waits, and the others start.
 4. Each agent gets its own task. Parts are put together by git, and one more agent checks the whole and settles what does not fit. What fails its check goes back to the agent that made it, at most twice.
 
 Agents last longer than their containers. The conversation that Claude Code or Codex keeps is copied out after each turn and put back before the next. To tell an agent something while it works, a small script in its container ([`talk_script.py`](../src/swarm/talk_script.py)) interrupts the CLI and goes on with your words.
@@ -71,6 +71,7 @@ All in [`src/swarm`](../src/swarm).
 | `runner.py`, `strategies.py` | moves each job forward; decides on the next session |
 | `attached.py` | images and files that come with a message: kept in the object store, put into each agent's container under `/work/attached`, outside the project |
 | `orchestrator.py`, `team.py` | what an orchestrator is told and how its plan is read; the agents of a project |
+| `crew.py` | what agents can be with the connected logins: kinds, models, effort; and whose choice counts |
 | `capacity.py` | measures the computer: how many agents fit, and how large a container and a project may be |
 | `session.py`, `agents.py`, `sandbox.py`, `talk_script.py` | runs one turn of an agent in one container, and tells it what you write meanwhile |
 | `activity.py` | what each agent does, step by step, read from its CLI's output while it runs; only shown, never trusted |

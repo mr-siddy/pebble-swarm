@@ -27,7 +27,7 @@ from textual.widgets import OptionList, Static, TextArea
 from swarm import cli, service
 from swarm.install import InstallError
 from swarm.names import ORCHESTRATOR
-from swarm.tui import attach, feed, logo, patches, running
+from swarm.tui import attach, choose, feed, logo, patches, running
 from swarm.tui.kept import Kept
 from swarm.tui.client import ApiError, Client
 from swarm.tui.prompt import Prompt
@@ -57,6 +57,7 @@ COMMANDS = {"login": "sign in with another Claude or Codex account",
             "diff": "show what the swarm changed",
             "apply": "put results in your folder; /apply ask waits for this each time, /apply auto does not",
             "undo": "take the last result out of your folder again",
+            "model": "choose the model and effort of the orchestrator and of the agents",
             "run": "start the project on your computer, after asking you; /run npm start runs that",
             "stop": "stop the working swarm (esc), or what /run started",
             "new": "start anew: agents that know nothing of what was said; your files stay",
@@ -144,6 +145,7 @@ class SwarmApp(App[None]):
         self.chat, self.started = str(uuid4()), False       # started: swarmd knows it
         self.turns: list[Turn] = []
         self.team: list[dict] = []          # the agents of this swarm, the orchestrator first
+        self.picks: dict[str, dict] = {}    # models chosen before swarmd knows the swarm
         self.queue: list[tuple[str, str, list[dict]]] = []      # messages that could not be sent yet, with their ids and files
         self.images: dict[int, tuple[str, bytes]] = {}          # pasted: [Image #1] and so on
         self.names: list[str] = []          # the files of the folder, for @
@@ -485,7 +487,8 @@ class SwarmApp(App[None]):
         if self.started:
             r = await self.client.post(f"/chats/{self.chat}/messages", body)
         else:
-            r = await self.client.post("/chats", body | {"id": self.chat, "folder": None if self.whole_disk else str(self.folder)})
+            r = await self.client.post("/chats", body | {"id": self.chat, "folder": None if self.whole_disk else str(self.folder)} | ({"picks": [
+                {"who": who, "model": f"{p['on']}/{p['model']}", "effort": p.get("effort", "")} for who, p in self.picks.items()]} if self.picks else {}))
             if n := r.get("too_large"):
                 self.say(f"{n} large file{'s' * (n != 1)} that git does not track {'are' if n != 1 else 'is'} not in the agents' copy: "
                          "all together the folder is too large for this computer now", AMBER)
@@ -746,7 +749,7 @@ class SwarmApp(App[None]):
             program = LOGINS.get(s["agent"], s["agent"])
             kind = {"api": " with an API key", "endpoint": " with your model server"}.get(s["kind"], "")
             table.add_row(Text(f"  ● {s['name']}", GREEN if s["name"] in used else MUTED), program + kind, Text(s["model"], MUTED),
-                          f"up to {s['max_parallel']} at once", Text(state if s["name"] in used else f"{state}, not used", colour))
+                          f"up to {s['max_parallel']} at once" if s["max_parallel"] else "any number at once", Text(state if s["name"] in used else f"{state}, not used", colour))
         self.add(table)
 
     async def state_of(self, s: dict) -> tuple[str, str]:
@@ -757,6 +760,59 @@ class SwarmApp(App[None]):
         if s["kind"] == "subscription" and not (await self.client.post(f"/sources/{s['name']}/check"))["logged_in"]:
             return f"not signed in: /login {s['agent']} {s['name']}", RED
         return "ready", GREEN
+
+    async def do_model(self, rest: str) -> None:
+        """/model asks for everything; /model Flint asks for the model; /model orchestrator opus high asks nothing."""
+        if not self.ready:
+            self.say("Pebble Swarm is still starting. Try again in a moment.", AMBER)
+            return
+        name, *more = rest.split() or [""]
+        chat = self.chat if self.started else None
+        kinds, kept = await self.models(chat)
+        if not kinds:
+            self.say("Connect an agent first: type /login")
+            return
+        who = {"orchestrator": "orchestrator", "": ""} | {k["id"]: k["id"] for k in kinds} | {
+            a["name"].lower(): a["id"] for a in kept["agents"] if a["kind"] == "worker"}
+        if name.lower() not in who or len(more) > 2:
+            self.say(f"Say whose model, then which one, then the effort if you like: /model orchestrator opus high. You have: {', '.join(n for n in who if n)}", RED)
+        elif more:
+            await self.set_model(chat, {"who": who[name.lower()], "model": None if more[0] == choose.AUTO else more[0], "effort": "".join(more[1:])}, kept)
+        else:
+            self.pick_model(chat, who[name.lower()])
+
+    async def models(self, chat: str | None) -> tuple[list[dict], dict]:
+        """The kinds of agents there can be, and the swarm with what is chosen for it."""
+        kinds = (await self.client.get("/models"))["kinds"]
+        return kinds, await self.client.get(f"/chats/{chat}") if chat else {"agents": [], "picks": self.picks}
+
+    @work(group="model", exclusive=True)
+    @while_open
+    async def pick_model(self, chat: str | None, who: str = "") -> None:
+        """Open the picker over whatever is shown."""
+        try:
+            kinds, kept = await self.models(chat)
+            if any(a["id"] == who and a["kind"] == "orchestrator" for a in kept["agents"]):
+                who = "orchestrator"
+            if got := await self.push_screen_wait(choose.Picker(kinds, kept["picks"], kept["agents"], who)):
+                await self.set_model(chat, got, kept)
+        except ApiError as e:
+            self.tell_here(str(e), RED)
+
+    async def set_model(self, chat: str | None, got: dict, kept: dict) -> None:
+        pick = (await self.client.post(f"/chats/{chat}/model" if chat else "/models", got))["pick"]
+        if not chat:
+            self.picks = {k: v for k, v in self.picks.items() if k != got["who"]} | ({got["who"]: pick} if pick else {})
+        member = next((a for a in kept["agents"] if a["id"] == got["who"]), None)
+        name = member["name"] if member else "The orchestrator" if got["who"] == "orchestrator" else f"Every {got['who']} agent"
+        self.tell_here(f"{name}: {choose.words(pick)}, from the next turn on" if pick else f"{name}: the model is chosen automatically again", "")
+
+    def tell_here(self, words: str, colour: str) -> None:
+        """Where the person is looking."""
+        if bars := self.screen.query(Bar):
+            bars.first(Bar).hint(words)
+        else:
+            self.say(words, colour)
 
     async def do_use(self, rest: str) -> None:
         names = rest.replace(",", " ").split()

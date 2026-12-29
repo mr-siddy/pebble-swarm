@@ -60,6 +60,13 @@ Terminal > .chosen, #columns Terminal > .chosen {{ background: #45423a; color: #
 #about {{ height: 3; padding: 0 2; border-top: solid {LINE}; background: ansi_default; }}
 #talk {{ height: 8; padding: 0 2; border-top: solid {LINE}; background: ansi_default; }}
 Talk {{ background: ansi_default; }}
+Picker {{ align: center middle; background: ansi_default 0%; }}
+#picker {{ width: 92; max-width: 96%; height: auto; max-height: 90%; border: round {LINE}; padding: 1 2; background: ansi_default; }}
+#picker Static {{ height: auto; background: ansi_default; }}
+#picker-title {{ margin-bottom: 1; }}
+#picker-keys {{ margin-top: 1; color: {MUTED}; }}
+#choices {{ height: auto; max-height: 18; border: none; padding: 0; background: ansi_default; }}
+#choices > .option-list--option-highlighted {{ background: #45423a; color: #f4efe2; text-style: none; }}
 Talk VerticalScroll {{ height: 1fr; padding: 1 2; background: ansi_default; }}
 Talk VerticalScroll > Static {{ height: auto; background: ansi_default; }}
 """

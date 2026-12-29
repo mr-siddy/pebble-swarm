@@ -275,7 +275,7 @@ export interface Source {
   kind: JobSource['kind'];
   agent: string;
   model: string;
-  max_parallel: number;
+  max_parallel: number | null;            // null: no limit
   base_url: string | null;
   key_env: string | null;
   key_loaded: boolean;
