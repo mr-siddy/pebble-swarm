@@ -29,11 +29,19 @@ class Entry:
     made: str
 
 
-def _told(who: str, text: str, note: str = "", tone: str = MUTED, given: list[dict] = ()) -> Text:
-    out = Text.assemble((f"{PROMPT} ", MUTED), (f"{who}  ", "bold"), feed.clean(text).strip(), *feed.with_files(given))
+def _told(who: str, text: str, note: str = "", tone: str = MUTED, given: list[dict] = (), look: str = "bold") -> Text:
+    out = Text.assemble((f"{PROMPT} ", MUTED), (f"{who}  ", look), feed.clean(text).strip(), *feed.with_files(given))
     if note:
         out.append(f"\n  {note}", tone)
     return out
+
+
+def _said(m: dict, asks: bool = False) -> RenderableType:
+    """What an agent and another one said to each other. `asks`: this is what it was woken for."""
+    name, look = feed.clean(m["name"], 40), f"bold {feed.tint(m['name'])}"
+    if m["way"] == "from":
+        return _told(f"{name} asks" if asks else name, m["text"], look=look)
+    return Padding(Text.assemble(("→ ", MUTED), (f"{name}  ", look), feed.clean(m["text"]).strip()), (0, 0, 0, 2))
 
 
 def _output(s: dict, everything: bool) -> RenderableType | None:
@@ -102,14 +110,27 @@ def entries(d: dict, tick: int = 0, everything: bool = False) -> list[Entry]:
         out.append(Entry(key, classes, partial(draw, *made), str(made)))
 
     for t in turns:
-        add(t["id"], _told, FROM.get(t["from"], "Swarm"), t["task"] or "Go on", classes="mine")
-        heard, steps, over = told.pop(t["id"], []), t.get("steps") or [], t["state"] != "running"
+        said, steps, over = t.get("said") or [], t.get("steps") or [], t["state"] != "running"
+        if t["role"] == "reply":        # it was woken to answer another agent
+            asked = next((m for m in said if m["way"] == "from"), None)
+            said = [m for m in said if m is not asked and not (over and m["way"] == "to" and _same(t.get("summary") or "", m["text"]))]
+            add(t["id"], _said, asked or {"way": "from", "name": "Another agent", "text": t["task"] or ""}, True, classes="mine")
+        else:
+            add(t["id"], _told, FROM.get(t["from"], "Swarm"), t["task"] or "Go on", classes="mine")
+        heard = sorted([(m["told_at"], m) for m in told.pop(t["id"], [])] + [(m["at"], m) for m in said], key=lambda x: x[0])
+
+        def hear(m: dict) -> None:
+            if "way" in m:
+                add(f"{t['id']}/say-{m['id']}", _said, m, classes="mine" if m["way"] == "from" else "")
+            else:
+                add(m["id"], _told, "You", m["text"], "", MUTED, m.get("files", ()), classes="mine")
+
         for s in steps:
-            while heard and heard[0]["told_at"] <= s["started_at"]:
-                add((m := heard.pop(0))["id"], _told, "You", m["text"], "", MUTED, m.get("files", ()), classes="mine")
+            while heard and heard[0][0] <= s["started_at"]:
+                hear(heard.pop(0)[1])
             add(f"{t['id']}/{s['id']}", step, s, tick if s["ok"] is None and not over else 0, everything)
-        for m in heard:
-            add(m["id"], _told, "You", m["text"], "", MUTED, m.get("files", ()), classes="mine")
+        for _, m in heard:
+            hear(m)
         if not over and not steps:
             add(f"{t['id']}/start", lambda n: Text(f"  {SPINNER[n % len(SPINNER)]} Starting", MUTED), tick)
         last = steps[-1] if steps and steps[-1]["kind"] == "say" else None
@@ -132,14 +153,10 @@ def entries(d: dict, tick: int = 0, everything: bool = False) -> list[Entry]:
 
 
 def stay_at_end(box: VerticalScroll) -> None:
-    """Call this when something is added to `box`: a reader at its end stays there, one who is scrolling away is left alone."""
-    end = box.max_scroll_y - 1
-
-    def go() -> None:
-        if box.scroll_target_y >= end:
-            box.scroll_end(animate=False, immediate=True)       # later could undo a move they make in between
-    if box.scroll_target_y >= end:              # where they are going, not where they are
-        box.call_after_refresh(go)
+    """Call this when something is added to `box`: a reader at its end stays there, one who is scrolling away is left alone.
+    From then on Textual does it: whenever the box is laid out, also behind another view, and until the reader scrolls."""
+    if not box.is_anchored and box.scroll_target_y >= box.max_scroll_y - 1:         # where they are going, not where they are
+        box.anchor()
 
 
 class Terminal(VerticalScroll):

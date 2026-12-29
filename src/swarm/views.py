@@ -26,7 +26,7 @@ class SessionRecord:
     screen_verdict: str | None       # grader screen verdict, None if not screened
     screen_metrics: dict[str, Any] = field(default_factory=dict)   # public screen stage details
     lost: bool = False               # attempt fenced / lost (crash, lease expiry)
-    role: str = "work"               # work | plan | route (only a work session's patch is kept)
+    role: str = "work"               # work | plan | route | reply (only a work session's patch is kept)
     lane: int = 0                    # branch / planner / position in the wave
     wave: int = 0                    # adaptive_swarm: which wave
     source: str | None = None        # the connected source it ran on (swarm.sources)
@@ -43,6 +43,7 @@ class RunningSession:
     parent_digest: str | None = None
     started_at: datetime | None = None
     agent: UUID | None = None
+    attempt_id: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,13 @@ class AgentView:
     cli: str = ""
     goes_on: bool = False            # its conversation is kept: it remembers what it did
     on: str = ""                     # its kind (swarm.crew)
+    # what it did in the rounds before this one, so that nothing here changes while a round runs
+    tasks: tuple[str, ...] = ()      # its last ones in a few words, oldest first
+    task: str = ""                   # the last one in full
+    said: str = ""                   # its last words
+    files: tuple[str, ...] = ()      # that its last patches changed, newest first
+    notes: str = ""                  # HANDOFF.md of the last session that left one
+    full: int | None = None          # how full its memory is, in percent of what it may grow to; None: not known
 
 
 @dataclass(frozen=True)
@@ -79,6 +87,18 @@ class SwarmView:
     kinds: tuple[Kind, ...] = ()     # the agents that can be started
     picks: Mapping[str, Any] = field(default_factory=dict)     # the model the person chose for each kind
     room: int | None = None          # how many more agents this computer has memory for now, about
+    first_new: int = 0               # the number (swarm.names) of the first agent that is new in this round
+
+
+@dataclass(frozen=True)
+class QuestionView:
+    """What an agent wrote to one that does not work, and nobody has answered (swarm.talk)."""
+    id: UUID
+    by: UUID                         # the session that asks
+    name: str                        # its agent
+    to: AgentView
+    text: str
+    tries: int = 0                   # how often somebody was woken for it
 
 
 @dataclass(frozen=True)
@@ -111,6 +131,9 @@ class JobView:
     swarm: SwarmView | None = None   # None: the job belongs to no project
     width: int = 2                   # agents in a wave of adaptive_swarm
     waiting: frozenset[tuple[int, int]] = frozenset()     # (wave, lane) that cannot start now: their login is busy
+    asked: tuple[QuestionView, ...] = ()       # oldest first
+    held: frozenset[UUID] = frozenset()        # agents that cannot be woken now: their login is busy
+    answering: frozenset[UUID] = frozenset()   # agents that are in a reply (set by swarm.orchestrator)
 
 
 @dataclass(frozen=True)
@@ -131,6 +154,12 @@ class WorkOrder:
     again: str = ""                  # the prompt if that agent's conversation goes on, instead of `prompt`
     join: tuple[str, ...] = ()       # start from these patches put together, instead of `parent_digest`
     want: Want = Want()              # kind, model and effort the orchestrator asked for
+    handed: tuple[tuple[UUID, str], ...] = ()  # the agents whose earlier work it takes over, and what each last did
+    why: str = ""                    # why the orchestrator wants a new agent
+    nth: int | None = None           # the number of an agent that is new in this round: the others were told its name
+    names: tuple[str, ...] = ()      # whom it can write to
+    answers: UUID | None = None      # role reply: the message it is woken for
+    asker: str = ""                  # and who wrote that
 
 
 @dataclass(frozen=True)

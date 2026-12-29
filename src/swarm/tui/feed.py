@@ -52,15 +52,48 @@ def agents(d: dict) -> list[dict]:
     return [a for a in d.get("attempts", []) if a["kind"] == "explore"]
 
 
-def focus(s: dict) -> tuple[list[dict], list[dict]]:
-    """The agents of a swarm of GET /world: those to look at now, its orchestrator first, and the earlier ones, the last that
-    worked first. Now means: at work, or in the newest round that gave work to any agent."""
+TALK = ("say", "handover")          # messages from one agent to another
+NO_WORK = ("route", "reply")        # turns that are not work of a round
+
+
+def since(s: dict, details: dict[str, dict]) -> list[str]:
+    """The newest round of a swarm that gave work to any agent, and those after it. An agent that worked and then answered
+    another one is told by GET /world with its answer, so its work is looked for in the details, too."""
+    jobs = {a["job_id"] for a in s["agents"] if a["role"] not in NO_WORK}
+    rounds = [r["job_id"] for r in s["rounds"]]
+    at = next((i for i in reversed(range(len(rounds))) if rounds[i] in jobs or any(
+        a["role"] not in NO_WORK for a in agents(details.get(rounds[i]) or {}))), len(rounds) - 1)
+    return rounds[max(at, 0):]
+
+
+def focus(s: dict, details: dict[str, dict] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
+    """The agents of a swarm of GET /world in three parts. Those of now, its orchestrator first, then as they began: at work, or
+    in the newest round that gave work to any agent. Those that only have their say there, the last one to join in last:
+    earlier ones who were asked, answered or handed over. And the earlier ones, the last that worked first."""
+    details = details or {}
     boss = next((a for a in reversed(s["agents"]) if a["role"] == "route"), None)       # after /new there is another one
-    jobs = {a["job_id"] for a in s["agents"] if a["role"] != "route"}
-    newest = next((r["job_id"] for r in reversed(s["rounds"]) if r["job_id"] in jobs), None)
-    now = [a for a in s["agents"] if a is boss or a["state"] == "running" or a["role"] != "route" and a["job_id"] == newest]
-    old = [a for a in s["agents"] if a not in now]
-    return sorted(now, key=lambda a: a is not boss), sorted(old, key=lambda a: a["ended_at"] or "", reverse=True)
+    jobs, nth, talk = since(s, details), {}, {}
+    for job in jobs:
+        d = details.get(job) or {}
+        who = {a["id"]: a.get("agent_id") or a["id"] for a in agents(d)}
+        for a in agents(d):
+            if job == jobs[0] and a["role"] not in NO_WORK:
+                nth.setdefault(who[a["id"]], len(nth))
+        for m in d.get("messages", []):
+            for i in (m["from"], m["to"]) if m["kind"] in TALK else ():
+                talk.setdefault(who.get(i, i), len(talk))
+    now = [a for a in s["agents"] if a is boss or a["id"] in nth or a["role"] != "reply" and a["state"] == "running"
+           or a["role"] not in NO_WORK and a["job_id"] == jobs[0]]
+    beside = [a for a in s["agents"] if a not in now and a["role"] != "route" and (a["id"] in talk or a["role"] == "reply" and a["job_id"] in jobs)]
+    old = [a for a in s["agents"] if a not in now and a not in beside]
+    return (sorted(now, key=lambda a: (a is not boss, nth.get(a["id"], len(nth)))), sorted(beside, key=lambda a: talk.get(a["id"], len(talk))),
+            sorted(old, key=lambda a: a["ended_at"] or "", reverse=True))
+
+
+def talk(s: dict, details: dict[str, dict], d: dict | None) -> list[dict]:
+    """What the agents said to each other in the newest round, oldest first. `d`: the swarm as `whole` tells it."""
+    jobs = since(s, details)
+    return [m for m in (d or {}).get("messages", []) if m["kind"] in TALK and m["id"].partition("/")[0] in jobs]
 
 
 def tint(name: object) -> str:
@@ -88,6 +121,9 @@ def whole(s: dict, details: dict[str, dict]) -> dict | None:
                       "of": list(dict.fromkeys(who.get(i, i) for i in m["of"]))} for m in d.get("messages", [])]
     for b in s["agents"]:
         turn = next((a for d in known for a in agents(d) if a["id"] == b["attempt_id"]), None)
+        if turn and turn["role"] == "reply":        # it worked in the same round: that is what to look at
+            mine = [a for a in agents(rounds.get(b["job_id"], {})) if who[a["id"]] == b["id"] and a["role"] != "reply"]
+            turn = mine[-1] | {"answers": turn["state"] == "running"} if mine else turn
         if turn:
             team.append(turn | {"id": b["id"], "job": b["job_id"], "turns": b.get("turns", 1)})
     return now | {"attempts": team, "evidence": evidence, "messages": said, "sources": [x for d in reversed(known) for x in d.get("sources", [])]}
@@ -155,8 +191,17 @@ def cut_short(d: dict, a: dict) -> tuple[str, str]:
     return words, RED if wrong else MUTED
 
 
+def busy(a: dict) -> bool:
+    """Whether an agent works, or answers another one."""
+    return a["state"] == "running" or bool(a.get("answers"))
+
+
 def verdict(d: dict, a: dict) -> tuple[str, str]:
     """What became of an agent, in words and a colour."""
+    if a.get("answers") or a["role"] == "reply" and a["state"] == "running":
+        return "answers another agent", GREEN
+    if a["role"] == "reply" and a["state"] == "succeeded":
+        return "has answered", MUTED
     if a["state"] == "running":
         return "working", GREEN
     if a["state"] == "lost":
@@ -264,6 +309,7 @@ def orchestrator(d: dict) -> str:
         return "decides who does what"
     if waiting:
         return f"checking {clean(waiting[0].get('name'), 40)}'s changes"
+    running = [a for a in running if a["role"] != "reply"] or running
     if running:
         return f"waits for {clean(running[0].get('name'), 40)}" if len(running) == 1 else f"waits for {len(running)} agents"
     return "deciding what is next" if team else "getting ready"
@@ -286,6 +332,8 @@ def message(d: dict, m: dict) -> Text:
         return out.append(words, RED if wrong else MUTED)
     if m["kind"] == "answer":
         return out.append(said, TEAL)
+    if m["kind"] == "handover":
+        return out.append("handed over: ", MUTED).append(said)
     if m["kind"] == "result":
         _, colour, words = standing({"state": "closed", "outcome": m["text"]})
         of = [who[i][0] for i in m["of"] if i in who]
@@ -326,6 +374,7 @@ def _agent(d: dict, a: dict, programs: dict[str, str], now: datetime, tick: int,
     colour, steps = tint(a.get("name")), a.get("steps") or []
     start, end = when(a["started_at"]), when(a["ended_at"])
     what = [programs.get(a["source"] or "", ""), clean(a["source"], 60), "planning" if a["role"] == "plan" else "decides who does what" if route and working else "",
+            "answers another agent" if a["role"] == "reply" and working else "answered another agent" if a["role"] == "reply" else "",
             f"checks {clean(by.get('name'), 40)}'s result" if (by := checks(d, a)) else ""]
     if start:
         what.append(took(((end or now) - start).total_seconds()))
@@ -339,12 +388,15 @@ def _agent(d: dict, a: dict, programs: dict[str, str], now: datetime, tick: int,
     if everything or working:
         shown = steps if everything else steps[-STEPS:]
         if len(steps) > len(shown):
-            out.append(_under(Text(f"{len(steps) - len(shown)} earlier steps (ctrl+o shows all)", MUTED)))
+            out.append(_under(Text(f"{(n := len(steps) - len(shown))} earlier step{'s' * (n != 1)} (ctrl+o shows all)", MUTED)))
         out += [_under(step(s)) for s in shown]
         if working and not steps:
             out.append(_under(Text("Starting", MUTED)))
     elif route:             # what it told the person; if that is the whole answer, it comes in full below
         if d.get("reason") != "answered" and (said := " ".join(clean(a.get("summary"), 600).split())):
+            out.append(_under(Text(said)))
+    elif a["role"] == "reply":
+        if said := " ".join(clean(a.get("summary"), 600).split()):
             out.append(_under(Text(said)))
     else:
         edited = len({s["text"] for s in steps if s["kind"] == "edit"})
@@ -408,7 +460,7 @@ def swarm(d: dict, *, tick: int = 0, everything: bool = False,
         elif not team:
             out.append(Text(f"{SPINNER[tick % len(SPINNER)]} Getting the swarm ready", MUTED))
         elif not running:
-            decided = all(a["role"] == "route" for a in team)
+            decided = all(a["role"] in NO_WORK for a in team)
             out.append(Text(f"{SPINNER[tick % len(SPINNER)]} {'Getting the agents ready' if decided else 'Checking the result'}", MUTED))
         if blocked:
             out.append(Text(f"Waiting for {', '.join(blocked)}: its limit is reached or it needs a new sign-in", AMBER))
@@ -416,7 +468,7 @@ def swarm(d: dict, *, tick: int = 0, everything: bool = False,
 
     start = when(d.get("created_at"))
     ends = [t for a in d.get("attempts", []) if (t := when(a["ended_at"]))]
-    n = len({a.get("name") for a in team if a["role"] != "route"})
+    n = len({a.get("name") for a in team if a["role"] not in NO_WORK})
     facts = [f"{n} agent{'s' * (n != 1)}" if n else "", took((max(ends) - start).total_seconds()) if ends and start else "", _cost(d)]
     tail = (" · ".join(x for x in facts if x), MUTED)
     if said := answer(d):

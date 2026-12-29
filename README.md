@@ -83,6 +83,8 @@ This opens the terminal app, and starts the background service if it is not runn
 
 A folder has one swarm. Every message goes to its **orchestrator**, which answers you or gives the work to one agent or to several. The agents stay: each remembers what it did before, also when you open the app again. To talk to one agent, open it (tab, then enter) and write there, or start your message with its name: `@Flint use cents`. An agent that is working is told at once; it stops what it does and goes on with your words. Other messages wait until the work in progress is done. `/new` starts anew, with agents that know nothing of what was said; your files stay.
 
+An agent that is there already comes first. The orchestrator starts a new one only if nobody fits, those who fit are busy, or their memory is nearly full. Any agent can take over from another one, and starts from what that one did. While they work, agents also write to each other, for example to agree on a name, or to ask one that worked earlier. Waking one for an answer costs a short turn. This was tested with scripted answers, not yet with real models.
+
 The orchestrator decides how many agents a message needs, whether they are Claude Code or Codex, and which model and effort each one gets. `/model` lets you decide instead: for the orchestrator, for all Claude or all Codex agents, or for one agent. `/model orchestrator opus high` does it in one line, and `m` on an agent in the Agents view opens the same choice. It counts from the next turn, and what you chose always wins. With another model an agent remembers what was said; if it moves between Claude and Codex it starts a new conversation and is told what happened before. Your plan decides which models you may use: if it refuses one, you are told.
 
 To give agents a file, type `@` and choose it. `@~/` and `@/` find files outside the project; agents get a copy of those. On a Mac, ctrl+v pastes an image: a screenshot, or a file you copied in Finder. You can also drag an image into the terminal. A message can carry 20 MB, and files that look like secrets are refused. What an agent can do with an image depends on its model: a local model may not see images at all.
@@ -109,10 +111,10 @@ Tab goes from one to the next. The pictures show the real app with an example pr
   <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-agents.webp" alt="The Agents view in three columns: the project, its three agents with model, tokens, context and memory, and the terminal of Flint, which is running the tests" width="100%">
 </p>
 
-**Graph**: everything as a tree that grows from left to right: your projects, each with its orchestrator, their agents, the agents that went on from another one's changes, and what each one did. While a swarm works you see its messages travel: what each agent was asked to do, what it handed in, and whether that passed. Earlier agents are in the same line at the bottom.
+**Graph**: everything from left to right: your projects, each with its orchestrator, their agents, and what each one did. Agents that have to do with each other are joined by a line beside them: who talked to whom, who handed over, and who went on from whose changes. What they said is in their boxes, and in full below for the agent you choose. While a swarm works you see its messages travel along these lines, both ways. Earlier agents are in the same line at the bottom; one that is asked something or hands over is in the graph too, dimmed, until the next work begins.
 
 <p align="center">
-  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-graph.webp" alt="The Graph view: a tree from the project and its orchestrator to two agents and the files each one read, edited and tested, with the messages between them below" width="100%">
+  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-graph.webp" alt="The Graph view: the project with its orchestrator, and Opal at work. Lines beside the agents join it to Jasper, who handed over to it, and to Flint, who was woken for a question. The question and the answer are in the boxes of both, and all messages are below" width="100%">
 </p>
 
 ### Commands in the terminal app

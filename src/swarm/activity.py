@@ -152,6 +152,11 @@ class Reader:
             whole = _lines(text)
             yield from self.end(key, True, output=whole if whole != started[0].text else "")
 
+    @property
+    def busy(self) -> bool:
+        """Something it started has not ended yet."""
+        return bool(self._open)
+
     def running(self, key: Any) -> Step | None:
         return self._open.get(key) if isinstance(key, str) else None
 

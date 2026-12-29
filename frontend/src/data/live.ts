@@ -243,7 +243,7 @@ export function liveSwarm(d: JobDetail): SwarmModel {
     if (a.shadow_micros > 0) facts.push(['At list prices', `${usd(a.shadow_micros)}, not charged`]);
     return {
       id, lane, status, spot, startSec: start, endSec: end,
-      role: a.role === 'route' ? 'Gives out the work' : a.role === 'plan' ? 'Planner' : a.parent_digest ? 'Improver' : 'Implementer',
+      role: a.role === 'route' ? 'Gives out the work' : a.role === 'plan' ? 'Planner' : a.role === 'reply' ? 'Answers another agent' : a.parent_digest ? 'Improver' : 'Implementer',
       shape: a.role !== 'work' ? 'triangle' : a.parent_digest ? 'diamond' : 'square',
       dashed: src?.kind === 'endpoint',
       machine: src?.name ?? null,
@@ -465,7 +465,7 @@ function messagesOf(d: JobDetail, sec: (iso: string) => number, agentId: Map<str
       if (p) {
         say(e.at, id, 'board', 'evidence', `Patch ${p}`);
         say(e.at, 'ctl', 'sandbox', 'test', `Check ${p} on a clean copy`);
-      } else say(e.at, id, 'board', 'evidence', a.role === 'route' ? 'Decided who does what' : a.role === 'plan' ? 'Its plan' : 'Notes, but no patch');
+      } else say(e.at, id, 'board', 'evidence', a.role === 'route' ? 'Decided who does what' : a.role === 'plan' ? 'Its plan' : a.role === 'reply' ? 'Its answer' : 'Notes, but no patch');
     } else if (e.topic === 'attempt.lost' && a && id) say(e.at, 'ctl', id, 'fence', endedText(a.lost_reason));
     else if (e.topic === 'job.state' && e.payload.to === 'grading') say(e.at, 'ctl', 'grader', 'merge', `${d.kind === 'open' ? 'Check' : 'Grade'} ${patchId.get(d.frozen_digest ?? '') ?? 'the finalist'} ${d.kind === 'open' ? 'once more, from scratch' : 'against the hidden tests'}`);
     else if (e.topic === 'job.closed') say(e.at, 'ctl', 'board', 'order', `Swarm closed: ${(outcome ?? 'done').toLowerCase()}`);

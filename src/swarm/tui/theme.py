@@ -63,7 +63,7 @@ Terminal > .chosen, #columns Terminal > .chosen {{ background: #45423a; color: #
 #tell > Static {{ width: 2; background: ansi_default; }}
 #canvas {{ height: 1fr; margin-top: 1; background: ansi_default; }}
 #about {{ height: 3; padding: 0 2; border-top: solid {LINE}; background: ansi_default; }}
-#talk {{ height: 8; padding: 0 2; border-top: solid {LINE}; background: ansi_default; }}
+#talk {{ height: 8; padding: 0 2; border-top: solid {LINE}; background: ansi_default; text-wrap: nowrap; text-overflow: ellipsis; }}
 Talk {{ background: ansi_default; }}
 Picker {{ align: center middle; background: ansi_default 0%; }}
 #picker {{ width: 92; max-width: 96%; height: auto; max-height: 90%; border: round {LINE}; padding: 1 2; background: ansi_default; }}

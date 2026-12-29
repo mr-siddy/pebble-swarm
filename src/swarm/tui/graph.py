@@ -1,8 +1,9 @@
-"""The graph in the terminal: a tree of boxes that grows from left to right.
+"""The graph in the terminal: boxes in four columns, from left to right.
 
-Pebble Swarm, its swarms, each a box that is also its orchestrator, their agents, the agents that went on from another
-one's changes, and what each agent did. Every level is a column, as wide as what is in it. A branch owns its rows, so no
-line ever crosses a box. There is no chance in it: the same swarms always give the same tree."""
+Pebble Swarm, its swarms, each a box that is also its orchestrator, their agents, and what each agent did. Every column is as
+wide as what is in it. A branch owns its rows, so no line of the tree ever crosses a box. Agents that have to do with each
+other are joined by links, which run in a lane of their own right of the agents, and what they said is in their boxes. There is
+no chance in it: the same swarms always give the same picture."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -23,6 +24,9 @@ ITEMS = 3               # files or commands in one box
 ROOT = "pebble-swarm"
 GUTTER, TRUNK, RULE = 6, 1, 3       # between two columns: its width, and where the branch and the dotted line are
 HEAD = 2                # rows of column titles
+AGENTS, NEAR = 2, 2     # the level of the agents, and how far from their boxes the first link runs
+SAID, SHINE = 2, 25     # messages in one box, the newest; frames that a new one shines
+SAYS = 36               # how much room a column wants if something was said in it; that of the agents gives little of it away
 WIDTHS = {"root": (16, 20), "swarm": (24, 40), "agent": (24, 40), "work": (24, 48)}     # the least and the most
 GROUPS = {"read": "look", "search": "look", "edit": "edit", "run": "run", "other": "run", "test": "test"}
 
@@ -33,6 +37,28 @@ class Row:
     parts: list[tuple[str, str | None, bool]]
     right: str = ""
     loose: bool = False             # changes all the time, so the column does not follow its length
+    of: str = ""                    # the message it shows
+
+
+@dataclass
+class Said:
+    """What an agent said to another one, or heard from it, as its box shows it."""
+    id: str
+    arrow: str
+    name: str                       # of the other one
+    colour: str
+    text: str
+
+
+@dataclass
+class Link:
+    """Two agents that have to do with each other. `into`: the ends where something arrives, and the colour of who sent it."""
+    a: str                          # the upper one
+    b: str
+    colour: str                     # of who began
+    into: dict[str, str]
+    track: int = 0                  # in the lane, the first one is next to the boxes
+    rows: tuple[int, int] = (1, 1)  # where it leaves the boxes, from their top
 
 
 @dataclass
@@ -49,7 +75,11 @@ class Node:
     asked: str = ""                 # what the person wrote, on up to three lines
     above: str = ""                 # words in the upper and the lower edge
     below: str = ""
+    said: list[Said] = field(default_factory=list)
+    links: list[Link] = field(default_factory=list)     # in the box of a swarm: between its agents
+    read: bool = False              # a swarm that was read in full
     busy: bool = False
+    faint: bool = False             # an earlier agent, here only for what it says
     kids: list["Node"] = field(default_factory=list)
     hidden: int = 0                 # what opening it would show
     # where it is, in rows from the top of the tree
@@ -60,6 +90,7 @@ class Node:
     at: float = 0.0                 # y, but moving there
     grown: float = 1.0
     lit: int = 0                    # something new came: it shines for some frames
+    fresh: dict[str, int] = field(default_factory=dict)         # the same for each of its messages
 
     @property
     def h(self) -> int:
@@ -101,53 +132,70 @@ def tree(world: dict, details: dict[str, dict], opened: dict[str, bool]) -> Node
                                      Row([(_s(total, "swarm") if total == len(swarms) else f"newest {len(swarms)} of {total}", MUTED, False)])],
                 busy=busy > 0)
     for s in swarms:
-        _swarm(root, s, world, feed.whole(s, details), opened)
-    last = 1 + max((n.level for n in root.all() if n.kind == "agent"), default=1)
+        _swarm(root, s, world, details, opened)
     for n in root.all():
-        if n.kind == "work":
-            n.level = last
+        n.level = n.parent.level + 1 if n.parent else 0
     return root
 
 
 def _add(parent: Node, n: Node) -> Node:
-    n.parent, n.level = parent, parent.level + 1
+    n.parent = parent
     parent.kids.append(n)
     return n
 
 
-def _swarm(root: Node, s: dict, world: dict, d: dict | None, opened: dict[str, bool]) -> None:
-    busy, (mark, colour, words) = s["state"] != "closed", feed.doing(s)
-    team, old = feed.focus(s)
+def _swarm(root: Node, s: dict, world: dict, details: dict[str, dict], opened: dict[str, bool]) -> None:
+    d, busy, (mark, colour, words) = feed.whole(s, details), s["state"] != "closed", feed.doing(s)
+    team, beside, old = feed.focus(s, details)
     boss = team.pop(0) if team and team[0]["role"] == "route" else None
     live = busy and d is not None
     about = Row([(feed.orchestrator(d) if live else words, colour, False)], feed.age(s, s.get("now") or world["now"]), loose=live)
     n = _add(root, Node(s["id"], "swarm", colour, [Row([(f"{mark} ", colour, True), (_one(feed.project(s)), None, True)]), about], swarm=s["id"],
-                        agent=boss["id"] if boss else "", busy=busy, above="orchestrator" if boss or busy else ""))
+                        agent=boss["id"] if boss else "", busy=busy, above="orchestrator" if boss or busy else "", read=d is not None))
     if not is_open(s, world, opened):
-        n.hidden = len(team)
+        n.hidden = len(team) + len(beside)
         return
     n.asked = _one(s["rounds"][-1]["text"]) if s.get("chat_id") else _one((d or {}).get("goal"))
     full = {a["id"]: a for a in feed.agents(d)} if d else {}
     if boss and boss["id"] in full and (used := _tokens(full[boss["id"]])):
         n.rows.append(used)
     n.below = _s(len(old), "earlier agent") if old else ""
-    boxes: dict[str, Node] = {}
-    for brief in team:
+    boxes, called = {}, {a["id"]: (_one(a["name"], 40), feed.tint(a["name"])) for a in s["agents"]}
+    for brief in [*team, *beside]:
         a = full.get(brief["id"])
-        box = _agent(s["id"], d, a, opened, brief["job_id"] == s["job_id"]) if d and a else _brief(s["id"], brief)
-        by = boxes.get(brief.get("built_on") or "")
-        if by:
-            name = _one(next(b["name"] for b in team if b["id"] == brief["built_on"]), 40)
-            box.above = f"{'checks' if d and a and feed.checks(d, a) else 'builds on'} {name}"
-        if len(parts := brief.get("joins") or []) > 1:
-            box.above = "joins " + ", ".join(_one(b["name"], 40) for b in s["agents"] if b["id"] in parts)
-        boxes[brief["id"]] = _add(by or n, box)
-    for box in boxes.values():      # its own work first, then who went on from it
-        box.kids.sort(key=lambda k: k.kind != "work")
+        box = boxes[brief["id"]] = _agent(s["id"], d, a, opened, brief["job_id"] == s["job_id"]) if d and a else _brief(s["id"], brief)
+        if brief in beside:
+            box.faint, box.below = True, "earlier agent"
+        else:
+            if (by := brief.get("built_on")) in called:
+                box.above = f"{'checks' if d and a and feed.checks(d, a) else 'builds on'} {called[by][0]}"
+            if len(parts := brief.get("joins") or []) > 1:
+                box.above = "joins " + ", ".join(called[b["id"]][0] for b in s["agents"] if b["id"] in parts)
+        _add(n, box)
+    said = feed.talk(s, details, d)
+    for i, box in [*boxes.items(), *([(boss["id"], n)] if boss else [])]:
+        for m in [m for m in said if i in (m["from"], m["to"])][-SAID:]:
+            name, tone = called.get(m["to"] if m["from"] == i else m["from"], ("Agent", MUTED))
+            box.said.append(Said(m["id"], "→" if m["from"] == i else "←", name, tone, "handed over: " * (m["kind"] == "handover") + _one(m["text"])))
+    n.links = _links(boxes, team, said, d, feed.since(s, details))
+
+
+def _links(boxes: dict[str, Node], team: list[dict], said: list[dict], d: dict | None, jobs: list[str]) -> list[Link]:
+    """Who has to do with whom in the newest round: whose changes or notes an agent got, and who said something to whom."""
+    pairs = [(by, a["id"]) for a in team for by in dict.fromkeys([a.get("built_on"), *(a.get("joins") or [])])]
+    pairs += [(by, m["to"]) for m in (d or {}).get("messages", []) if m["kind"] == "task" and m["id"].partition("/")[0] in jobs for by in m["of"]]
+    pairs += [(m["from"], m["to"]) for m in said]
+    out, order = {}, list(boxes)
+    for a, b in pairs:
+        if a in boxes and b in boxes and a != b:
+            up, down = sorted((a, b), key=order.index)
+            link = out.setdefault((up, down), Link(boxes[up].id, boxes[down].id, boxes[a].colour, {}))
+            link.into[boxes[b].id] = boxes[a].colour
+    return list(out.values())
 
 
 def _tokens(a: dict) -> Row | None:
-    v, running = a.get("vitals") or {}, a["state"] == "running"
+    v, running = a.get("vitals") or {}, feed.busy(a)
     if not (v.get("input") or v.get("output")):
         return None
     limit = v.get("compact_at") or v.get("window")
@@ -164,12 +212,12 @@ def _brief(swarm: str, a: dict) -> Node:
 
 def _agent(swarm: str, d: dict, a: dict, opened: dict[str, bool], now_in: bool) -> Node:
     """`now_in`: it is in the latest round."""
-    colour, running, steps = feed.tint(a.get("name")), a["state"] == "running", a.get("steps") or []
+    colour, running, steps = feed.tint(a.get("name")), feed.busy(a), a.get("steps") or []
     words, tone = feed.verdict(d, a)
     words = words.removeprefix("its ")
     taken = now_in and bool(a["patch_digest"]) and a["patch_digest"] == feed.result_digest(d)
     who = [feed.program(d, a), _one(a["source"], 60), "planning" if a["role"] == "plan" else ""]
-    now = Row([(_one(feed.step(steps[-1]).plain), MUTED, False)], loose=True) if running and steps else Row([(words, tone, False)])
+    now = Row([(_one(feed.step(steps[-1]).plain), MUTED, False)], loose=True) if a["state"] == "running" and a["role"] != "reply" and steps else Row([(words, tone, False)])
     n = Node(f"{swarm}/{a['id']}", "agent", colour,
              [Row([(f"{DOT} ", colour, True), (_one(a.get("name") or "Agent", 40), colour, True)], feed.lasted(d, a)),
               Row([(" · ".join(x for x in who if x), MUTED, False)]), now],
@@ -260,24 +308,66 @@ class Layout:
         self.nodes: dict[str, Node] = {}        # from top to bottom, each before its kids
         self.xs: list[int] = []                 # of each level, and how wide it is
         self.widths: list[int] = []
+        self.links: list[Link] = []
+        self.lane = 0                           # how wide the space for the links is, right of the agents
         self.w = self.h = 0
 
     def show(self, root: Node | None, room: int) -> None:
         """Take over a new tree. Boxes that were there move to their new place; new ones grow, the left ones first."""
         old, self.root = self.nodes, root
         self.nodes = {n.id: n for n in root.all()} if root else {}
+        self.links = []
         if not root:
             return
+        self._tracks([k for s in root.kids for k in s.links])
         self.measure(room)
+        self._ports()
         self._place(root, 0)
         first = min((n.level for n in self.nodes.values() if n.id not in old), default=0)
         for n in self.nodes.values():
-            if was := old.get(n.id):
+            was, home = old.get(n.id), old.get(n.swarm)
+            if home and home.read and home.kids:        # else its swarm was just opened or read, and its messages are not news
+                n.fresh = {m.id: was.fresh.get(m.id, 0) if was and any(m.id == x.id for x in was.said) else SHINE for m in n.said}
+            if was:
                 n.at, n.grown, n.lit = was.at, was.grown, was.lit
                 if n.kind == "work" and n.rows != was.rows:
                     n.lit = LIT
             else:
                 n.at, n.grown = n.y, -0.5 * (n.level - first)
+
+    def _tracks(self, links: list[Link]) -> None:
+        """Give each link a track in the lane, as few as there can be. Two may share one if one ends, at the latest, at the box
+        where the other begins: a box has its links upwards above those downwards."""
+        nth = {n.id: i for i, n in enumerate(n for n in self.nodes.values() if n.kind == "agent")}
+        self.links = sorted(links, key=lambda k: (nth[k.a], nth[k.b]))
+        tracks: list[list[Link]] = []
+        for k in self.links:
+            free = next((t for t in tracks if nth[t[-1].b] <= nth[k.a]), None)
+            free.append(k) if free is not None else tracks.append([k])
+        tracks.sort(key=lambda t: (sum(nth[k.b] - nth[k.a] for k in t) / len(t), nth[t[0].a], nth[t[0].b]))        # short ones next to the boxes
+        apart = 2 if len(tracks) < 6 else 1
+        for i, t in enumerate(tracks):
+            for k in t:
+                k.track = NEAR + i * apart
+        self.lane = NEAR + apart * (len(tracks) - 1) + 2 if tracks else 0
+
+    def _ports(self) -> None:
+        """Each link leaves a box in a row of its own: those that go up above those that go down, and so that they do not cross
+        each other. Never in the middle, where the line to its work is. If there are more links than rows, some share one."""
+        for n in self.nodes.values():
+            up = sorted((k for k in self.links if k.b == n.id), key=lambda k: k.track)
+            down = sorted((k for k in self.links if k.a == n.id), key=lambda k: -k.track)
+            rows = [r for r in range(1, n.h - 1) if r != n.h // 2]
+            most = len(up) if len(up) + len(down) <= len(rows) else min(max(len(rows) * len(up) // (len(up) + len(down)), bool(up)), len(rows) - bool(down))
+            above, below = rows[:most], rows[max(most, len(rows) - len(down)):]
+            for i, k in enumerate(up):
+                k.rows = k.rows[0], above[i * len(above) // len(up)]
+            for i, k in enumerate(down):
+                k.rows = below[i * len(below) // len(down)], k.rows[1]
+
+    def right(self, n: Node) -> int:
+        """Where the line to the kids of a box begins to branch, counted from the box."""
+        return self.lane if n.kind == "agent" else 0
 
     def measure(self, room: int) -> None:
         """Each column gets the width of what is in it; if all do not fit, every one gives a part of what it can."""
@@ -286,18 +376,25 @@ class Layout:
         for n in self.nodes.values():
             low, high = WIDTHS[n.kind]
             need = max([28 if r.loose else sum(cell_len(p[0]) for p in r.parts) + (cell_len(r.right) + 2 if r.right else 0) for r in n.rows]
-                       + [min(cell_len(n.asked), 34)] + [cell_len(t) + 2 for t in (n.above, n.below) if t]) + 4
-            least[n.level], want[n.level] = low, max(want[n.level], low, min(need + need % 2, high))
-        spare, over = sum(want) - sum(least), sum(want) + GUTTER * (levels - 1) + 2 - room
+                       + [SAYS if n.kind == "agent" else 28] * bool(n.said) + [min(cell_len(n.asked), 34)] + [cell_len(t) + 2 for t in (n.above, n.below) if t]) + 4
+            if n.said and n.kind == "agent":
+                low = SAYS - 4
+            least[n.level], want[n.level] = max(least[n.level], low), max(want[n.level], low, min(need + need % 2, high))
+        spare, over = sum(want) - sum(least), sum(want) + GUTTER * (levels - 1) + self.lane + 2 - room
         if over > 0 and spare:
             want = [w - min(w - low, -(-(w - low) * over // spare)) for w, low in zip(want, least)]
-        self.widths, self.xs = want, [1 + sum(want[:i]) + GUTTER * i for i in range(levels)]
-        self.w = self.xs[-1] + want[-1] + 1
+        self.widths, self.xs = want, [1 + sum(want[:i]) + GUTTER * i + self.lane * (i > AGENTS) for i in range(levels)]
+        self.w = self.xs[-1] + want[-1] + 1 + self.lane * (levels == AGENTS + 1)
         for n in self.nodes.values():
             n.lines = list(n.rows)
             if n.asked:
                 lines = wrap(n.asked, want[n.level] - 6, 3)
                 n.lines[1:1] = [Row([(f"{PROMPT} " if not i else "  ", MUTED, False), (t, None, False)]) for i, t in enumerate(lines)]
+            for m in n.said:
+                head = f"{m.arrow} {m.name} "
+                first, *more = wrap(f"{'x' * cell_len(head)} {m.text}", want[n.level] - 4, 2)
+                n.lines.append(Row([(head, m.colour, True), (first[cell_len(head):], None, False)], of=m.id))
+                n.lines += [Row([(f"  {t}", None, False)], of=m.id) for t in more]
 
     def _place(self, n: Node, top: int) -> None:
         n.top, at = top, top
@@ -336,6 +433,8 @@ class Layout:
                 n.grown, moving = min(1.0, n.grown + 0.25), True
             if n.lit:
                 n.lit, moving = n.lit - 1, True
+            if any(n.fresh.values()):
+                n.fresh, moving = {i: max(0, left - 1) for i, left in n.fresh.items()}, True
         return moving
 
     def settle(self) -> None:
@@ -374,10 +473,10 @@ JOINTS = {3: "│", 1: "│", 2: "│", 12: "─", 4: "─", 8: "─", 10: "╭"
 
 @dataclass
 class Flight:
-    """A message on its way along the lines."""
+    """A message on its way along the lines, or along the link of two agents."""
     way: list[str]                  # the boxes it passes, from the sender on
     colour: str
-    words: str                      # shown at the box it comes to
+    words: str                      # shown at the box it comes to, if they are not in it anyway
     wait: int = 0                   # frames until it leaves
     gone: float = 0.0               # cells
 
@@ -400,9 +499,12 @@ class Picture:
     # ---- messages
 
     def send(self, layout: Layout, a: str, b: str, colour: str, words: str, wait: int = 0) -> None:
-        """Let a message go from one box to another, over the boxes between them."""
+        """Let a message go from one box to another: along their link, else over the boxes between them."""
         nodes = layout.nodes
         if a not in nodes or b not in nodes or a == b:
+            return
+        if any({a, b} == {k.a, k.b} for k in layout.links):
+            self.flights.append(Flight([a, b], colour, words, wait))
             return
         up, down = [a], [b]
         while up[-1] not in down and (p := nodes[up[-1]].parent):
@@ -414,7 +516,9 @@ class Picture:
 
     def _fly(self, layout: Layout) -> None:
         for f in list(self.flights):
-            if any(i not in layout.nodes for i in f.way):
+            linked = next((k for k in layout.links if {k.a, k.b} == set(f.way)), None)
+            if any(i not in layout.nodes for i in f.way) or not linked and any(
+                    layout.nodes[a].parent is not layout.nodes[b] and layout.nodes[b].parent is not layout.nodes[a] for a, b in zip(f.way, f.way[1:])):
                 self.flights.remove(f)
                 continue
             if f.wait > 0 or any(layout.nodes[i].grown < 1 for i in f.way):
@@ -422,8 +526,8 @@ class Picture:
                 continue
             path: list[tuple[int, int]] = []
             for a, b in zip(f.way, f.way[1:]):
-                down = layout.nodes[b].parent is layout.nodes[a]
-                cells = self._way(a if down else b, b if down else a)
+                down = layout.nodes[b].parent is layout.nodes[a] if not linked else a == linked.a
+                cells = self.course(linked) if linked else self._way(layout, a if down else b, b if down else a)
                 path += cells if down else cells[::-1]
             at = int(f.gone)
             for i, (x, y) in enumerate(path[max(0, at - 4):at + 1]):
@@ -432,17 +536,26 @@ class Picture:
             f.gone += Flight.PACE
             if f.gone >= len(path):
                 self.flights.remove(f)
-                self.arrived[f.way[-1]] = (f.words, f.colour, Flight.REST)
+                if f.words:
+                    self.arrived[f.way[-1]] = (f.words, f.colour, Flight.REST)
 
     def _is(self, x: int, y: int, what: str) -> bool:
         return 0 <= x < self.w and 0 <= y < self.h and self.cells[y][x] != "" and self.cells[y][x] in what
 
-    def _way(self, parent: str, kid: str) -> list[tuple[int, int]]:
+    def course(self, k: Link) -> list[tuple[int, int]]:
+        """The cells of a link, from its upper box through its track to the lower one."""
+        (x, y, w, _), (_, by, _, _) = self.boxes[k.a], self.boxes[k.b]
+        start, top, end = x + w, y + k.rows[0], by + k.rows[1]
+        ahead = 1 if end >= top else -1
+        return [(start + i, top) for i in range(k.track)] + [(start + k.track, r) for r in range(top, end + ahead, ahead)] + [(start + i, end) for i in reversed(range(k.track))]
+
+    def _way(self, layout: Layout, parent: str, kid: str) -> list[tuple[int, int]]:
         """The cells of the line from a box to one that hangs on it."""
         (x, y, w, h), (kx, ky, _, kh) = self.boxes[parent], self.boxes[kid]
-        start, mid, to, trunk = x + w, y + h // 2, ky + kh // 2, x + w + TRUNK
+        start, mid, to = x + w, y + h // 2, ky + kh // 2
+        trunk = start + layout.right(layout.nodes[parent]) + TRUNK
         ahead = 1 if to >= mid else -1
-        return [(start + i, mid) for i in range(TRUNK)] + [(trunk, r) for r in range(mid, to + ahead, ahead)] + [(i, to) for i in range(trunk + 1, kx)]
+        return [(i, mid) for i in range(start, trunk)] + [(trunk, r) for r in range(mid, to + ahead, ahead)] + [(i, to) for i in range(trunk + 1, kx)]
 
     # ---- where to look
 
@@ -451,7 +564,7 @@ class Picture:
         n, room = layout.nodes[chosen], self.h - HEAD - 1
         last = max(k.level for k in n.kids) if n.kids else n.level
         first = n.parent.level if n.parent else n.level
-        spans = [(layout.xs[a] - 1, layout.xs[b] + layout.widths[b] + 1) for a, b in ((first, last), (n.level, last), (n.level, n.level))]
+        spans = [(layout.xs[a] - 1, layout.xs[b] + layout.widths[b] + 1 + layout.lane * (b == AGENTS)) for a, b in ((first, last), (n.level, last), (n.level, n.level))]
         self.to_x = self._within(self.to_x, spans, self.w)
         self.to_y = self._within(self.to_y, [(n.top, n.top + n.tall), (n.y - 1, n.y + n.h + 1)], room)
         self.hold(layout)
@@ -484,11 +597,11 @@ class Picture:
         self.y = self.to_y if abs(dy) < 1 else self.y + dy * 0.5
         return True
 
-    def at(self, x: int, y: int) -> str | None:
+    def at(self, x: int, y: int, layout: Layout) -> str | None:
         """The box under the mouse, or the one whose +3 it is."""
         if y < HEAD:
             return None
-        return next((i for i, (bx, by, w, h) in self.boxes.items() if bx <= x < bx + w + (5 if y == by + h // 2 else 0) and by <= y < by + h), None)
+        return next((i for i, (bx, by, w, h) in self.boxes.items() if bx <= x < bx + w + (5 + layout.right(layout.nodes[i]) if y == by + h // 2 else 0) and by <= y < by + h), None)
 
     # ---- the drawing
 
@@ -523,7 +636,8 @@ class Picture:
                 way.add(at.id)
                 at = at.parent
             for n in layout.nodes.values():
-                self._branch(n, way, tick)
+                self._branch(layout, n, way, tick)
+            self._links(layout, chosen)
             for n in layout.nodes.values():
                 self._box(n, n.id == chosen, tick)
             self._fly(layout)
@@ -552,31 +666,59 @@ class Picture:
         return [*out, Segment(text, look)]
 
     def _rules(self, layout: Layout, ox: int) -> None:
-        for x, w in list(zip(layout.xs, layout.widths))[:-1]:
+        for level, (x, w) in enumerate(list(zip(layout.xs, layout.widths))[:-1]):
             for y in range(HEAD, self.h):
-                self.put(x + w + RULE - ox, y, "┊", _style(LINE))
+                self.put(x + w + RULE + layout.lane * (level == AGENTS) - ox, y, "┊", _style(LINE))
 
     def _titles(self, layout: Layout, ox: int) -> None:
         self.put(0, 1, "─" * self.w, _style(LINE), 0)
         for level, (x, w) in enumerate(zip(layout.xs, layout.widths)):
             here = [n for n in layout.nodes.values() if n.level == level]
             kind = here[0].kind if here else ""
-            name = {"root": "Start", "swarm": "Swarms", "work": "Work"}.get(kind, "Agents" if level == 2 else "Next agents")
+            name = {"root": "Start", "swarm": "Swarms", "agent": "Agents", "work": "Work"}.get(kind, "")
             self.put(x + 1 - ox, 0, clip(name, w - 5), _style(None, None, True), 0)
             if kind in ("swarm", "agent"):
                 self.put(x + 2 - ox + cell_len(clip(name, w - 5)), 0, str(len(here)), _style(MUTED), 0)
             if level < len(layout.xs) - 1:
-                self.put(x + w + RULE - ox, 1, "┬", _style(LINE), 0)
+                self.put(x + w + RULE + layout.lane * (level == AGENTS) - ox, 1, "┬", _style(LINE), 0)
         if round(self.x) > 0:
             self.put(0, 0, "‹", _style(AMBER, None, True), 0)
         if round(self.x) + self.w < layout.w:
             self.put(self.w - 1, 0, "›", _style(AMBER, None, True), 0)
 
-    def _branch(self, n: Node, way: set[str], tick: int) -> None:
+    def _links(self, layout: Layout, chosen: str | None) -> None:
+        """The links in their lane. What goes up or down there is never broken: a line that comes from the side goes on behind it.
+        Those of the chosen box are bright and come last."""
+        links = sorted((k for k in layout.links if layout.nodes[k.a].grown >= 1 and layout.nodes[k.b].grown >= 1), key=lambda k: chosen in (k.a, k.b))
+        ways, joints = [self.course(k) for k in links], {}
+        looks = [_style(_bright(k.colour), None, True) if chosen in (k.a, k.b) else _style(k.colour) for k in links]
+        for k, way in zip(links, ways):
+            up = way[k.track:-k.track]
+            rows = sorted((up[0][1], up[-1][1]))
+            for c in up:
+                joints[c] = joints.get(c, 0) | (c[1] > rows[0]) | 2 * (c[1] < rows[1]) | 4 * (c[1] in rows)
+        for k, way in zip(links, ways):         # one that leaves a box in the same row as another one goes on from its corner
+            for c in way[:k.track] + way[-k.track:]:
+                if joints.get(c, 3) != 3:
+                    joints[c] |= 12
+        for k, way, look in zip(links, ways, looks):
+            for x, y in way[:k.track] + way[-k.track:]:
+                self.put(x, y, "─", look)
+        for k, way, look in zip(links, ways, looks):
+            for x, y in way[k.track:-k.track]:
+                self.put(x, y, JOINTS[joints[x, y]], look)
+        for k, way in zip(links, ways):
+            for end, (x, y) in ((k.a, way[0]), (k.b, way[-1])):
+                if end in k.into:
+                    self.put(x, y, "◀", _style(k.into[end], None, True))
+
+    def _branch(self, layout: Layout, n: Node, way: set[str], tick: int) -> None:
         x, y, w, h = self.boxes[n.id]
-        start, mid, trunk = x + w, y + h // 2, x + w + TRUNK
+        start, mid = x + w, y + h // 2
+        over = layout.right(n) + TRUNK          # through the lane of the links
+        trunk = start + over
         if n.hidden and not n.kids and n.grown >= 1:
-            self.put(start, mid, f"─ +{min(n.hidden, 99)}", _style(n.colour, None, True))
+            self.put(start, mid, f"{'─' * over} +{min(n.hidden, 99)}", _style(n.colour, None, True))
         kids = [k for k in n.kids if k.grown > 0]
         if not kids:
             return
@@ -588,14 +730,14 @@ class Picture:
             for row in range(min(mid, to), max(mid, to) + 1):
                 joints[row] = joints.get(row, 0) | (1 if row > min(mid, to) else 0) | (2 if row < max(mid, to) else 0)
         plain = _style(n.colour if n.kind == "agent" else LINE)      # an agent and its work have one colour
-        self.put(start, mid, "─" * TRUNK, plain)
+        self.put(start, mid, "─" * over, plain)
         for row, how in joints.items():
             self.put(trunk, row, JOINTS[how], plain)
         # each branch in its colour; one that works runs, and the way to the chosen box is bright and comes last
         for k in sorted(kids, key=lambda k: (k.id in way, k.busy)):
             kx, ky, _, kh = self.boxes[k.id]
             to, ahead = ky + kh // 2, 1 if ky + kh // 2 >= mid else -1
-            path = [(start + i, mid) for i in range(TRUNK)] + [(trunk, r) for r in range(mid, to + ahead, ahead)] \
+            path = [(i, mid) for i in range(start, trunk)] + [(trunk, r) for r in range(mid, to + ahead, ahead)] \
                 + [(i, to) for i in range(trunk + 1, trunk + 1 + int((kx - trunk - 1) * min(1.0, k.grown * 2)))]
             for i, (px, py) in enumerate(path):
                 shared = i < len(path) - (kx - trunk - 1)
@@ -608,7 +750,7 @@ class Picture:
                 elif shared:
                     continue
                 else:
-                    look = _style(k.colour)
+                    look = _style(LINE if k.faint else k.colour)
                 self.put(px, py, JOINTS[joints[py]] if px == trunk else "─", look)
 
     def _box(self, n: Node, mine: bool, tick: int) -> None:
@@ -616,7 +758,7 @@ class Picture:
         w = min(w, int(w * (n.grown * 2 - 1)))      # it unfolds to the right, after its line has come
         if w < 2 or y >= self.h or y + h <= HEAD:
             return
-        edge = _style(_bright(n.colour) if mine or n.lit else n.colour, None, mine or n.lit > 0)
+        edge = _style(_bright(n.colour) if mine or n.lit else LINE if n.faint else n.colour, None, mine or n.lit > 0)
         bg = CHOSEN if mine else None
         tl, line, tr, side, bl, br, out, into = THICK if mine else THIN
         self.put(x, y, tl + line * (w - 2) + tr, edge)
@@ -629,17 +771,19 @@ class Picture:
             if w > 2:
                 self.put(x + 1, row, " " * (w - 2), _style(None, bg))
             if n.grown >= 1:
+                if n.fresh.get(r.of):
+                    r = Row([(t, _bright(c or n.colour), True) for t, c, _ in r.parts])
+                elif n.faint:
+                    r = Row([(t, MUTED if c is None or i and not r.of else c, False) for t, c, _ in r.parts], r.right)
                 self._line(x + 2, row, w - 4, r, bg, SPINNER[tick % len(SPINNER)] if n.busy and not i and n.kind in ("swarm", "agent") else "")
         if n.grown >= 1:
             if n.above:
                 self.put(x + 2, y, f" {clip(n.above, w - 6)} ", _style(None if n.kind == "work" else n.colour, None, n.kind == "work"))
-            if n.hidden and n.kids:         # its line is taken by who went on from it
-                self.put(x + 2, y + h - 1, f" +{n.hidden} ", _style(n.colour, None, True))
             if n.id in self.arrived:
                 words, colour, _ = self.arrived[n.id]
                 self.put(x + 2, y + h - 1, f" {clip('◆ ' + words, w - 6)} ", _style(_bright(colour), None, True))
             elif n.below:
-                result = n.kind == "agent"
+                result = n.kind == "agent" and not n.faint
                 words = f" {clip(('✓ ' if result else '') + n.below, w - 6)} "
                 self.put(x + w - 2 - cell_len(words), y + h - 1, words, _style(TEAL if result else MUTED, None, result))
 

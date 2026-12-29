@@ -46,7 +46,8 @@ Transitions, first applicable wins (job state -> what `step` does):
               Freeze(d)                          -> grading + grade task for d, and the job's other
                                                     running sessions fenced ("superseded"), in one
                                                     transaction; then their containers removed
-              WorkOrder                          -> explore task + dispatch (one transaction),
+              WorkOrder (also a short one that wakes an agent to answer another, role reply)
+                                                 -> explore task + dispatch (one transaction),
                                                     start the session thread (if sources.choose
                                                     finds a source and the computer has room for
                                                     another agent, swarm.capacity: else nothing,
@@ -90,7 +91,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from swarm import (agents, attached, bill, capacity, chats, crew, faults, gate, jobs, leases, ledger, metering, orchestrator, receipts, scheduler,
-                   session, settlement, sources, store, strategies, strategy, team)
+                   session, settlement, sources, store, strategies, strategy, talk, team)
 from swarm import grader as grader_mod
 from swarm.agents import AGENT_IMAGE
 from swarm.config import instance_id
@@ -470,9 +471,12 @@ class Runner:
                 break
             member = team.get(self.conn, decision.agent) if decision.agent else None
             busy = member is not None and any(r.member and r.member.id == member.id and not r.future.done() for r in self._sessions.values())
-            source = None if busy else self._source_for(job, view, decision, member, now)      # busy: its last turn is still being put away
+            source = None if busy else self._source_for(job, view, decision, member if decision.nth is None else None, now)      # busy: its last turn is still being put away
             if source is not None:
                 break
+            if decision.role == "reply":
+                view = replace(view, held=view.held | {decision.agent})         # no work waits for this
+                continue
             place = (decision.wave, decision.lane)
             if place in view.waiting:
                 return False
@@ -501,6 +505,8 @@ class Runner:
     def _source_for(self, job: dict, view, order: WorkOrder, member: team.Member | None, now: datetime) -> sources.JobSource | None:
         available = sources.job_sources(job)
         blocked, running = sources.blocked_names(self.conn, available, now), self._sessions_by_source()
+        if order.role == "reply":       # only with the login its conversation is with: with another one it would remember nothing
+            return next((s for s in available if s.name == member.source and s.name not in blocked and not sources.busy(s, running)), None)
         role = "work" if order.role == "route" else order.role
         chat_id = self._chat(job["id"]) if view.swarm is not None else None
         at = {s.name: crew.kind_of(s) for s in available}
@@ -518,7 +524,11 @@ class Runner:
 
     def _own_pick(self, chat_id: UUID, member: team.Member | None, order: WorkOrder) -> crew.Want:
         """What the person chose for this very agent."""
-        return crew.want(team.picks(self.conn, chat_id).get(crew.ORCHESTRATOR)) if order.role == "route" else member.pick if member else crew.Want()
+        return crew.want(team.picks(self.conn, chat_id).get(crew.ORCHESTRATOR)) if self._boss(member, order) else member.pick if member else crew.Want()
+
+    @staticmethod
+    def _boss(member: team.Member | None, order: WorkOrder) -> bool:
+        return order.role == "route" or member is not None and member.kind == team.ORCHESTRATOR
 
     def _chat(self, job_id: UUID) -> UUID | None:
         r = self.conn.execute("SELECT chat_id FROM chat_messages WHERE job_id = %s", (job_id,)).fetchone()
@@ -675,22 +685,27 @@ class Runner:
             with self.conn.transaction():
                 if chat_id is not None:
                     if member is None:
-                        member = team.add(self.conn, chat_id, team.ORCHESTRATOR if order.role == "route" else team.WORKER, source.name, source.agent)
+                        member = team.add(self.conn, chat_id, team.ORCHESTRATOR if order.role == "route" else team.WORKER, source.name, source.agent, order.nth)
                     elif (member.source, member.cli) != (source.name, source.agent):
                         member = team.move(self.conn, member.id, source.name, source.agent)
                     given = order.want.over(member.given)
                     if given != member.given and (given.model or given.effort):
                         team.give(self.conn, member.id, given)
-                    use = crew.use(source, self._own_pick(chat_id, member, order), team.picks(self.conn, chat_id) if order.role != "route" else {},
+                    use = crew.use(source, self._own_pick(chat_id, member, order), team.picks(self.conn, chat_id) if not self._boss(member, order) else {},
                                    given)
                 task_id = jobs.add_task(self.conn, job_id, "explore", parent_digest=order.parent_digest, role=order.role, lane=order.lane,
                                         wave=order.wave, source=source.name, agent_id=member.id if member else None)
                 self.conn.execute("UPDATE tasks SET told = %s WHERE id = %s",
                                   (Jsonb({"brief": order.brief, "notes_from": [str(i) for i in order.notes_from],
                                           **({"task": order.task} if order.task else {}),
+                                          **({"handed": [{"agent": str(i), "about": about} for i, about in order.handed]} if order.handed else {}),
+                                          **({"why": order.why} if order.why else {}),
                                           **({"model": use.model, "effort": use.effort, "by": use.by} if chat_id is not None else {}),
-                                          **({"joins": list(order.join)} if order.join else {})}), task_id))
+                                          **({"joins": list(order.join)} if order.join else {}),
+                                          **({"answers": str(order.answers)} if order.answers else {})}), task_id))
                 d = scheduler.dispatch(self.conn, task_id, source.supplier, order.hold_micros, now)
+                if order.answers:
+                    talk.woken(self.conn, order.answers, d.attempt_id, now)
         except scheduler.DispatchRefused as e:
             log.warning("job %s: explore dispatch refused (%s)", job_id, e.reason)
             if view.running_attempts:
@@ -729,7 +744,7 @@ class Runner:
                 session_timeout_s=timeout_s,
                 idle_timeout_s=int(settings.get("idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)),
                 login_volume=sources.login_volume(self.instance, source.supplier) if login else None,
-                size=size, usage=usage, stop=stop, talk=self._conversation(member, job_id, d.attempt_id, resumed) if member else None)
+                size=size, usage=usage, stop=stop, talk=self._conversation(member, job_id, d.attempt_id, resumed, order) if member else None)
         except Exception as e:  # noqa: BLE001 - a session that cannot start is a lost session
             log.exception("job %s: cannot start session", job_id)
             self._fail_attempt(self.conn, d.attempt_id, "session_error", e)
@@ -743,18 +758,25 @@ class Runner:
         faults.point("container_start")
         return True
 
-    def _conversation(self, member: team.Member, job_id: UUID, attempt_id: UUID, resumed: bool) -> session.Conversation:
+    def _conversation(self, member: team.Member, job_id: UUID, attempt_id: UUID, resumed: bool, order: WorkOrder) -> session.Conversation:
+        names = [n for n in order.names if n != member.name]
+
+        def told(conn: psycopg.Connection, message: str) -> None:       # a person's or an agent's: each knows its own
+            team.told(conn, attempt_id, message, self.clock())
+            talk.told(conn, attempt_id, message, self.clock())
         return session.Conversation(
             team.file(self.config.home, member), resumed, dict(member.spent) if resumed else {},
-            mail=lambda conn: team.mail(conn, attempt_id), told=lambda conn, message: team.told(conn, attempt_id, message, self.clock()),
-            files=attached.of_turn(self.conn, self.objects, member.chat_id, job_id), load=lambda m: attached.load(self.objects, [m]))
+            mail=lambda conn: team.mail(conn, attempt_id), told=told,
+            files=attached.of_turn(self.conn, self.objects, member.chat_id, job_id), load=lambda m: attached.load(self.objects, [m]),
+            say=talk.settings(names, session.OUTBOX, order.asker) if names or order.answers else None,
+            sent=lambda conn, raw: talk.send(conn, attempt_id, raw, self.clock()), heard=lambda conn: talk.mail(conn, attempt_id))
 
     def _joined(self, job_id: UUID, task: Task, order: WorkOrder) -> WorkOrder:
         """Put several results together, as one patch that a session can start from."""
         patch, conflicts = chats.merged_patch(grader_mod.repo_path(task), task.base_commit, [self.objects.get(d) for d in order.join])
         digest = self.objects.put(patch)
         store.put_artifact(self.conn, job_id, digest, "patch", list(order.join), None)
-        return replace(order, parent_digest=digest, prompt=orchestrator.with_conflicts(order.prompt, conflicts))
+        return replace(order, parent_digest=digest, prompt=orchestrator.with_conflicts(order.prompt, conflicts), again=orchestrator.with_conflicts(order.again, conflicts))
 
     def _session_thread(self, r: _Running, spec: SessionSpec) -> bool:
         """Run the session, then record its outcome on this thread's own connection.
@@ -780,7 +802,8 @@ class Runner:
         now = self.clock()
         if r.member is not None:         # what was said is kept also if the rest does not count
             self._keep_conversation(conn, r, res)
-        # a planner's code changes are never a candidate: only its plan (HANDOFF.md) is kept; the orchestrator only reads
+        # a planner's code changes are never a candidate: only its plan (HANDOFF.md) is kept; the orchestrator
+        # and one that answers another only read
         keep = r.role == "work" and bool(res.patch.strip())
         patch_digest = self.objects.put(res.patch) if keep else None
         handoff_digest = self.objects.put(res.handoff.encode()) if res.handoff and (r.handoff or r.role == "plan") else None
@@ -820,7 +843,8 @@ class Runner:
                     conn.execute("UPDATE attempts SET result = %s WHERE id = %s", (Jsonb(result), r.attempt_id))
                 self._release_if_settled(conn, r.job_id, r.attempt_id, now)
                 return False
-        if r.resumed and not res.cli.ok and not res.cli.usage_by_model and res.ended_by == "completed" and patch_digest is None:
+        # not for one that was only asked something: a question must not cost an agent what it remembers
+        if r.resumed and r.role != "reply" and not res.cli.ok and not res.cli.usage_by_model and res.ended_by == "completed" and patch_digest is None:
             log.warning("session %s could not go on with its conversation: %s", r.attempt_id, res.cli.summary[:200])
             with conn.transaction():        # the next try starts a new one
                 conn.execute("UPDATE agents SET session = '', spent = '{}' WHERE id = %s", (r.member.id,))
@@ -830,8 +854,11 @@ class Runner:
             return False
         if res.cli.ok:
             sources.allow_model(conn, r.source, r.use.model)
-        accepted = store.finish_session(conn, r.attempt_id, r.epoch, r.parent_digest, patch_digest,
-                                        handoff_digest, result, now)
+        with conn.transaction():
+            accepted = store.finish_session(conn, r.attempt_id, r.epoch, r.parent_digest, patch_digest,
+                                            handoff_digest, result, now)
+            if accepted and r.role == "reply" and res.cli.ok:
+                talk.answer(conn, r.attempt_id, orchestrator.without_plan(res.cli.summary), now)
         if not accepted:
             log.info("job %s: session %s output is an orphan", r.job_id, r.attempt_id)
         self._release_if_settled(conn, r.job_id, r.attempt_id, now)
@@ -1084,6 +1111,7 @@ class Runner:
         for a in store.running_attempts(self.conn, job_id):
             changed |= leases.fence(self.conn, a["id"], "settle")
             self._let_go(a["id"], a["kind"])
+        talk.close(self.conn, job_id)
         now = self.clock()
         if not settlement.reconcile(self.conn, job_id, now, self.config.stale_after_s).done:
             return changed

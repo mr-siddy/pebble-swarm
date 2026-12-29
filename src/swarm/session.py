@@ -27,7 +27,9 @@ Stopping kills every uid-1000 process; then the workspace is collected.
 
 A conversation that lasts (`spec.talk`): what the CLI kept of it before is put into /work/session, and what is there
 at the end is saved on the host, also when the agent was stopped. Meanwhile messages from `talk.mail` go into an inbox that
-only root can write to; `swarm.talk_script` gives them to the CLI.
+only root can write to; `swarm.talk_script` gives them to the CLI. What another agent writes comes the same way, but waits until
+no command of this one runs, QUIET_S at most. What this one writes with `swarm-say` (`swarm.say_script`, under BIN) is a file in
+OUTBOX, a folder of the agent: root sends out only a few small plain files of it, and swarm.talk decides what they mean.
 
 Collection never trusts anything the agent controls: the repo's `.git` is ignored. Root compares the
 work tree with a list of the base commit's files that the agent cannot reach, and sends out only what is
@@ -43,6 +45,7 @@ Paths outside `allowed_paths` are collected too: the grader's gate rejects them 
 """
 from __future__ import annotations
 
+import base64
 import gzip
 import io
 import json
@@ -60,13 +63,13 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 from uuid import UUID
 
-from swarm import activity, attached, capacity, db, leases, vitals
+from swarm import activity, attached, capacity, db, leases, talk, vitals
 from swarm.agents import (AGENT_IMAGE, CODEX_HOME, INBOX, LOGIN_DIR, OUTPUT_PATHS, TALK_DIR, TALK_SCRIPT, AgentRun, CliResult,
                           parse_cli_output)
 from swarm.gate import _git, build_candidate, entries, write_blob
 from swarm.grader import repo_path
 from swarm.money import Usage
-from swarm.sandbox import RUNNER_UID, DockerSandbox, Mount, SandboxError, SandboxSpec
+from swarm.sandbox import RUNNER_UID, DockerSandbox, Mount, SandboxError, SandboxSpec, tar_bytes
 from swarm.tasks import CACHE_DIRS, Task
 
 log = logging.getLogger("swarm.session")
@@ -91,6 +94,34 @@ AGENT_SANDBOX = dict(pids_limit=1024, tmp_size="1g", home_size="1g", home_exec=T
 COLLECT = Path(__file__).with_name("collect_script.py").read_text()
 TALK = Path(__file__).with_name("talk_script.py").read_text()
 MAX_TALK_BYTES = 128 * 1024 * 1024    # of a conversation; a larger one is not kept
+OUTBOX = f"{WORK}/outbox"              # what the agent writes to others
+BIN = f"{WORK}/bin"
+PATHS = f"{BIN}:/usr/local/bin:/usr/bin:/bin"
+SAY = Path(__file__).with_name("say_script.py").read_text()
+QUIET_S = 60.0                        # how long the words of another agent wait for a command to end
+MAX_OUTBOX = 2 * talk.LIMIT           # files that are looked at in one session
+# argv: the folder, how many files, how large. No link is followed, and what is no plain file is not opened for long
+READ_OUTBOX = """
+import base64, json, os, stat, sys
+top = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+names, out = [], []
+with os.scandir(top) as found:
+    for nth, e in enumerate(found):
+        if nth >= 1000:
+            break
+        if e.name.endswith(".json"):
+            names.append(e.name)
+for name in sorted(names)[:int(sys.argv[2])]:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=top)
+    except OSError:
+        continue
+    s = os.fstat(fd)
+    if stat.S_ISREG(s.st_mode) and s.st_size <= int(sys.argv[3]):
+        out.append([name, base64.b64encode(os.read(fd, int(sys.argv[3]))).decode()])
+    os.close(fd)
+print(json.dumps(out))
+"""
 GIT_IDENTITY = ("swarm", "swarm@localhost")
 
 
@@ -110,6 +141,9 @@ class Conversation:
     told: Callable[[Any, str], None] = lambda conn, message: None
     files: dict[str, bytes] = field(default_factory=dict)       # what the person added to messages (swarm.attached)
     load: Callable[[dict], dict[str, bytes]] = lambda message: {}       # the same, of one from `mail`
+    say: dict | None = None         # it can write to other agents: what its command `swarm-say` has to know (talk.settings)
+    sent: Callable[[Any, bytes], bool] = lambda conn, raw: True      # a file it wrote; False: show it again later
+    heard: Callable[[Any], list[dict]] = lambda conn: []             # like `mail`, from other agents
 
 
 @dataclass(frozen=True)
@@ -218,6 +252,12 @@ def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: Ses
         sandbox.root(handle, ["mkdir", "-m", "755", INBOX])
         sandbox.put_files(handle, attached.FOLDER, spec.talk.files, 0)
         sandbox.root(handle, ["sh", "-c", 'cat > "$1" && chmod 644 "$1"', "sh", TALK_SCRIPT], stdin=TALK.encode())
+        if spec.talk.say:
+            sandbox.put_tree(handle, BIN, tar_bytes({"swarm-say": SAY.encode(), "swarm-say.json": json.dumps(spec.talk.say).encode()}, 0,
+                                                    frozenset({"swarm-say"})), 0)
+            sandbox.root(handle, ["install", "-d", "-o", str(RUNNER_UID), "-g", str(RUNNER_UID), "-m", "700", OUTBOX])
+            # Codex uses a login shell, and that sets PATH anew
+            sandbox.root(handle, ["sh", "-c", 'cat > "$1" && chmod 644 "$1"', "sh", f"{HOME}/.profile"], stdin=f"export PATH={PATHS}\n".encode())
     for path, target in spec.run.links.items():
         sandbox.root(handle, ["install", "-d", "-o", str(RUNNER_UID), "-g", str(RUNNER_UID), "-m", "700", os.path.dirname(path)])
         sandbox.root(handle, ["ln", "-s", target, path])
@@ -235,18 +275,20 @@ def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
                    clock: Callable[[], datetime], poll_s: float, image: str) -> tuple[str, int]:
     cmd = shlex.join(spec.run.argv) + " >" + shlex.quote(spec.run.output_path)
     ex = sandbox.spawn(handle, cmd, spec.session_timeout_s + RUNNER_GRACE_S, RESULT, workdir=REPO,
-                       env=spec.run.env)
+                       env=spec.run.env | ({"PATH": PATHS} if spec.talk and spec.talk.say else {}))
     seen = _last_progress(conn, spec.attempt_id)
     t0 = last_progress = next_check = time.monotonic()
     next_check += poll_s
     ended_by = None
     steps, post, next_look = _Follower(sandbox, handle, conn, spec, clock, image), _Post(sandbox, handle, conn, spec), t0
+    outbox = _Outbox(sandbox, handle, conn, spec)
     while not sandbox.finished(ex):
         now = time.monotonic()
         if now >= next_look:
             _note_memory(sandbox, handle, spec)
             steps.look()
-            post.deliver()
+            outbox.look()
+            post.deliver(steps.reader.busy)
             next_look = time.monotonic() + LOOK_S
         if spec.stop.is_set():
             ended_by = "stopped"
@@ -277,6 +319,7 @@ def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
     while not sandbox.finished(ex) and time.monotonic() < deadline:
         time.sleep(0.1)
     steps.finish()
+    outbox.look()
     result = sandbox.spawn_result(handle, RESULT)
     if result is None or result.unkillable:
         return "error", -1 if result is None else result.exit_code
@@ -303,11 +346,16 @@ class _Post:
     def __init__(self, sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec) -> None:
         self.sandbox, self.handle, self.conn, self.talk = sandbox, handle, conn, spec.talk
         self.sent: list[str] = []
+        self.since: dict[str, float] = {}
 
-    def deliver(self) -> None:
+    def deliver(self, busy: bool) -> None:
+        """`busy`: a command of the agent runs. Telling it something interrupts that, so words of other agents wait a while."""
         if self.talk is None:
             return
-        for m in self.talk.mail(self.conn):
+        said = self.talk.mail(self.conn)
+        now = time.monotonic()
+        said += [m for m in self.talk.heard(self.conn) if now - self.since.setdefault(m["id"], now) >= QUIET_S or not busy]
+        for m in said:
             if m["id"] in self.sent:
                 continue
             to = f"{INBOX}/{len(self.sent) + 1}"
@@ -322,6 +370,27 @@ class _Post:
                 log.warning("a message could not be delivered: %s", e)
                 return
             self.sent.append(m["id"])
+
+
+class _Outbox:
+    """Takes what the agent writes to others out of its container."""
+
+    def __init__(self, sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec) -> None:
+        self.sandbox, self.handle, self.conn, self.talk = sandbox, handle, conn, spec.talk
+        self.seen: set[str] = set()
+
+    def look(self) -> None:
+        if self.talk is None or self.talk.say is None or len(self.seen) >= MAX_OUTBOX:
+            return
+        try:
+            raw = self.sandbox.root(self.handle, ["timeout", "10", "sh", "-c", '[ -z "$(find "$1" -maxdepth 1 -name "*.json" -print -quit)" ] || '
+                                                  'exec python3 -I -c "$2" "$1" "$3" "$4"', "sh", OUTBOX, READ_OUTBOX, str(MAX_OUTBOX), str(talk.MAX_FILE)])
+        except SandboxError as e:
+            log.warning("%s: what it wrote to others could not be read: %s", self.handle, e)
+            return
+        for name, data in json.loads(raw or b"[]"):
+            if name not in self.seen and self.talk.sent(self.conn, base64.b64decode(data)):
+                self.seen.add(name)
 
 
 def _save(sandbox: DockerSandbox, handle: str, file: Path) -> bool:

@@ -1,7 +1,7 @@
 """How each agent is doing while it works: its tokens, how full its context is and when it compacts it, and the
 container it lives in. Read from what its CLI prints, and for Codex also from the record it keeps of its session.
 
-Like the steps (swarm.activity) this is the agent's own word: bounded, only shown, never used to decide anything.
+Like the steps (swarm.activity) this is the agent's own word: bounded, only shown, and decides nothing but who may get a next task (`full`).
 What was not reported is left out, never guessed.
 """
 from __future__ import annotations
@@ -171,6 +171,12 @@ class Vitals:
         self.window = _n(window) or self.window
         if self.window:
             self.compact_at = self.told_limit or self.window * 18 // 19
+
+
+def full(facts: dict[str, Any]) -> int | None:
+    """How full an agent's context is, in percent of the size at which its CLI sums it up; None if that was not reported."""
+    context, most = facts.get("context"), facts.get("compact_at") or facts.get("window")
+    return min(100, context * 100 // most) if context and most else None
 
 
 def store(conn: psycopg.Connection, attempt_id: UUID, facts: dict[str, Any], now: datetime) -> None:

@@ -32,7 +32,7 @@ export interface Attempt {
   id: string;
   kind: 'baseline' | 'explore' | 'grade';
   /** route: the orchestrator, which gives the work to the others. */
-  role: 'work' | 'plan' | 'route';
+  role: 'work' | 'plan' | 'route' | 'reply';
   lane: number;
   wave: number;
   source: string | null;

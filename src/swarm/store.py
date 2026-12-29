@@ -6,6 +6,7 @@ can group several of them atomically (e.g. set_state + open_grade_task at Freeze
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Protocol
 from uuid import UUID
@@ -13,9 +14,9 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import attached, chats, crew, jobs, leases, ledger, orchestrator, outbox, sources, team
+from swarm import attached, chats, crew, jobs, leases, ledger, names, orchestrator, outbox, sources, talk, team, vitals
 from swarm.tasks import Task
-from swarm.views import AgentView, BaselineRecord, JobView, RoundView, RunningSession, SessionRecord, SwarmView
+from swarm.views import AgentView, BaselineRecord, JobView, QuestionView, RoundView, RunningSession, SessionRecord, SwarmView
 
 # Job state machine below `closed`; closing is settlement.close's job (it sets the outcome).
 TRANSITIONS = {("open", "grading"), ("open", "settling"), ("grading", "settling")}
@@ -226,7 +227,7 @@ def build_view(conn: psycopg.Connection, job_id: UUID, task: Task, now: datetime
             (job_id, list(FINISHED_ATTEMPT_STATES)),
         ).fetchall())
         running = conn.execute(
-            "SELECT t.role, t.lane, t.wave, t.parent_digest, a.created_at, t.agent_id FROM attempts a JOIN tasks t ON t.id = a.task_id "
+            "SELECT t.role, t.lane, t.wave, t.parent_digest, a.created_at, t.agent_id, a.id FROM attempts a JOIN tasks t ON t.id = a.task_id "
             "WHERE a.job_id = %s AND t.kind = 'explore' AND a.state = 'running' ORDER BY a.created_at, a.id",
             (job_id,),
         ).fetchall()
@@ -247,15 +248,19 @@ def build_view(conn: psycopg.Connection, job_id: UUID, task: Task, now: datetime
             running_attempts=len(running),
             cancel_requested=job["cancel_requested_at"] is not None,
             strategy=job["strategy"],
-            running=tuple(RunningSession(r["role"], r["lane"], r["wave"], r["parent_digest"], r["created_at"], r["agent_id"]) for r in running),
-            swarm=swarm_view(conn, job_id, job, now),
+            running=tuple(RunningSession(r["role"], r["lane"], r["wave"], r["parent_digest"], r["created_at"], r["agent_id"], r["id"]) for r in running),
+            swarm=swarm_view(conn, job_id, job, now, objects),
+            asked=_asked(conn, job_id),
         )
 
 
 ROUNDS_KNOWN = 12
+TURNS_KNOWN, TASKS_KNOWN, FILES_KNOWN = 8, 3, 30       # of each agent
+REPAIRS = "repair it"            # how the brief of a turn begins that only repairs what the one before made
 
 
-def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, at: datetime | None = None) -> SwarmView | None:
+def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, at: datetime | None = None,
+               objects: Objects | None = None) -> SwarmView | None:
     """What a round's agents are told about the project's swarm; None for a job that is not a round."""
     now = conn.execute("SELECT m.*, c.fresh_from, c.picks FROM chat_messages m JOIN chats c ON c.id = m.chat_id WHERE m.job_id = %s", (job_id,)).fetchone()
     if now is None:
@@ -265,7 +270,9 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
     job = job or job_row(conn, job_id)
     mine_are = sources.job_sources(job)
     on = {s.name: crew.kind_of(s) for s in mine_are}
-    known = {m.id: AgentView(m.id, m.name, m.cli, bool(m.session), on.get(m.source, "")) for m in seen}
+    did = _did(conn, [m.id for m in seen if m.kind == team.WORKER], now["position"], objects)
+    known = {m.id: AgentView(m.id, m.name, m.cli, bool(m.session), on.get(m.source, ""), **did.get(m.id, {})) for m in seen}
+    known = {i: a if a.goes_on else replace(a, full=None) for i, a in known.items()}
     # those that came in this round are not there to choose from: the plan would mean somebody else once they are
     mine = {r["agent_id"] for r in conn.execute("SELECT agent_id FROM tasks WHERE job_id = %s AND agent_id IS NOT NULL", (job_id,)).fetchall()}
     old = {r["agent_id"] for r in conn.execute("SELECT DISTINCT agent_id FROM tasks WHERE agent_id = ANY(%s) AND job_id <> %s",
@@ -276,7 +283,7 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
             break
         work = conn.execute(
             "SELECT t.agent_id, a.result->>'summary' AS said, t.role FROM attempts a JOIN tasks t ON t.id = a.task_id "
-            "WHERE a.job_id = %s AND t.kind = 'explore' AND t.agent_id IS NOT NULL ORDER BY a.created_at, a.id", (r["job_id"],)).fetchall()
+            "WHERE a.job_id = %s AND t.kind = 'explore' AND t.role <> 'reply' AND t.agent_id IS NOT NULL ORDER BY a.created_at, a.id", (r["job_id"],)).fetchall()
         rounds.append(RoundView(r["text"], called.get(r["to_agent"], ""),
                                 tuple((called[w["agent_id"]], orchestrator.without_plan(w["said"] or "")) for w in work),
                                 _told(conn, r["job_id"], called), r["ended"]))
@@ -284,7 +291,39 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
     return SwarmView(attached.noted(now["text"], now["files"], now["position"]), known.get(now["to_agent"]), next((known[m.id] for m in seen if m.kind == team.ORCHESTRATOR), None),
                      tuple(known[m.id] for m in seen if m.kind == team.WORKER and m.id not in mine - old), tuple(rounds[-ROUNDS_KNOWN:]),
                      tuple(facts.get("changed", ())[:chats.CHANGED_SHOWN]), bool(facts.get("set_aside")), _told(conn, job_id, called),
-                     sources.kinds(conn, mine_are, job["rate_card_version"], at or datetime.now(timezone.utc)), now["picks"])
+                     sources.kinds(conn, mine_are, job["rate_card_version"], at or datetime.now(timezone.utc)), now["picks"],
+                     first_new=max((m.nth + 1 for m in members if m.kind == team.WORKER and m.id not in mine - old), default=0))
+
+
+def _did(conn: psycopg.Connection, agents: list[UUID], before: int, objects: Objects | None) -> dict[UUID, dict[str, Any]]:
+    """What each agent did in the rounds before this one: the fields of AgentView from `tasks` on."""
+    turns: dict[UUID, list[dict]] = {}
+    for r in conn.execute(
+            """
+            SELECT g.id, w.* FROM unnest(%(agents)s::uuid[]) AS g(id) CROSS JOIN LATERAL (
+                SELECT a.id AS attempt_id, a.created_at, t.told->>'brief' AS brief, a.result->>'handoff_digest' AS notes,
+                       COALESCE(t.told->>'task', CASE WHEN m.to_agent = g.id THEN m.text END, t.told->>'brief', '') AS task,
+                       left(a.result->>'summary', 4000) AS said, v.facts,
+                       CASE WHEN a.state = 'succeeded' AND a.output_digest IS DISTINCT FROM t.parent_digest THEN
+                           (SELECT jsonb_path_query_array(e.metrics, '$.gate.changes[0 to 29].path') FROM evidence e
+                            WHERE e.job_id = a.job_id AND e.artifact_digest = a.output_digest AND e.stage = 'screen'
+                            ORDER BY e.id DESC LIMIT 1) END AS files
+                FROM tasks t JOIN attempts a ON a.task_id = t.id JOIN chat_messages m ON m.job_id = a.job_id
+                LEFT JOIN vitals v ON v.attempt_id = a.id
+                WHERE t.agent_id = g.id AND t.role = 'work' AND m.position < %(before)s
+                ORDER BY a.created_at DESC, a.id DESC LIMIT %(n)s) w
+            ORDER BY w.created_at DESC, w.attempt_id DESC
+            """, {"agents": agents, "before": before, "n": TURNS_KNOWN}).fetchall():
+        turns.setdefault(r["id"], []).append(r)
+    out = {}
+    for i, mine in turns.items():        # the newest first
+        tasks = [t for t in mine if not (t["brief"] or "").startswith(REPAIRS)] or mine
+        briefs = list(dict.fromkeys(t["brief"] for t in tasks if t["brief"]))[:TASKS_KNOWN]
+        out[i] = {"tasks": tuple(reversed(briefs)), "task": tasks[0]["task"], "said": next((t["said"] for t in mine if (t["said"] or "").strip()), ""),
+                  "files": tuple(dict.fromkeys(f for t in mine for f in t["files"] or ()))[:FILES_KNOWN],
+                  "notes": _text(objects, next((t["notes"] for t in mine if t["notes"]), None)),
+                  "full": next((p for t in mine if (p := vitals.full(t["facts"] or {})) is not None), None)}
+    return out
 
 
 def _told(conn: psycopg.Connection, job_id: UUID, called: dict[UUID, str]) -> tuple[tuple[str, str], ...]:
@@ -293,6 +332,13 @@ def _told(conn: psycopg.Connection, job_id: UUID, called: dict[UUID, str]) -> tu
     return tuple((called.get(r["agent_id"], ""), attached.noted(r["text"], r["files"], r["position"])) for r in rows)
 
 
+def _asked(conn: psycopg.Connection, job_id: UUID) -> tuple[QuestionView, ...]:
+    out = []
+    for q in talk.waiting(conn, job_id):
+        m = team.get(conn, q["to_agent"])
+        out.append(QuestionView(q["id"], q["from_attempt"], names.called(q["from_kind"], q["from_nth"]),
+                                AgentView(m.id, m.name, m.cli, bool(m.session)), q["text"], q["tries"]))
+    return tuple(out)
 
 
 def _session(conn: psycopg.Connection, job_id: UUID, a: dict, objects: Objects | None) -> SessionRecord:

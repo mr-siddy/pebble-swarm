@@ -140,8 +140,9 @@ def test_an_answer_from_an_agent_is_one_and_a_crash_is_not():
 
 
 def test_a_second_agent_checks_if_the_orchestrator_wants_it():
-    d = decide(v(CHECKED, s(2, said="Made it.")))
-    assert (d.lane, d.parent_digest, d.other_than, d.agent) == (CHECK, "p2", "a", None) and "Made it." in d.prompt
+    d = decide(v(CHECKED, s(2, said="Made it.", agent=FLINT.id)))
+    assert (d.lane, d.parent_digest, d.other_than, d.agent) == (CHECK, "p2", "a", OPAL.id) and "Made it." in d.prompt
+    assert "Made it." in d.again and "Make a shop" in d.again and "remember" in d.again and len(d.again) < len(d.prompt)
     assert decide(v(CHECKED, s(2), s(3, wave=2, lane=CHECK))) == Freeze("p3")
     assert decide(v(CHECKED, s(2), s(3, None, patch=False, wave=2, lane=CHECK))) == Freeze("p2")       # nothing to change
     d = decide(v(CHECKED, s(2), s(3, RCOR, wave=2, lane=CHECK)))                                       # it broke it: it repairs it
@@ -159,7 +160,7 @@ def test_parts_are_done_at_the_same_time_and_put_together():
         orders.append(d)
         running.append(RunningSession("work", d.lane, d.wave))
     assert d == Wait() and [(o.lane, o.agent, o.task) for o in orders] == [(0, FLINT.id, "one"), (1, OPAL.id, "two"), (2, None, "three")]
-    assert sum(o.hold_micros for o in orders) <= 5 * USD and "- two" in orders[0].prompt and "- one" not in orders[0].prompt
+    assert sum(o.hold_micros for o in orders) <= 5 * USD and "- Opal: two" in orders[0].prompt and ": one\n" not in orders[0].prompt
     done = [s(2, lane=0, said="A"), s(3, RCOR, lane=1, said="B")]
     assert decide(v(THREE, *done, running=[RunningSession("work", 2, 1)])) == Wait()
     d = decide(v(THREE, *done, s(4, None, patch=False, lane=2, said="Nothing to do")))
@@ -215,8 +216,9 @@ def test_each_hears_what_it_missed_and_not_its_own_words():
     swarm = SwarmView("Third", None, BOSS, (FLINT, OPAL), rounds, ("a.py",), True)
     d = decide(v(route(work(("Flint", "x"))), swarm=swarm))
     assert "Second" in d.again and "Made b.py." in d.again and "Made a.py." not in d.again and "a.py" in d.again
+    swarm = replace(swarm, agents=(FLINT, replace(OPAL, said="Made b.py.")))
     d = decide(v(swarm=swarm))
-    assert "Made a.py." in d.again and "Flint does it." not in d.again and "The person to Opal: Second" in d.again
+    assert "Flint said at the end: Made a.py." in d.again and "Flint does it." not in d.again and "The person to Opal: Second" in d.again
     assert "The person to Flint, meanwhile: Use tabs" in d.again and "did not fit" in d.again
     assert "Flint does it." in d.prompt and "- Opal (codex): Made b.py." in d.prompt
     assert BaselineRecord(True, 1.0, 1).ok
@@ -286,3 +288,98 @@ def test_a_model_the_login_may_not_use_ends_the_round_unless_others_made_somethi
     assert decide(v(route(many(2)), no, s(3, lane=1), swarm=swarm_with())).lane == JOIN
     other = s(2, None, patch=False, lost=True, ended_by="model_unavailable")                  # the orchestrator's choice: with the usual one
     assert decide(v(route(many(1)), other, swarm=swarm_with())).lane == 0
+
+
+# ---- agents are used again ----
+
+RUBY = AgentView(uid(73), "Ruby", "claude", True, "claude")
+
+
+def checker(*agents, maker=FLINT.id, want=True, source="claude", more=(), **kw):
+    """Who checks what `maker` made on `source`."""
+    r = route(block(do="work", agents=[{"name": "Flint", "task": "x"}], check=want))
+    d = decide(v(r, s(2, agent=maker, source=source), *more, swarm=replace(swarm_with(), agents=tuple(agents)), **kw))
+    assert d.lane == CHECK
+    return d.agent
+
+
+def test_who_checks_is_there_already_and_never_its_maker():
+    flint, opal = replace(FLINT, on="claude"), replace(OPAL, on="codex")
+    assert checker(flint) is None
+    assert checker(flint, RUBY) == RUBY.id
+    assert checker(flint, RUBY, opal) == opal.id                                       # another kind is better, ...
+    assert checker(flint, RUBY, replace(opal, full=80)) == RUBY.id                       # ... if it has room
+    assert checker(flint, replace(RUBY, full=79), replace(RUBY, id=uid(74), name="Jade", full=5)) == uid(74)
+    assert checker(flint, replace(RUBY, goes_on=False)) is None and checker(flint, replace(RUBY, full=95)) is None
+    assert checker(flint, replace(RUBY, on="")) is None                                  # its login is not one of this round's
+    # one that is answering another agent comes last, and is waited for rather than that a new one comes
+    answers = [RunningSession("reply", agent=opal.id)]
+    assert checker(flint, RUBY, opal, running=answers) == RUBY.id
+    alone = replace(swarm_with(), agents=(flint, opal))
+    assert decide(v(CHECKED, s(2, agent=FLINT.id, source="claude"), swarm=alone, running=answers)) == Wait()
+    assert decide(v(CHECKED, s(2, agent=FLINT.id, source="claude"), swarm=alone)).agent == opal.id
+    # a repair is made, too
+    fixed = decide(v(CHECKED, s(2, RCOR, agent=FLINT.id), s(3, wave=2, agent=opal.id), swarm=replace(swarm_with(), agents=(flint, opal))))
+    assert (fixed.lane, fixed.agent) == (CHECK, None)
+
+
+def test_the_kind_that_is_asked_for_checks():
+    flint, opal = replace(FLINT, on="claude"), replace(OPAL, on="codex")
+    assert checker(flint, RUBY, opal, want={"on": "claude"}) == RUBY.id
+    assert checker(flint, RUBY, want={"on": "codex"}) is None
+
+
+def test_a_paid_agent_does_not_check_what_a_plan_made_unless_it_is_asked_for():
+    of = kinds([build(kind="subscription", agent="claude", model="claude-sonnet-5-5"), build(kind="api", agent="codex", model="gpt-6.2-sol", name="paid")])
+    paid = replace(OPAL, on="paid")
+    for want, who in ((True, None), ({"on": "paid"}, paid.id)):
+        d = decide(v(route(block(do="work", agents=[{"name": "Flint", "task": "x"}], check=want)), s(2, agent=FLINT.id, source="claude"),
+                     swarm=SwarmView("Make a shop", None, BOSS, (FLINT, paid), kinds=of)))
+        assert (d.lane, d.agent) == (CHECK, who)
+
+
+def test_the_checker_stays_the_same_after_a_loss():
+    flint, opal = replace(FLINT, on="claude"), replace(OPAL, on="codex")
+    lost = s(3, None, patch=False, lost=True, wave=2, lane=CHECK, agent=RUBY.id)
+    assert checker(flint, RUBY, opal, more=[lost]) == RUBY.id
+    assert checker(flint, opal, more=[replace(lost, agent=uid(90))]) == uid(90)             # one that was new
+    assert checker(flint, opal, waiting=frozenset({(2, CHECK)})) is None                  # its login is busy: a new one need not wait for it
+
+
+def test_who_puts_the_parts_together_made_none_of_them():
+    done = [s(2, lane=0, agent=FLINT.id), s(3, lane=1, agent=OPAL.id), s(4, lane=2, agent=uid(80))]
+    d = decide(v(THREE, *done))
+    assert (d.lane, d.agent) == (JOIN, None)
+    d = decide(v(THREE, *done, swarm=SwarmView("Make a shop", None, BOSS, (FLINT, OPAL, RUBY))))
+    assert (d.lane, d.agent) == (JOIN, RUBY.id) and "{conflicts}" in d.again and "remember" in d.again and "- Opal: two" in d.again
+    assert "Now there are Flint, Opal" in d.again and "Ruby" not in d.again.split("Now there are ")[1].split(".")[0]      # not itself
+    assert decide(v(THREE, *done, swarm=SwarmView("Make a shop", None, BOSS, (FLINT, OPAL, RUBY)), running=[RunningSession("reply", agent=RUBY.id)])) == Wait()
+    done[1] = s(3, None, patch=False, lane=1, agent=OPAL.id)                             # it only looked
+    assert decide(v(THREE, *done)).agent == OPAL.id
+
+
+def test_taking_over_from_others():
+    cobalt = replace(RUBY, name="Cobalt", tasks=("Old one", "Make the cart"), task="Make the cart, with cents", said="The cart is there.",
+                     files=("cart.py", "cents.py"), notes="Mind the rounding.", goes_on=False)
+    jade = replace(RUBY, id=uid(75), name="Jade", said="J" * 50_000, task="T" * 50_000, notes="N" * 50_000, tasks=("Jade's",))
+    swarm = SwarmView("Add tax", None, BOSS, (FLINT, OPAL, cobalt, jade))
+    said = block(do="work", agents=[{"name": "Flint", "from": ["cobalt", "Flint", "Nobody", 7, "Cobalt"], "task": "a"},
+                                    {"name": "new", "from": "Cobalt", "why": " nobody fits ", "task": "b"},
+                                    {"name": "Opal", "from": ["Jade", "Cobalt"], "why": "?", "task": "c"}, {"name": "new", "from": {}, "why": 3, "task": "d"}])
+    orders = [decide(v(route(said), swarm=swarm, running=[RunningSession("work", i, 1) for i in range(n)])) for n in range(4)]
+    assert [(o.handed, o.why) for o in orders] == [(((cobalt.id, "Make the cart"),), ""), (((cobalt.id, "Make the cart"),), "nobody fits"),
+                                                   (((jade.id, "Jade's"), (cobalt.id, "Make the cart")), ""), ((), "")]
+    for text in (orders[0].again, orders[0].prompt, orders[1].prompt):
+        assert all(w in text for w in ("Cobalt worked on this before", "Make the cart, with cents", "The cart is there.", "cart.py, cents.py", "Mind the rounding."))
+    assert len(orders[2].again) < 30_000 and "hands it over" not in orders[3].prompt
+
+
+def test_the_orchestrator_is_told_enough_to_choose_and_it_fits():
+    flint = replace(FLINT, tasks=("Make a.py", "Test it"), said="Tests pass.", files=("a.py", "b.py"), full=41)
+    p = decide(v(swarm=SwarmView("x", None, BOSS, (flint, OPAL)))).prompt
+    assert "- Flint (claude, memory 41% full): Tests pass.\n  Its last tasks: Make a.py; Test it\n  Files it changed: a.py, b.py\n" in p
+    assert "- Opal (codex): has not finished anything yet" in p
+    assert "An agent that is there comes first" in p and '"why"' in p and '"from"' in p
+    crowd = tuple(replace(flint, id=uid(100 + i), name=f"N{i}", tasks=("t" * 200,) * 3, said="s" * 4_000, files=tuple(f"{'d' * 80}/{j}.py" for j in range(30))) for i in range(40))
+    p = decide(v(swarm=SwarmView("x", None, BOSS, crowd))).prompt
+    assert len(p) < 45_000 and all(f"- N{i} (" in p for i in range(10, 40)) and "29 more" in p
