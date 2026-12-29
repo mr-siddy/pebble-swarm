@@ -103,13 +103,13 @@ Tab goes from one to the next. The pictures show the real app with an example pr
   <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-chat.webp" alt="The Chat view. A finished message with the files it changed, and a second one on which Flint, a Claude Code agent, and Opal, a Codex agent, work at the same time" width="100%">
 </p>
 
-**Agents**: your projects, the agents of one, and the terminal of the chosen one, live: its task, the commands it runs and what they print. Also its tokens, how full its context is and when it is compacted, its model, and its container. Enter opens an agent, with a line to write to it.
+**Agents**: your projects, the agents of one, and the terminal of the chosen one, live: its task, the commands it runs and what they print. Also its tokens, how full its context is and when it is compacted, its model, and its container. Enter opens an agent, with a line to write to it. You see the agents that work now or worked last; all earlier ones are in one line at the bottom, which `e` opens.
 
 <p align="center">
   <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-agents.webp" alt="The Agents view in three columns: the project, its three agents with model, tokens, context and memory, and the terminal of Flint, which is running the tests" width="100%">
 </p>
 
-**Graph**: everything as a tree that grows from left to right: your projects, each with its orchestrator, their agents, the agents that went on from another one's changes, and what each one did. While a swarm works you see its messages travel: what each agent was asked to do, what it handed in, and whether that passed.
+**Graph**: everything as a tree that grows from left to right: your projects, each with its orchestrator, their agents, the agents that went on from another one's changes, and what each one did. While a swarm works you see its messages travel: what each agent was asked to do, what it handed in, and whether that passed. Earlier agents are in the same line at the bottom.
 
 <p align="center">
   <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-graph.webp" alt="The Graph view: a tree from the project and its orchestrator to two agents and the files each one read, edited and tested, with the messages between them below" width="100%">
@@ -162,6 +162,7 @@ On an agent's own page only `/diff` and `/stop` work.
 | Agents | ↑ ↓ ← → | choose an agent; change the column |
 | | enter | open the agent, to write to it |
 | | m, g | choose its model; show the graph |
+| Agents, Graph | e | open the earlier agents, or close them |
 | An agent's page | ↑ ↓ ← → | scroll; go to the next agent |
 | | ctrl+d | show its changes |
 | Graph | arrows | go from box to box |

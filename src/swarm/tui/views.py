@@ -128,7 +128,7 @@ def _s(n: int, what: str) -> str:
 
 def swarm_row(s: dict, now: str, tick: int) -> Text:
     (mark, colour, words), working, age = feed.doing(s), s["state"] != "closed", feed.age(s, now)
-    team = _s(n, "agent") if (n := sum(a["role"] != "route" for a in s["agents"])) else "no agents yet"
+    team = _s(n, "agent") if (n := sum(a["role"] != "route" for a in feed.focus(s)[0])) else "no agents yet"
     return Text.assemble((SPINNER[tick % len(SPINNER)] if working else mark, colour), " ", (feed.project(s), "bold"), "\n",
                          (f"  {words}", colour), (f" · {team} · {age}", MUTED), no_wrap=True, overflow="ellipsis")
 
@@ -160,6 +160,18 @@ def agent_row(d: dict, a: dict, tick: int, full: bool = True) -> Text:
     return out
 
 
+def old_rows(d: dict | None, old: list[dict]) -> list[tuple[str, Text]]:
+    """The earlier agents, each in one line, under each other."""
+    full = {a["id"]: a for a in feed.agents(d)} if d else {}
+    parts = [agent_lines(d, full[a["id"]]) if d and a["id"] in full else
+             [Text(f"{DOT} {feed.clean(a['name'], 40)}", f"bold {feed.tint(a['name'])}"), Text(feed.clean(a["source"], 60), MUTED), Text()] for a in old]
+    wide = [max((p[i].cell_len for p in parts), default=0) for i in (0, 1)]
+    for p in parts:
+        for i in (0, 1):
+            p[i].pad_right(wide[i] - p[i].cell_len)
+    return [(a["id"], Text("   ", no_wrap=True, overflow="ellipsis").join(p)) for a, p in zip(old, parts)]
+
+
 # ---------------------------------------------------------------- the agent view
 
 
@@ -171,6 +183,10 @@ class Column(OptionList):
         self.ids: list[str] = []
         self.rows: list[Text] = []
         self.filling = False
+
+    def on_focus(self) -> None:
+        if self.chosen:             # another list may have had the choice
+            self.screen.moved(self, self.chosen)        # type: ignore[attr-defined]
 
     def watch_highlighted(self, highlighted: int | None) -> None:
         """A choice counts at once: a redraw may come before any message about it."""
@@ -199,8 +215,42 @@ class Column(OptionList):
         return self.ids[self.highlighted] if self.highlighted is not None and self.highlighted < len(self.ids) else None
 
 
+class Earlier(Vertical):
+    """The agents whose work is over, in one line at the bottom. `e` or a click opens it to a list."""
+
+    def __init__(self) -> None:
+        super().__init__(id="earlier")
+        self.open = False
+        self.ids: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="earlier-line", markup=False)
+        yield Column("old")
+
+    @property
+    def rows(self) -> Column:
+        return self.query_one(Column)
+
+    def show(self, s: dict | None, d: dict | None, chosen: str | None) -> None:
+        old = feed.focus(s)[1] if s else []
+        self.ids = [a["id"] for a in old]
+        self.open = self.open and bool(old)
+        self.display, self.rows.display = bool(old), self.open
+        line = Text(no_wrap=True, overflow="ellipsis")
+        line.append(f"{'▾' if self.open else '▸'} {_s(len(old), 'earlier agent')}", "bold").append(f"  e {'closes' if self.open else 'opens'} ", MUTED)
+        for a in [] if self.open else old:
+            line.append(f"  {DOT} ", feed.tint(a["name"])).append(feed.clean(a["name"], 40), MUTED)
+        self.query_one("#earlier-line", Static).update(line)
+        if self.open:
+            self.rows.fill(old_rows(d, old), chosen)
+
+    def on_click(self, event: events.Click) -> None:
+        if event.widget is not self.rows:
+            self.screen.action_earlier()            # type: ignore[attr-defined]
+
+
 class Agents(View):
-    BINDINGS = [Binding("left", "column(-1)", show=False), Binding("right", "column(1)", show=False),
+    BINDINGS = [Binding("e", "earlier", show=False), Binding("left", "column(-1)", show=False), Binding("right", "column(1)", show=False),
                 Binding("enter", "open", show=False), Binding("g", "graph", show=False), Binding("m", "model", show=False)]
 
     def compose(self) -> ComposeResult:
@@ -213,7 +263,8 @@ class Agents(View):
             with Vertical(id="three"):
                 yield Static(Text("Terminal", "bold"), id="terminal-title", markup=False)
                 yield Terminal(id="terminal")
-        yield Static("↑↓ choose · ←→ column · enter opens the agent, to write to it · m its model · g graph · tab next view · esc chat", classes="keys")
+        yield Earlier()
+        yield Static("↑↓ choose · ←→ column · enter opens the agent, to write to it · m its model · g graph · e earlier agents · tab next view · esc chat", classes="keys")
 
     def on_mount(self) -> None:
         super().on_mount()
@@ -226,6 +277,11 @@ class Agents(View):
     def swarm(self) -> dict | None:
         return next((s for s in self.app.world["swarms"] if s["id"] == self.app.project), None) if self.app.world else None
 
+    @staticmethod
+    def usual(now: list[dict]) -> str:
+        """Whom to look at first: who works, else the orchestrator."""
+        return next((a for a in reversed(now) if a["state"] == "running"), now[0])["id"]
+
     async def look(self) -> None:
         await self.app.load_world()
         swarms = self.app.world["swarms"]
@@ -233,8 +289,9 @@ class Agents(View):
             self.app.project = next((s for s in reversed(swarms) if s["state"] != "closed"), swarms[-1])["id"]
         if s := self.swarm():
             await self.app.load_swarm(s["id"])
-            if s["agents"] and self.app.agent not in [a["id"] for a in s["agents"]]:
-                self.app.agent = next((a for a in reversed(s["agents"]) if a["state"] == "running"), s["agents"][0])["id"]
+            now, old = feed.focus(s)
+            if s["agents"] and self.app.agent not in [a["id"] for a in now + (old if self.query_one(Earlier).open else [])]:
+                self.app.agent = self.usual(now)
             if s["agents"] and self.app.agent:
                 await self.app.load_agent(self.app.agent)
 
@@ -250,7 +307,9 @@ class Agents(View):
         self.column("swarms").fill([(s["id"], swarm_row(s, w["now"], self.app.tick)) for s in reversed(w["swarms"])], self.app.project)
         s = self.swarm()
         d = feed.whole(s, self.app.details) if s else None
-        team = feed.agents(d) if d else []
+        full = {a["id"]: a for a in feed.agents(d)} if d else {}
+        team = [full[a["id"]] for a in feed.focus(s)[0] if a["id"] in full] if s else []
+        self.query_one(Earlier).show(s, d, self.app.agent)
         rows = [(a["id"], agent_row(d or {}, a, self.app.tick)) for a in team]
         column = self.column("team")
         if sum(len(text.split("\n", allow_blank=True)) for _, text in rows) > column.size.height > 0:        # then only the chosen one in full
@@ -268,7 +327,7 @@ class Agents(View):
     def moved(self, column: Column, chosen: str) -> None:
         if column.id == "swarms" and chosen != self.app.project:
             self.app.project, self.app.agent = chosen, None
-        elif column.id == "team" and chosen != self.app.agent:
+        elif column.id in ("team", "old") and chosen != self.app.agent:
             self.app.agent = chosen
         else:
             return
@@ -295,9 +354,23 @@ class Agents(View):
             self.app.pick_model(s["chat_id"], a["id"])
 
     def action_column(self, by: int) -> None:
-        places: list[Widget] = [self.column("swarms"), self.column("team"), self.query_one(Terminal)]
+        places: list[Widget] = [self.column("swarms"), self.column("old" if self.column("old").has_focus else "team"), self.query_one(Terminal)]
         here = next((i for i, w in enumerate(places) if w.has_focus), 1)
         places[min(max(here + by, 0), 2)].focus()
+
+    def action_earlier(self) -> None:
+        """Open the earlier agents, at the last that worked; or go back to those of now."""
+        bar = self.query_one(Earlier)
+        if not bar.ids:
+            return self.query_one(Bar).hint("There are no earlier agents")
+        bar.open = not bar.open
+        self.app.agent = bar.ids[0] if bar.open else self.usual(feed.focus(s)[0]) if (s := self.swarm()) else None
+        self.draw()
+        self.column("old" if bar.open else "team").focus()
+        self.wake.set()
+
+    def action_back(self) -> None:
+        self.action_earlier() if self.query_one(Earlier).open else super().action_back()
 
     def action_graph(self) -> None:
         if self.app.project:
@@ -442,7 +515,7 @@ class Panel(View):
 
     def other(self, by: int) -> None:
         swarms = self.app.world["swarms"] if self.app.world else []
-        team = next((ids for s in swarms if self.agent in (ids := [a["id"] for a in s["agents"]])), [])
+        team = next((ids for s in swarms if self.agent in (ids := [a["id"] for part in feed.focus(s) for a in part])), [])
         if team and (nth := min(max(team.index(self.agent) + by, 0), len(team) - 1)) != team.index(self.agent):
             self.app.agent = team[nth]
             self.app.switch_screen(Panel(team[nth]))
@@ -576,12 +649,13 @@ class Graph(View):
     BINDINGS = [*(Binding(k, f"go({x},{y})", show=False) for k, x, y in (("left", -1, 0), ("right", 1, 0), ("up", 0, -1), ("down", 0, 1))),
                 Binding("enter", "enter", show=False), Binding("space", "fold", show=False),
                 Binding("plus,equals_sign", "deeper(1)", show=False), Binding("minus", "deeper(-1)", show=False),
-                Binding("a", "agents", show=False), Binding("m", "messages", show=False), Binding("r", "replay", show=False)]
+                Binding("e", "earlier", show=False), Binding("a", "agents", show=False), Binding("m", "messages", show=False), Binding("r", "replay", show=False)]
 
     def __init__(self, project: str | None = None) -> None:
         super().__init__()
         self.chosen: str | None = project
         self.layout_, self.picture = graph.Layout(), graph.Picture()
+        self.old: str | None = None                 # the chosen one of the earlier agents
         self.stale, self.free = True, False         # free: the person scrolled away from the chosen box
         self.seen: dict[str, set[str]] = {}         # the messages of each swarm that were on their way already
         self.now_shown: tuple[dict | None, dict[str, dict]] = None, {}
@@ -590,6 +664,7 @@ class Graph(View):
     def compose(self) -> ComposeResult:
         yield Bar("graph")
         yield Canvas()
+        yield Earlier()
         yield Static(id="talk", markup=False)
         yield Static(id="about", markup=False)
         yield Static(id="keys", classes="keys")
@@ -698,7 +773,9 @@ class Graph(View):
         s = next((s for s in world["swarms"] if n and s["id"] == n.swarm), None) if world else None
         d = feed.whole(s, details) if s else None
         a = next((a for a in feed.agents(d) if a["id"] == n.agent), None) if n and d else None
-        self.talk(s or (world["swarms"][-1] if world and world["swarms"] else None), details)
+        here = s or (world["swarms"][-1] if world and world["swarms"] else None)
+        self.query_one(Earlier).show(here, feed.whole(here, details) if here else None, self.old)
+        self.talk(here, details)
         if n and n.kind == "swarm" and d:
             line = Text(" ".join(feed.clean(d.get("goal"), 1_200).split()))
         elif n and n.kind == "swarm" and s:
@@ -712,9 +789,10 @@ class Graph(View):
             if last:
                 line = Text.assemble((feed.clean(a.get("name"), 40), "bold"), "  ", feed.step(last))
         self.query_one("#about", Static).update(line)
-        enter = "enter opens its terminal, to write to it · " if n and n.agent else ""
+        enter = "enter opens its terminal · " if n and n.agent else ""
+        old = "e earlier agents · " if self.query_one(Earlier).ids else ""
         again = "r replay · " if s and s["state"] == "closed" or self.again else ""
-        keys = Text(f"arrows move · space opens and closes · {enter}m messages · {again}+ − whole levels · ↑↓ tokens in, out · esc chat    ",
+        keys = Text(f"arrows move · space opens and closes · {enter}{old}m messages · {again}+ − whole levels · esc chat · ↑↓ tokens in, out",
                     MUTED, no_wrap=True, overflow="ellipsis")
         self.query_one("#keys", Static).update(keys)
 
@@ -786,6 +864,26 @@ class Graph(View):
             self.app.push_screen(Panel(n.agent, n.step))
         elif n.kind == "swarm":
             self.action_fold()
+
+    def moved(self, _: Column, chosen: str) -> None:
+        self.old = chosen
+
+    @on(OptionList.OptionSelected)
+    def entered(self) -> None:
+        if self.old:
+            self.app.agent = self.old
+            self.app.push_screen(Panel(self.old))
+
+    def action_earlier(self) -> None:
+        bar = self.query_one(Earlier)
+        if not bar.ids:
+            return self.query_one(Bar).hint("There are no earlier agents")
+        bar.open, self.old = not bar.open, None
+        self.say()
+        self.set_focus(bar.rows if bar.open else None)
+
+    def action_back(self) -> None:
+        self.action_earlier() if self.query_one(Earlier).open else super().action_back()
 
     def action_messages(self) -> None:
         swarms = self.app.world["swarms"] if self.app.world else []
