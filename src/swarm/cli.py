@@ -262,7 +262,7 @@ def connect(
     name: Optional[str] = typer.Option(None, "--name", help="Name of the source (default: from the target; "
                                                                 "for Ollama, from the model)."),
     parallel: Optional[int] = typer.Option(
-        None, "--parallel", help="Most sessions at once (default: Claude subscription 2, API 4, endpoint 1). "
+        None, "--parallel", help="Most sessions at once (default: no limit; Codex subscription and endpoint 1). "
                                        "A Codex subscription always runs 1."),
     base_url: Optional[str] = typer.Option(None, "--base-url", help="Endpoint URL up to /v1."),
     key_env: Optional[str] = typer.Option(
@@ -290,7 +290,7 @@ def connect(
              "context_window": context, "input_usd_per_mtok": input_price, "output_usd_per_mtok": output_price}
     body |= {k: v for k, v in given.items() if v is not None}
     s = _call("POST", "/sources", json={k: v for k, v in body.items() if v is not None}).json()
-    typer.echo(f"connected {s['name']}: {s['agent']} with model {s['model']}, up to {s['max_parallel']} at once")
+    typer.echo(f"connected {s['name']}: {s['agent']} with model {s['model']}, {_at_once(s)}")
     if s["kind"] == "subscription":
         typer.echo("note: these agents have internet access and can read this login; use it only with code you trust")
         typer.echo(f"to add another {s['agent']} login: `{_say()} connect {s['agent']} --name NAME`")
@@ -305,6 +305,10 @@ def _say() -> str:
     from swarm.config import command, load_settings
 
     return command(load_settings().home)
+
+
+def _at_once(s: dict) -> str:
+    return f"up to {s['max_parallel']} at once" if s["max_parallel"] else "any number at once"
 
 
 def _free_model_hint() -> str:
@@ -401,7 +405,7 @@ def list_sources(check: bool = typer.Option(False, "--check", help="Also ask eac
         if check and s["kind"] == "subscription" and not _call("POST", f"/sources/{s['name']}/check").json()["logged_in"]:
             state = f"not signed in; run `{_say()} connect {s['agent']} --name {s['name']}`"
         typer.echo(f"{s['name']:<16} {s['kind']:<12} {s['agent']:<6} {s['model']:<24} "
-                   f"up to {s['max_parallel']} at once   {state}")
+                   f"{_at_once(s)}   {state}")
 
 
 @app.command()

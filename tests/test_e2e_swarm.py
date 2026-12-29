@@ -304,3 +304,30 @@ def test_agents_see_the_images_and_files_of_a_message(swarmd, fake_stack, tmp_pa
 def http_files(s, d) -> list[str]:
     patch = s.http.get(f"/jobs/{d['job_id']}/patches/{d['frozen_digest']}").text
     return sorted(line.split(" b/")[1] for line in patch.splitlines() if line.startswith("diff --git"))
+
+
+@pytest.mark.parametrize("cli,first,then", [("claude", "claude-haiku-5-5", "claude-sonnet-5-5"), ("codex", "gpt-5.5", "gpt-6.2-sol")])
+def test_a_conversation_goes_on_with_another_model_and_effort(swarmd, fake_stack, tmp_path, cli, first, then):  # noqa: F811
+    folder = tmp_path / "shop"
+    folder.mkdir()
+    (folder / "README.md").write_text("# Shop\n")
+    s = Swarm(swarmd, fake_stack, folder, (cli, "main"))
+    s.routes("Make a shop", "Flint makes it.", do="work", agents=[{"name": "new", "on": "main", "model": first, "effort": "low", "task": "Make shop.py"}])
+    s.does(FIRST + "Make shop.py", "echo 'x = 1' > shop.py", says="Made shop.py.")
+    d = s.end(s.say("Make a shop")["job_id"])
+    [flint] = [a for a in team(d) if a["name"] == "Flint"]
+    assert (flint["told"]["model"], flint["told"]["effort"], flint["told"]["by"]) == (first, "low", "orchestrator")
+
+    def bodies(words):
+        return [b for q in fake_stack.requests() if words in q["body"] and "Make shop.py" in q["body"] and (b := json.loads(q["body"])).get("model", "").startswith(("claude", "gpt"))]
+    assert first in {b["model"] for b in bodies(FIRST.strip())}
+    r = s.http.post(f"/chats/{s.id}/model", json={"who": s.agents()["Flint"]["id"], "model": then, "effort": "high"})
+    assert r.status_code == 200, r.text
+    s.routes("Add tax", "Flint goes on.", **work(("Flint", "Add the tax")))
+    s.does(NEXT + "Add the tax", "echo 'tax = 2' >> shop.py", says="Added it.")
+    d = s.end(s.say("Add tax")["job_id"])
+    assert s.file(d, "shop.py") == "x = 1\ntax = 2\n"
+    went_on = [b for b in bodies(NEXT.strip()) if b["model"] == then]
+    assert went_on and "Made shop.py." in json.dumps(went_on[0])                       # the same conversation, with the other model
+    effort = went_on[0].get("reasoning", {}).get("effort") if cli == "codex" else went_on[0].get("output_config", {}).get("effort")
+    assert effort == "high", {k: v for k, v in went_on[0].items() if k not in ("messages", "input", "tools", "system", "instructions")}

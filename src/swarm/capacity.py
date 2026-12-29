@@ -110,7 +110,7 @@ def own_memory() -> int:
     return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
 
 
-def learned(conn: psycopg.Connection, source: str) -> int:
+def learned(conn: psycopg.Connection, source: str | None = None) -> int:
     """What an agent's programs will take, from the newest measured sessions: of this source, else of all."""
     for only in (source, None):
         row = conn.execute(
@@ -154,6 +154,11 @@ class Capacity:
                     self._host = None
                 self._at = self._clock()
             return self._host
+
+    def more(self, need: int) -> int | None:
+        """How many more agents there is memory for now, about; None if that is not known."""
+        host = self.host()
+        return None if host is None else max(1, (host.free - reserve(host)) // need)
 
     def why_not(self, need: int, running: Iterable[Usage], just_started: int = 0) -> str | None:
         """Why another agent that needs `need` bytes has to wait; None if it may start. One always may."""

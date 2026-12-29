@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 import psycopg
 
-from swarm import logins, metering
+from swarm import crew, logins, metering
 from swarm.agents import AGENTS, CliResult
 from swarm.money import Rate
 
@@ -30,20 +30,25 @@ KINDS = ("subscription", "api", "endpoint")
 ROLES = ("plan", "work")
 PROVIDERS = {"claude": "anthropic", "codex": "openai"}      # agent -> metered supplier
 ONE_AT_A_TIME = ("codex",)       # OpenAI: do not share one login file across concurrent jobs
-DEFAULT_PARALLEL = {"subscription": 2, "api": 4, "endpoint": 1}   # a local model serves one at a time
-MAX_PARALLEL = 16
+DEFAULT_PARALLEL = {"subscription": None, "api": None, "endpoint": 1}   # None: no limit; a local model serves one at a time
 MIN_CONTEXT = 8_192
 ENDPOINT_PREFIX = "endpoint:"
 SUBSCRIPTION_PREFIX = "subscription:"
 MIXED = "mixed"                  # jobs.agent / jobs.auth_mode when a job's sources differ
+MANY = 1_000                     # stands for "no limit" where loads are compared
 BLOCK_S = 900                    # how long a limited or logged-out subscription is left alone
 USAGE_LIMIT, LOGIN_EXPIRED = "usage_limit", "login_expired"
+MODEL_REFUSED, MODEL_UNAVAILABLE = "model_refused", "model_unavailable"      # the person's or the login's; the orchestrator's
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _ENV = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _RESERVED_ENV = re.compile(r"SWARM_.*|ANTHROPIC_.*|OPENAI_.*|CLAUDE_.*|CODEX_.*|PATH|HOME")
 _LIMIT = re.compile(r"(usage|session|weekly|hourly|5-hour|rate|opus|sonnet) limit|hit your .{0,30}limit|"
                     r"limit reached|too many requests|\b429\b", re.I)
+# claude 2.1.353: "There's an issue with the selected model (x). It may not exist or you may not have access to it."
+# codex 0.179.0: "The 'x' model is not supported when using Codex with a ChatGPT account."
+_NO_MODEL = re.compile(r"issue with the selected model|model is not supported when|\bmodel\b.{0,120}(does not exist|not have access)|"
+                       r"not_found_error.{0,80}\bmodel\b|model_not_found", re.I | re.S)
 _LOGIN = re.compile(r"not logged in|/login\b|log ?in again|sign in again|token (has )?expired|"
                     r"authentication_error|invalid (api key|bearer|authentication)|refresh token|\b401\b", re.I)
 
@@ -63,7 +68,7 @@ class Source:
     agent: str
     supplier: str
     model: str
-    max_parallel: int
+    max_parallel: int | None         # None: no limit
     base_url: str | None = None
     key_env: str | None = None
     context_window: int | None = None
@@ -83,7 +88,7 @@ class JobSource:
     agent: str
     supplier: str
     model: str
-    max_parallel: int
+    max_parallel: int | None         # None: no limit
     context_window: int | None = None
     roles: tuple[str, ...] = ROLES
 
@@ -178,10 +183,10 @@ def build(*, kind: str, agent: str, model: str | None, name: str | None = None, 
         raise SourceError(f"source name {name!r} must be lower-case letters, digits and dashes (at most 32)")
     single = kind == "subscription" and agent in ONE_AT_A_TIME
     parallel = (1 if single else DEFAULT_PARALLEL[kind]) if max_parallel is None else max_parallel
-    if single and parallel > 1:
+    if single and (parallel or 0) > 1:
         raise SourceError(f"one {agent} login runs one session at a time; connect another login with --name")
-    if not 1 <= parallel <= MAX_PARALLEL:
-        raise SourceError(f"parallel must be between 1 and {MAX_PARALLEL}")
+    if parallel is not None and parallel < 1:
+        raise SourceError("parallel must be at least 1")
     return Source(name, kind, agent, supplier, model, parallel, base_url, key_env, context_window, *prices)
 
 
@@ -250,6 +255,7 @@ def save(conn: psycopg.Connection, source: Source) -> None:
             f"ON CONFLICT (name) DO UPDATE SET {', '.join(f'{f} = EXCLUDED.{f}' for f in _FIELDS)}", values)
         if source.kind == "subscription":
             conn.execute("DELETE FROM supplier_throttles WHERE supplier = %s", (source.supplier,))
+        conn.execute("UPDATE sources SET refused = '[]' WHERE name = %s", (source.name,))      # it may be another plan now
 
 
 def remove(conn: psycopg.Connection, name: str) -> Source | None:
@@ -363,12 +369,28 @@ def choose(sources: list[JobSource], role: str, turn: int, blocked: set[str], ru
         return None
 
     def load(x: JobSource) -> float:
-        return running.get(x.name, 0) / x.max_parallel
+        return running.get(x.name, 0) / (x.max_parallel or MANY)
     if load(s) < 1:
         return s
     free = [x for x in allowed if load(x) < 1 and x.name not in blocked and (x.subscription or x.kind == s.kind)
             and not (x.subscription and x.agent in limited)]
     return min(free, key=load, default=None)
+
+
+def busy(s: JobSource, running: Mapping[str, int]) -> bool:
+    return s.max_parallel is not None and running.get(s.name, 0) >= s.max_parallel
+
+
+def of_kind(sources: list[JobSource], kind: str, role: str, turn: int, blocked: set[str], running: Mapping[str, int]) -> JobSource | None:
+    """The source for an agent that is to be of this kind (swarm.crew), or None to wait. If its limit is reached, another kind
+    of agent does it, by the rules of `choose`."""
+    mine = [s for s in sources if crew.kind_of(s) == kind]
+    if not mine:
+        return choose(sources, role, turn, blocked, running)
+    found = choose(mine, role, turn, blocked, running)
+    if found or any(s.name not in blocked and busy(s, running) for s in mine):
+        return found
+    return choose([s for s in sources if s.agent != mine[0].agent and (s.subscription or s.kind == mine[0].kind)], role, turn, blocked, running)
 
 
 def of_agent(sources: list[JobSource], name: str, blocked: set[str], running: Mapping[str, int]) -> JobSource | None:
@@ -379,12 +401,37 @@ def of_agent(sources: list[JobSource], name: str, blocked: set[str], running: Ma
     if own is None:
         return choose(sources, "work", 0, blocked, running)
     if own.name not in blocked:
-        return own if running.get(own.name, 0) < own.max_parallel else None
+        return None if busy(own, running) else own
     return choose([s for s in sources if s.agent != own.agent and (s.subscription or s.kind == own.kind)], "work", 0, blocked, running)
 
 
 def blocked_names(conn: psycopg.Connection, sources: list[JobSource], now) -> set[str]:
     return {s.name for s in sources if metering.throttled_until(conn, s.supplier, now) is not None}
+
+
+def refused_model(cli: CliResult, ended_by: str, exit_code: int) -> bool:
+    """Whether the CLI gave up at once because its login may not use the model."""
+    return not cli.ok and ended_by == "completed" and exit_code != 0 and bool(_NO_MODEL.search(cli.summary[:600]))
+
+
+def refuse_model(conn: psycopg.Connection, name: str, model: str) -> None:
+    """Remember it, so that the orchestrator does not ask for it again."""
+    conn.execute("UPDATE sources SET refused = refused || to_jsonb(%(m)s::text) WHERE name = %(n)s AND NOT refused ? %(m)s", {"m": model, "n": name})
+
+
+def allow_model(conn: psycopg.Connection, name: str, model: str) -> None:
+    """It worked: the plan may have changed since."""
+    conn.execute("UPDATE sources SET refused = refused - %(m)s WHERE name = %(n)s AND refused ? %(m)s", {"m": model, "n": name})
+
+
+def refused(conn: psycopg.Connection) -> dict[str, list[str]]:
+    return {r["name"]: r["refused"] for r in conn.execute("SELECT name, refused FROM sources").fetchall()}
+
+
+def kinds(conn: psycopg.Connection, sources: list[Any], rate_version: str, now) -> tuple[crew.Kind, ...]:
+    """What agents can be with these sources."""
+    priced = {(r["supplier"], r["model"]) for r in conn.execute("SELECT supplier, model FROM rate_cards WHERE version = %s", (rate_version,)).fetchall()}
+    return crew.kinds(sources, refused=refused(conn), blocked=blocked_names(conn, sources, now), priced=priced)
 
 
 def block_reason(cli: CliResult, ended_by: str, exit_code: int) -> str | None:

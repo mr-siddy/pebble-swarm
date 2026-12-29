@@ -89,7 +89,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import (agents, attached, bill, capacity, chats, faults, gate, jobs, leases, ledger, metering, orchestrator, receipts, scheduler,
+from swarm import (agents, attached, bill, capacity, chats, crew, faults, gate, jobs, leases, ledger, metering, orchestrator, receipts, scheduler,
                    session, settlement, sources, store, strategies, strategy, team)
 from swarm import grader as grader_mod
 from swarm.agents import AGENT_IMAGE
@@ -173,6 +173,7 @@ class _Running:
     member: team.Member | None = None      # the one of a project's agents whose turn it is
     resumed: bool = False                  # it went on with its conversation
     stop: threading.Event = field(default_factory=threading.Event)
+    use: crew.Use = crew.Use("")            # the model it runs with, and who chose it
 
 
 @dataclass
@@ -461,8 +462,23 @@ class Runner:
         view = store.build_view(self.conn, job_id, task, now, objects=self.objects)
         if any(s.patch_digest is not None and s.screen_verdict is None for s in view.sessions):
             return True   # a session thread recorded a patch after the screen check: screen it first
-        decision = strategies.decide(view, grade_margin_s=strategy.GRADE_MARGIN_S,
-                                     min_hold_micros=strategy.MIN_HOLD_MICROS)
+        if view.swarm is not None and not view.sessions and self.room is not None:      # for the orchestrator to know
+            view = replace(view, swarm=replace(view.swarm, room=self.room.more(capacity.learned(self.conn))))
+        while True:
+            decision = strategies.decide(view, grade_margin_s=strategy.GRADE_MARGIN_S, min_hold_micros=strategy.MIN_HOLD_MICROS)
+            if not isinstance(decision, WorkOrder):
+                break
+            member = team.get(self.conn, decision.agent) if decision.agent else None
+            busy = member is not None and any(r.member and r.member.id == member.id and not r.future.done() for r in self._sessions.values())
+            source = None if busy else self._source_for(job, view, decision, member, now)      # busy: its last turn is still being put away
+            if source is not None:
+                break
+            place = (decision.wave, decision.lane)
+            if place in view.waiting:
+                return False
+            view = replace(view, waiting=view.waiting | {place})        # nobody else has to wait because this one does
+        if view.waiting and not isinstance(decision, WorkOrder):
+            return False   # a source is busy, or every source is blocked: ask again later
         if isinstance(decision, Wait):
             return False
         if isinstance(decision, Stop):
@@ -470,12 +486,6 @@ class Runner:
         if isinstance(decision, Freeze):
             return self._freeze(job_id, decision.digest)
         assert isinstance(decision, WorkOrder)
-        member = team.get(self.conn, decision.agent) if decision.agent else None
-        if member is not None and any(r.member and r.member.id == member.id and not r.future.done() for r in self._sessions.values()):
-            return False   # its last turn is still being put away
-        source = self._source_for(job, view, decision, member, now)
-        if source is None:
-            return False   # its source is busy, or every source is blocked: ask again later
         project = self._project(job_id, task)
         need = capacity.learned(self.conn, source.name) + int(project * capacity.COPY)
         why = self._why_not(need)
@@ -491,12 +501,24 @@ class Runner:
     def _source_for(self, job: dict, view, order: WorkOrder, member: team.Member | None, now: datetime) -> sources.JobSource | None:
         available = sources.job_sources(job)
         blocked, running = sources.blocked_names(self.conn, available, now), self._sessions_by_source()
-        if member is not None and member.source:
+        role = "work" if order.role == "route" else order.role
+        chat_id = self._chat(job["id"]) if view.swarm is not None else None
+        at = {s.name: crew.kind_of(s) for s in available}
+        on = self._own_pick(chat_id, member, order).on if chat_id is not None else ""
+        if on not in at.values():
+            on = "" if member else order.want.on
+        if member is not None and member.source and (not on or at.get(member.source) == on):
             return sources.of_agent(available, member.source, blocked, running)
         turn = order.lane + order.wave
         if view.swarm is not None and view.strategy == orchestrator.ORCHESTRATED and order.role == "work" and order.other_than is None:
-            turn = sum(m.kind == team.WORKER for m in team.of_chat(self.conn, self._chat(job["id"]), retired=True))     # in turn, over all rounds
-        return sources.choose(available, "work" if order.role == "route" else order.role, turn, blocked, running, other_than=order.other_than)
+            turn = sum(m.kind == team.WORKER for m in team.of_chat(self.conn, chat_id, retired=True))     # in turn, over all rounds
+        if on:
+            return sources.of_kind(available, on, role, turn, blocked, running)
+        return sources.choose(available, role, turn, blocked, running, other_than=order.other_than)
+
+    def _own_pick(self, chat_id: UUID, member: team.Member | None, order: WorkOrder) -> crew.Want:
+        """What the person chose for this very agent."""
+        return crew.want(team.picks(self.conn, chat_id).get(crew.ORCHESTRATOR)) if order.role == "route" else member.pick if member else crew.Want()
 
     def _chat(self, job_id: UUID) -> UUID | None:
         r = self.conn.execute("SELECT chat_id FROM chat_messages WHERE job_id = %s", (job_id,)).fetchone()
@@ -647,6 +669,7 @@ class Runner:
         if order.join:
             order = self._joined(job_id, task, order)
         chat_id = self._chat(job_id)
+        use = crew.Use(source.model)
         faults.point("reserve")
         try:
             with self.conn.transaction():
@@ -655,11 +678,17 @@ class Runner:
                         member = team.add(self.conn, chat_id, team.ORCHESTRATOR if order.role == "route" else team.WORKER, source.name, source.agent)
                     elif (member.source, member.cli) != (source.name, source.agent):
                         member = team.move(self.conn, member.id, source.name, source.agent)
+                    given = order.want.over(member.given)
+                    if given != member.given and (given.model or given.effort):
+                        team.give(self.conn, member.id, given)
+                    use = crew.use(source, self._own_pick(chat_id, member, order), team.picks(self.conn, chat_id) if order.role != "route" else {},
+                                   given)
                 task_id = jobs.add_task(self.conn, job_id, "explore", parent_digest=order.parent_digest, role=order.role, lane=order.lane,
                                         wave=order.wave, source=source.name, agent_id=member.id if member else None)
                 self.conn.execute("UPDATE tasks SET told = %s WHERE id = %s",
                                   (Jsonb({"brief": order.brief, "notes_from": [str(i) for i in order.notes_from],
                                           **({"task": order.task} if order.task else {}),
+                                          **({"model": use.model, "effort": use.effort, "by": use.by} if chat_id is not None else {}),
                                           **({"joins": list(order.join)} if order.join else {})}), task_id))
                 d = scheduler.dispatch(self.conn, task_id, source.supplier, order.hold_micros, now)
         except scheduler.DispatchRefused as e:
@@ -679,7 +708,7 @@ class Runner:
         resumed = member is not None and bool(member.session) and team.file(self.config.home, member).is_file()
         stop = threading.Event()
         try:
-            model = source.model
+            model = use.model
             if not model:
                 raise ValueError("job has no model")
             rate = None if owner else metering.load_rate(self.conn, job["rate_card_version"], source.supplier, model)
@@ -691,7 +720,7 @@ class Runner:
                 login=login, context_window=source.context_window,
                 timeout_s=timeout_s, max_turns=int(settings.get("max_turns", DEFAULT_MAX_TURNS)),
                 max_output_tokens=metering.output_limit(rate, order.hold_micros, agents.CLAUDE_MAX_OUTPUT_TOKENS),
-                talk=agents.Talk(member.session if resumed else "") if member else None)
+                talk=agents.Talk(member.session if resumed else "") if member else None, effort=use.effort)
             spec = SessionSpec(
                 task=task,
                 parent_patch=self.objects.get(order.parent_digest) if order.parent_digest else b"",
@@ -707,7 +736,7 @@ class Runner:
             return True
         r = _Running(Future(), job_id, d.attempt_id, d.epoch, order.parent_digest, owner,
                      sources.PROVIDERS[source.agent], order.role, source.name, source.supplier if login else "", order.handoff, usage,
-                     member=member, resumed=resumed, stop=stop)
+                     member=member, resumed=resumed, stop=stop, use=use)
         self._sessions[d.attempt_id] = r
         r.future = _spawn(f"swarm-session-{d.attempt_id.hex[:8]}", self._session_thread, r, spec)
         r.future.add_done_callback(lambda _f: self._wake.set())
@@ -768,6 +797,18 @@ class Runner:
                   "duration_s": round(res.duration_s, 3), "summary": res.cli.summary[:PLAN_CHARS if r.role == "route" else SUMMARY_CHARS]}
         if r.usage.programs:
             result["programs_bytes"] = r.usage.programs      # what the next sessions are planned with
+        if patch_digest is None and sources.refused_model(res.cli, res.ended_by, res.exit_code):
+            why = sources.MODEL_UNAVAILABLE if r.use.by == "orchestrator" else sources.MODEL_REFUSED     # that one tries another
+            log.warning("source %s may not use the model %s", r.source, r.use.model)
+            sources.refuse_model(conn, r.source, r.use.model)
+            if r.member is not None and why == sources.MODEL_UNAVAILABLE:
+                team.give(conn, r.member.id, crew.Want())
+            with conn.transaction():
+                leases.fence(conn, r.attempt_id, why)
+                conn.execute("UPDATE attempts SET result = %s WHERE id = %s",
+                             (Jsonb(result | {"ended_by": why, "error": res.cli.summary[:ERROR_CHARS]}), r.attempt_id))
+            self._release_if_settled(conn, r.job_id, r.attempt_id, now)
+            return False
         blocked = sources.block_reason(res.cli, res.ended_by, res.exit_code) if r.throttle else None
         if blocked:
             log.warning("source %s: %s; not used for %ds", r.source, blocked, sources.BLOCK_S)
@@ -787,6 +828,8 @@ class Runner:
                 conn.execute("UPDATE attempts SET result = %s WHERE id = %s", (Jsonb(result | {"ended_by": "conversation_lost"}), r.attempt_id))
             self._release_if_settled(conn, r.job_id, r.attempt_id, now)
             return False
+        if res.cli.ok:
+            sources.allow_model(conn, r.source, r.use.model)
         accepted = store.finish_session(conn, r.attempt_id, r.epoch, r.parent_digest, patch_digest,
                                         handoff_digest, result, now)
         if not accepted:

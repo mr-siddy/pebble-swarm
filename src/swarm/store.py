@@ -6,14 +6,14 @@ can group several of them atomically (e.g. set_state + open_grade_task at Freeze
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Protocol
 from uuid import UUID
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import attached, chats, jobs, leases, ledger, orchestrator, outbox, team
+from swarm import attached, chats, crew, jobs, leases, ledger, orchestrator, outbox, sources, team
 from swarm.tasks import Task
 from swarm.views import AgentView, BaselineRecord, JobView, RoundView, RunningSession, SessionRecord, SwarmView
 
@@ -248,21 +248,24 @@ def build_view(conn: psycopg.Connection, job_id: UUID, task: Task, now: datetime
             cancel_requested=job["cancel_requested_at"] is not None,
             strategy=job["strategy"],
             running=tuple(RunningSession(r["role"], r["lane"], r["wave"], r["parent_digest"], r["created_at"], r["agent_id"]) for r in running),
-            swarm=swarm_view(conn, job_id),
+            swarm=swarm_view(conn, job_id, job, now),
         )
 
 
 ROUNDS_KNOWN = 12
 
 
-def swarm_view(conn: psycopg.Connection, job_id: UUID) -> SwarmView | None:
+def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, at: datetime | None = None) -> SwarmView | None:
     """What a round's agents are told about the project's swarm; None for a job that is not a round."""
-    now = conn.execute("SELECT m.*, c.fresh_from FROM chat_messages m JOIN chats c ON c.id = m.chat_id WHERE m.job_id = %s", (job_id,)).fetchone()
+    now = conn.execute("SELECT m.*, c.fresh_from, c.picks FROM chat_messages m JOIN chats c ON c.id = m.chat_id WHERE m.job_id = %s", (job_id,)).fetchone()
     if now is None:
         return None
     members = team.of_chat(conn, now["chat_id"], retired=True)
     called, seen = {m.id: m.name for m in members}, [m for m in members if not m.retired]
-    known = {m.id: AgentView(m.id, m.name, m.cli, bool(m.session)) for m in seen}
+    job = job or job_row(conn, job_id)
+    mine_are = sources.job_sources(job)
+    on = {s.name: crew.kind_of(s) for s in mine_are}
+    known = {m.id: AgentView(m.id, m.name, m.cli, bool(m.session), on.get(m.source, "")) for m in seen}
     # those that came in this round are not there to choose from: the plan would mean somebody else once they are
     mine = {r["agent_id"] for r in conn.execute("SELECT agent_id FROM tasks WHERE job_id = %s AND agent_id IS NOT NULL", (job_id,)).fetchall()}
     old = {r["agent_id"] for r in conn.execute("SELECT DISTINCT agent_id FROM tasks WHERE agent_id = ANY(%s) AND job_id <> %s",
@@ -280,7 +283,8 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID) -> SwarmView | None:
     facts = now["facts"]
     return SwarmView(attached.noted(now["text"], now["files"], now["position"]), known.get(now["to_agent"]), next((known[m.id] for m in seen if m.kind == team.ORCHESTRATOR), None),
                      tuple(known[m.id] for m in seen if m.kind == team.WORKER and m.id not in mine - old), tuple(rounds[-ROUNDS_KNOWN:]),
-                     tuple(facts.get("changed", ())[:chats.CHANGED_SHOWN]), bool(facts.get("set_aside")), _told(conn, job_id, called))
+                     tuple(facts.get("changed", ())[:chats.CHANGED_SHOWN]), bool(facts.get("set_aside")), _told(conn, job_id, called),
+                     sources.kinds(conn, mine_are, job["rate_card_version"], at or datetime.now(timezone.utc)), now["picks"])
 
 
 def _told(conn: psycopg.Connection, job_id: UUID, called: dict[UUID, str]) -> tuple[tuple[str, str], ...]:

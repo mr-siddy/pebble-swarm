@@ -24,6 +24,8 @@ FAILED = {"no_candidate": "No usable result came of it", "rejected": "The result
 ENDS = {"superseded": ("not needed: another result was ready", False), "cancelled": ("stopped with the swarm", False),
         "settle": ("stopped with the swarm", False), "usage_limit": ("its login reached its limit", True),
         "login_expired": ("its login needs a new sign-in: /login", True), "session_error": ("its container failed", True),
+        "model_refused": ("its login may not use this model: /model", True),
+        "model_unavailable": ("its login may not use this model, so another one was taken", True),
         "stopped": ("stopped", False), "conversation_lost": ("started again: its conversation was gone", True),
         "recovered": ("lost when Pebble Swarm restarted", True), "untracked": ("lost when Pebble Swarm restarted", True)}
 
@@ -186,8 +188,10 @@ def stats(d: dict, a: dict, colour: str) -> list[Text]:
     def line(name: str, *parts) -> None:
         out.append(Text.assemble((f"{name:<9}", MUTED), *parts))
 
-    if v.get("model"):
-        line("model", clean(v["model"], 80))
+    told = a.get("told") or {}
+    if model := v.get("model") or told.get("model"):
+        by = {"you": "you chose it", "orchestrator": "the orchestrator chose it"}.get(told.get("by") or "", "")
+        line("model", clean(model, 80), (f"  {clean(told['effort'], 20)} effort" if told.get("effort") else "", ""), (f"  {by}" if by else "", MUTED))
     if v.get("input") or v.get("output"):
         cached = f"  {many(v['cached'])} of them from cache" if v.get("cached") else ""
         line("tokens", f"{many(v.get('input', 0))} in · {many(v.get('output', 0))} out", (cached, MUTED))
@@ -421,6 +425,10 @@ def swarm(d: dict, *, tick: int = 0, everything: bool = False,
             out.append(Text("  These files are in your folder now · /undo takes them back" if applied else
                             "  These files are not in your folder yet · /apply puts them there · /diff shows them",
                             GREEN if applied else AMBER))
+    elif d.get("reason") == "model_refused":
+        a = next((a for a in team if "model_refused" in (a.get("lost_reason"), a.get("ended_by"))), {})
+        out.append(Text.assemble((DOT, RED), f" The login {clean(a.get('source'), 60)} may not use {clean((a.get('told') or {}).get('model') or 'this model', 100)}. "
+                                 "Choose another one with /model, then send your message again.  ", tail))
     else:
         reason = clean(d.get("reason"), 200).replace("_", " ")
         words = FAILED.get(d.get("outcome") or "", "It did not finish")

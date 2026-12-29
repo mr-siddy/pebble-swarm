@@ -201,7 +201,7 @@ class Column(OptionList):
 
 class Agents(View):
     BINDINGS = [Binding("left", "column(-1)", show=False), Binding("right", "column(1)", show=False),
-                Binding("enter", "open", show=False), Binding("g", "graph", show=False)]
+                Binding("enter", "open", show=False), Binding("g", "graph", show=False), Binding("m", "model", show=False)]
 
     def compose(self) -> ComposeResult:
         yield Bar("agents")
@@ -213,7 +213,7 @@ class Agents(View):
             with Vertical(id="three"):
                 yield Static(Text("Terminal", "bold"), id="terminal-title", markup=False)
                 yield Terminal(id="terminal")
-        yield Static("↑↓ choose · ←→ column · enter opens the agent, to write to it · g graph · tab next view · esc chat", classes="keys")
+        yield Static("↑↓ choose · ←→ column · enter opens the agent, to write to it · m its model · g graph · tab next view · esc chat", classes="keys")
 
     def on_mount(self) -> None:
         super().on_mount()
@@ -285,6 +285,14 @@ class Agents(View):
     def action_open(self) -> None:
         if self.app.agent:
             self.app.push_screen(Panel(self.app.agent))
+
+    def action_model(self) -> None:
+        s = self.swarm()
+        a = next((a for a in s["agents"] if a["id"] == self.app.agent), None) if s else None
+        if not s or not a or not s["chat_id"] or a.get("retired"):
+            self.query_one(Bar).hint("This agent gets no more work, so its model cannot be chosen")
+        else:
+            self.app.pick_model(s["chat_id"], a["id"])
 
     def action_column(self, by: int) -> None:
         places: list[Widget] = [self.column("swarms"), self.column("team"), self.query_one(Terminal)]

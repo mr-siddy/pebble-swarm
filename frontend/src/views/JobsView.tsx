@@ -233,7 +233,7 @@ function Sources({ sources, reload }: { sources: Source[] | null; reload: () => 
           <li key={s.name}>
             <div>
               <b className="mono">{s.name}</b> <small>{KIND[s.kind]}</small>
-              <p>{CLI[s.agent] ?? s.agent} with {s.model}, up to {s.max_parallel} at once</p>
+              <p>{CLI[s.agent] ?? s.agent} with {s.model}, {s.max_parallel ? `up to ${s.max_parallel}` : 'any number'} at once</p>
               {!s.key_loaded && <p className="warn">Needs {s.key_env} in swarmd’s environment. Set it, then restart swarmd.</p>}
               {s.blocked_until && <p className="warn">Paused until {new Date(s.blocked_until).toLocaleTimeString([], { timeStyle: 'short' })}: limit reached or signed out.</p>}
             </div>

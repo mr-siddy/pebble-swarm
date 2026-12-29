@@ -53,6 +53,7 @@ PLANNING_PERCENT = 40            # of the budget above the grading reserve, for 
 PLAN_MAX_BYTES = 2_500           # of each plan, in the implementer's handoff
 WAVE = 2
 STALLED_WAVES = 2
+NO_LIMIT = 1_000_000
 CHECKS = 2                       # tries at checking an open task's result; only a lost one is repeated
 PATIENCE_S = 300                 # how long a slow agent may take when another's result passed already, or ...
 PATIENCE = 3                     # ... this many times as long as that one took
@@ -127,13 +128,15 @@ def default_max_sessions(name: str, task_default: int) -> int:
         return PLANNERS + task_default
     if name == ADAPTIVE:
         return max(WAVE * (STALLED_WAVES + 2), task_default)
-    if name == ORCHESTRATED:        # the orchestrator, the parts, each perhaps lost once, and those after them
-        return max(orchestrator.TRIES * (1 + orchestrator.PARTS) + orchestrator.REPAIRS + 2, task_default)
+    if name == ORCHESTRATED:        # it decides how many; what each of them may repeat is limited there
+        return NO_LIMIT
     return task_default
 
 
 def decide(view: JobView, *, grade_margin_s: int = GRADE_MARGIN_S,
            min_hold_micros: int = MIN_HOLD_MICROS) -> Decision:
+    if view.running_attempts == 0 and any(s.ended_by == orchestrator.REFUSED for s in view.sessions) and not any(s.patch_digest for s in view.sessions):
+        return Stop("cancelled" if view.cancel_requested else orchestrator.REFUSED)      # trying again would end the same way
     if view.strategy == ORCHESTRATED and view.swarm is not None:
         def compete(v: JobView) -> Decision:
             return decide(replace(v, strategy=ADAPTIVE), grade_margin_s=grade_margin_s, min_hold_micros=min_hold_micros)
@@ -254,13 +257,13 @@ def _plans(plans: tuple[SessionRecord, ...]) -> str:
 # --- adaptive swarm --------------------------------------------------------------------------
 
 def _adaptive(view: JobView, margin: int, min_hold: int) -> WorkOrder | None:
-    seen = [(x.wave, x.lane) for x in (*view.sessions, *view.running)]
+    seen = [(x.wave, x.lane) for x in (*view.sessions, *view.running)] + sorted(view.waiting)
     wave = max((w for w, _ in seen), default=0)
-    missing = [lane for lane in range(WAVE) if (wave, lane) not in seen]
+    missing = [lane for lane in range(view.width) if (wave, lane) not in seen]
     if not missing:                          # the wave is fully started
-        if view.running_attempts > 0 or _waves_without_gain(view) >= STALLED_WAVES:
+        if view.running_attempts > 0 or view.waiting or _waves_without_gain(view) >= STALLED_WAVES:
             return None
-        wave, missing = wave + 1, list(range(WAVE))
+        wave, missing = wave + 1, list(range(view.width))
     hold = next_hold(view, min_hold_micros=min_hold)
     if hold == 0 or deadline_guard(view, margin):
         return None
@@ -269,7 +272,7 @@ def _adaptive(view: JobView, margin: int, min_hold: int) -> WorkOrder | None:
     recent = [s for s in view.sessions if s.wave >= wave - 1 or s is start]
     return WorkOrder(
         parent_digest=start.patch_digest if start is not None else None,
-        prompt=strategy.build_prompt(view, assignment=WAVE_ASSIGNMENTS[task],
+        prompt=strategy.build_prompt(view, assignment=WAVE_ASSIGNMENTS[task].replace("Two agents", "Two agents" if view.width == 2 else f"{view.width} agents"),
                                      start="An earlier result is already applied." if start is not None
                                      else START_BASE),
         handoff=strategy.build_handoff(view, from_base=start is None, start=start, notes_from=recent),

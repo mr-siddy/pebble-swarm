@@ -228,6 +228,17 @@ DROP INDEX IF EXISTS sources_one_subscription;
 CREATE UNIQUE INDEX IF NOT EXISTS sources_login ON sources (supplier) WHERE kind = 'subscription';
 -- concurrent sessions must not share one Codex login file
 UPDATE sources SET max_parallel = 1 WHERE kind = 'subscription' AND agent = 'codex' AND max_parallel > 1;
+-- how many agents work at once is the orchestrator's choice: NULL is no limit. The numbers that were the default go, once
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'sources'
+               AND column_name = 'max_parallel' AND is_nullable = 'NO') THEN
+        ALTER TABLE sources ALTER COLUMN max_parallel DROP NOT NULL;
+        UPDATE sources SET max_parallel = NULL WHERE (kind = 'subscription' AND agent = 'claude' AND max_parallel = 2) OR (kind = 'api' AND max_parallel = 4);
+    END IF;
+END
+$$;
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS refused JSONB NOT NULL DEFAULT '[]';      -- models this login may not use
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source TEXT;              -- the source an explore task runs on
 -- 'mixed': the job's sources (settings.sources) differ
 ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_agent_check;
@@ -381,6 +392,11 @@ CREATE TABLE IF NOT EXISTS agents (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (chat_id, kind, nth)
 );
+-- model and effort (swarm.crew): what the person chose, {"orchestrator": {"on", "model", "effort"}, "claude": …}, or for one
+-- agent; and what the orchestrator gave an agent
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS picks JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS pick JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS given JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent_id UUID REFERENCES agents(id);
 CREATE INDEX IF NOT EXISTS tasks_agent ON tasks (agent_id) WHERE agent_id IS NOT NULL;
 ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_role_check;

@@ -185,9 +185,18 @@ class Swarmd:
         return {"name": name, "kind": "subscription", "agent": "claude", "model": "m", "max_parallel": 2,
                 "blocked_until": None, "key_loaded": True}
 
+    kinds = [{"id": cli, "cli": cli, "how": "subscription", "logins": logins, "default": models[0], "efforts": ["low", "high"], "at_once": None,
+              "blocked": False, "models": [{"id": m, "about": "", "refused": m == "gpt-9"} for m in models]}
+             for cli, logins, models in (("claude", ["claude", "spare"], ["claude-sonnet-5-5", "claude-opus-5-6"]), ("codex", ["codex-2"], ["gpt-8", "gpt-9"]))]
+
+    @staticmethod
+    def picked(b: dict) -> dict | None:
+        on, _, model = (b["model"] or "").rpartition("/")
+        return {"on": on or "claude", "model": model, **({"effort": b["effort"]} if b.get("effort") else {})} if model else None
+
     def chat(self, cid: str, folder: str | None, *said: tuple[str, dict], title="Old one") -> dict:
         """A swarm that is there already, with what was said to it and what came of that."""
-        c = self.chats[cid] = {"id": cid, "title": title, "name": title, "folder": folder, "fresh_from": 0, "agents": [], "messages": []}
+        c = self.chats[cid] = {"id": cid, "title": title, "name": title, "folder": folder, "fresh_from": 0, "agents": [], "messages": [], "picks": {}}
         for text, d in said:
             self.start(c, self.say(c, text), d)
         return c
@@ -231,6 +240,15 @@ class Swarmd:
         self.asked.append((r.method, path, body))
         if path == "/world":
             return httpx.Response(200, json=self.world)
+        if path == "/models":
+            return httpx.Response(200, json={"kinds": self.kinds} if r.method == "GET" else {"pick": self.picked(body)})
+        if path.endswith("/model"):
+            c = self.chats[path.split("/")[2]]
+            if body["model"] == "nope":
+                return httpx.Response(400, json={"detail": "there is no model 'nope' for your logins"})
+            if body["who"] in ("orchestrator", "claude", "codex"):
+                c["picks"] = {k: v for k, v in c["picks"].items() if k != body["who"]} | ({body["who"]: p} if (p := self.picked(body)) else {})
+            return httpx.Response(200, json={"pick": self.picked(body)})
         if path == "/sources":
             return httpx.Response(200, json={"sources": self.sources})
         if path.endswith("/check"):
@@ -1600,3 +1618,88 @@ def test_the_graph_shows_a_finished_swarm_once_more(swarmd, tmp_path, monkeypatc
         assert "Replay" not in screen(app) and "Swarm → you" in screen(app)      # it ends by itself
         assert app.details["old"] == d
     drive(swarmd, tmp_path, script, size=(150, 50))
+
+
+# ---- /model ----
+
+def chosen(swarmd) -> list[dict]:
+    return [b for method, path, b in swarmd.asked if method == "POST" and path.endswith("/model")]
+
+
+def test_the_model_of_the_orchestrator_is_picked_step_by_step(swarmd, tmp_path):
+    with_team(swarmd, working=False)
+
+    async def script(app, pilot, type_):
+        await type_("/model")
+        first = screen(app)
+        assert "Whose model?" in first and "orchestrator" in first and "Flint" in first and "every Codex agent" in first
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+        second = screen(app)
+        assert "Model for orchestrator" in second and "claude-opus-5-6" in second and "your login refused it before" in second and "starts a new conversation" in second
+        await pilot.press("down", "down", "enter")
+        await pilot.pause(0.1)
+        assert "Effort for orchestrator with claude-opus-5-6" in screen(app)
+        await pilot.press("escape", "escape")               # back to who, and there again
+        await pilot.pause(0.1)
+        assert "Whose model?" in screen(app)
+        await pilot.press("enter", "down", "down", "enter", "down", "down", "enter")
+        await pilot.pause(0.3)
+        assert chosen(swarmd) == [{"who": "orchestrator", "model": "claude/claude-opus-5-6", "effort": "high"}]
+        assert "claude-opus-5-6, high effort, from the next turn on" in screen(app)
+        await type_("/model orchestrator")
+        assert "● claude-opus-5-6" in screen(app)
+        await pilot.press("up", "up", "enter")
+        await pilot.pause(0.3)
+        assert chosen(swarmd)[-1] == {"who": "orchestrator", "model": None}
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_model_is_chosen_in_one_line(swarmd, tmp_path):
+    with_team(swarmd, working=False)
+
+    async def script(app, pilot, type_):
+        await type_("/model flint opus high")
+        await type_("/model codex auto")
+        assert chosen(swarmd) == [{"who": "f", "model": "opus", "effort": "high"}, {"who": "codex", "model": None, "effort": ""}]
+        assert "Flint: opus, high effort" in screen(app)
+        await type_("/model orchestrator nope")
+        assert "there is no model 'nope'" in screen(app)
+        await type_("/model zed opus")
+        assert "Say whose model" in screen(app)
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_model_chosen_before_the_first_message_goes_with_it(swarmd, tmp_path):
+    async def script(app, pilot, type_):
+        await type_("/model orchestrator claude/claude-opus-5-6 low")
+        await type_("Make a shop")
+        [sent] = [b for method, path, b in swarmd.asked if (method, path) == ("POST", "/chats")]
+        assert sent["picks"] == [{"who": "orchestrator", "model": "claude/claude-opus-5-6", "effort": "low"}]
+    drive(swarmd, tmp_path, script)
+
+
+def test_m_in_the_agents_view_picks_the_model_of_the_agent_that_is_shown(swarmd, tmp_path):
+    swarmd.chats["s-chess"] = with_team(swarmd, working=False)
+
+    async def script(app, pilot, type_):
+        await type_("/agents")
+        app.agent = "f"
+        await pilot.press("m")
+        await pilot.pause(0.3)
+        assert "Model for Flint" in screen(app), screen(app)
+        await pilot.press("down", "enter", "enter")
+        await pilot.pause(0.2)
+        assert chosen(swarmd) == [{"who": "f", "model": "claude/claude-sonnet-5-5", "effort": ""}]
+        assert "Flint: claude-sonnet-5-5" in screen(app)
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_refused_model_is_explained(swarmd, tmp_path):
+    d = job(attempts=[agent("Orchestrator", "lost", role="route", id="r1", agent_id="o", ended_by="model_refused", told={"model": "claude-x"})])
+    swarmd.next = d | {"state": "closed", "outcome": "no_candidate", "reason": "model_refused"}
+
+    async def script(app, pilot, type_):
+        await type_("Make a shop")
+        assert "may not use claude-x" in screen(app) and "/model" in screen(app)
+    drive(swarmd, tmp_path, script)

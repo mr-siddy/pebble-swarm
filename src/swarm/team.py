@@ -17,7 +17,8 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import attached, names
+from swarm import attached, crew, names
+from swarm.crew import Want
 from swarm.money import Usage
 
 ORCHESTRATOR, WORKER = "orchestrator", "worker"
@@ -34,6 +35,8 @@ class Member:
     session: str
     spent: dict[str, Usage]
     retired: bool
+    pick: Want = Want()             # the person's choice for this agent alone
+    given: Want = Want()            # what the orchestrator gave it
 
     @property
     def name(self) -> str:
@@ -44,7 +47,7 @@ def _member(r: dict | None) -> Member | None:
     if r is None:
         return None
     return Member(r["id"], r["chat_id"], r["kind"], r["nth"], r["source"], r["cli"], r["session"],
-                  {m: Usage(**u) for m, u in r["spent"].items()}, r["retired_at"] is not None)
+                  {m: Usage(**u) for m, u in r["spent"].items()}, r["retired_at"] is not None, crew.want(r["pick"]), crew.want(r["given"]))
 
 
 def get(conn: psycopg.Connection, agent_id: UUID) -> Member | None:
@@ -68,6 +71,23 @@ def move(conn: psycopg.Connection, agent_id: UUID, source: str, cli: str) -> Mem
     """It goes on with another login, so with a new conversation."""
     return _member(conn.execute("UPDATE agents SET source = %s, cli = %s, session = '', spent = '{}' WHERE id = %s RETURNING *",
                                 (source, cli, agent_id)).fetchone())
+
+
+def give(conn: psycopg.Connection, agent_id: UUID, want: Want) -> None:
+    conn.execute("UPDATE agents SET given = %s WHERE id = %s", (Jsonb(want.kept()), agent_id))
+
+
+def picks(conn: psycopg.Connection, chat_id: UUID) -> dict[str, dict]:
+    """The person's choices for the orchestrator and for each kind of agent."""
+    return conn.execute("SELECT picks FROM chats WHERE id = %s", (chat_id,)).fetchone()["picks"]
+
+
+def picked(conn: psycopg.Connection, chat_id: UUID, who: str | UUID, want: Want | None) -> None:
+    """`who`: "orchestrator", a kind, or an agent. None takes the choice back."""
+    if isinstance(who, UUID):
+        conn.execute("UPDATE agents SET pick = %s WHERE id = %s AND chat_id = %s", (Jsonb(want.kept() if want else {}), who, chat_id))
+    else:
+        conn.execute("UPDATE chats SET picks = (picks - %s) || %s WHERE id = %s", (who, Jsonb({who: want.kept()} if want else {}), chat_id))
 
 
 def keep(conn: psycopg.Connection, agent_id: UUID, session: str, spent: dict[str, Usage]) -> None:

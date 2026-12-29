@@ -192,7 +192,7 @@ def test_chat_from_first_message_to_follow_up(client, db, home, now, src, tmp_pa
     cid, job = r.json()["id"], r.json()["job_id"]
     d = client.get(f"/jobs/{job}/detail").json()
     assert (d["kind"], d["name"], d["goal"], d["chat_id"]) == ("open", "add-a-greeting-please", "Add a greeting\nplease", cid)
-    assert (d["strategy"], d["max_sessions"], d["project"]) == ("orchestrated", 14, "mine")
+    assert (d["strategy"], d["max_sessions"], d["project"]) == ("orchestrated", None, "mine")
 
     listed = client.get("/chats").json()["chats"]
     assert [(c["id"], c["title"], c["name"], c["left_out"], c["working"]) for c in listed] == [(cid, "Add a greeting", "mine", 1, True)]

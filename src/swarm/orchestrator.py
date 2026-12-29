@@ -5,9 +5,12 @@ The orchestrator is an agent like the others. It sees the project, but its chang
 block that says one of
 
   answer    its words are the answer, and nobody else starts;
-  work      up to PARTS agents, each with its own task, at the same time. One that is named goes on with its own
+  work      as many agents as it wants, each with its own task, at the same time. One that is named goes on with its own
             conversation. Several results are put together (WorkOrder.join) and one more agent finishes the whole;
-  compete   two agents try the same task: the rules of adaptive_swarm.
+  compete   two or more agents try the same task: the rules of adaptive_swarm.
+
+For each agent it may say which kind it should be, with which model and effort (swarm.crew). How many work at once is not
+decided here: the runner says which ones have to wait for a login or for memory.
 
 A result that fails its tests goes back to its maker, at most REPAIRS times. A block that cannot be read, or an
 orchestrator that is lost twice: one new agent gets the message as it is. A message the person sent to one agent skips
@@ -22,11 +25,13 @@ import re
 from dataclasses import dataclass, replace
 
 from swarm.attached import clip as _clip, without
+from swarm import crew
+from swarm.crew import Kind, Want
 from swarm.strategy import CANDIDATE_VERDICTS, best_candidate, deadline_guard, failure
 from swarm.views import AgentView, Decision, Freeze, JobView, RoundView, SessionRecord, Stop, Wait, WorkOrder
 
 ORCHESTRATED = "orchestrated"
-PARTS = 4
+REFUSED = "model_refused"         # ended_by where the login may not use the model that the person chose, or its own
 TRIES = 2                        # at a turn; only a lost one is repeated
 REPAIRS = 2
 REPAIR, CHECK, JOIN = 0, 1, 2    # lanes of the waves after the first
@@ -35,7 +40,8 @@ ROUTE_PERCENT, WORK_PERCENT, LATER_PERCENT = 15, 50, 25      # of the budget abo
 MAX_TASK = 20_000
 ROUNDS_TOLD = 8                  # earlier rounds an agent hears of that did not see them
 SAID_CHARS = 700
-AGENTS_SHOWN = 12
+AGENTS_SHOWN = 30
+OTHERS_CHARS, DONE_CHARS = 12_000, 36_000      # for the tasks of all others, and for all that was done, in one prompt
 
 
 @dataclass(frozen=True)
@@ -43,13 +49,15 @@ class Part:
     task: str
     agent: AgentView | None = None      # None: a new one
     direct: bool = False                # the person's own words, not the orchestrator's
+    want: Want = Want()
 
 
 @dataclass(frozen=True)
 class Plan:
     do: str                             # answer | work | compete
-    parts: tuple[Part, ...] = ()
+    parts: tuple[Part, ...] = ()        # to compete: the same task for each
     check: bool = False
+    checker: Want = Want()
 
 
 # ---------------------------------------------------------------- reading the plan
@@ -76,7 +84,7 @@ def without_plan(said: str) -> str:
     return (said[:found[1]] + said[found[2]:]).strip() if found else said
 
 
-def read(said: str, agents: tuple[AgentView, ...]) -> Plan | None:
+def read(said: str, agents: tuple[AgentView, ...], kinds: tuple[Kind, ...] = ()) -> Plan | None:
     """The plan in the orchestrator's final message; None if there is none that can be followed."""
     found = _found(said)
     if found is None:
@@ -86,17 +94,21 @@ def read(said: str, agents: tuple[AgentView, ...]) -> Plan | None:
         return Plan("answer") if without_plan(said) else None
     if plan["do"] == "compete":
         task = _task(plan.get("task"))
-        return Plan("compete", (Part(task),)) if task else None
+        who = plan.get("agents")
+        wants = [crew.asked(g, kinds) for g in who if isinstance(g, dict)] if isinstance(who, list) else []
+        return Plan("compete", tuple(Part(task, want=w) for w in [*wants, Want(), Want()][:max(2, len(wants))])) if task else None
     given = plan.get("agents")
-    if plan["do"] != "work" or not isinstance(given, list) or not 1 <= len(given) <= PARTS:
+    if plan["do"] != "work" or not isinstance(given, list) or not given:
         return None
     known, parts = {a.name.lower(): a for a in agents}, []
     for g in given:
         task = _task(g.get("task")) if isinstance(g, dict) else ""
         if not task:
             return None
-        parts.append(Part(task, known.pop(str(g.get("name", "")).strip().lower(), None)))     # one agent, one task
-    return Plan("work", tuple(parts), plan.get("check") is True)
+        agent = known.pop(str(g.get("name", "")).strip().lower(), None)     # one agent, one task
+        parts.append(Part(task, agent, want=crew.asked(g, kinds, agent.on if agent else "")))
+    check = plan.get("check")
+    return Plan("work", tuple(parts), check is True or isinstance(check, dict), crew.asked(check, kinds) if isinstance(check, dict) else Want())
 
 
 def _task(text: object) -> str:
@@ -114,7 +126,7 @@ def plan_of(view: JobView) -> Plan | None:
     if any(r.role == "route" for r in view.running):
         return None
     for s in reversed(turns):
-        if not s.lost and (plan := read(s.said, swarm.agents)):
+        if not s.lost and (plan := read(s.said, swarm.agents, swarm.kinds)):
             return plan
     if len(turns) >= TRIES or any(not s.lost and s.cli_ok for s in turns):
         return Plan("work", (Part(swarm.message),))
@@ -140,8 +152,10 @@ def decide(view: JobView, compete, *, grade_margin_s: int, min_hold_micros: int)
         return Wait()
     if plan.do == "compete":
         routes = sum(s.role == "route" for s in view.sessions)
-        return compete(replace(view, sessions=tuple(s for s in view.sessions if s.role != "route"),
-                               max_sessions=max(2, view.max_sessions - routes), prompt=_asked(view, plan.parts[0])))
+        wide = len(plan.parts)
+        order = compete(replace(view, sessions=tuple(s for s in view.sessions if s.role != "route"), width=wide,
+                                max_sessions=min(max(2, view.max_sessions - routes), 4 * wide), prompt=_asked(view, plan.parts[0])))
+        return replace(order, want=plan.parts[order.lane].want) if isinstance(order, WorkOrder) and order.wave == 0 else order
     return _work(view, plan, margin, least)
 
 
@@ -172,15 +186,15 @@ def _work(view: JobView, plan: Plan, margin: int, least: int) -> Decision:
     parts, first = plan.parts, [s for s in work if s.wave == 1]
     for lane, part in enumerate(parts):
         tries = [s for s in first if s.lane == lane]
-        if (1, lane) in running or len(tries) >= TRIES or any(not s.lost for s in tries):
+        if (1, lane) in running | view.waiting or len(tries) >= TRIES or any(not s.lost or s.ended_by == REFUSED for s in tries):
             continue
         hold = _share(view, WORK_PERCENT, len(parts), least)
         if hold and not _full(view, margin):
             others = tuple(p for p in parts if p is not part)
             return WorkOrder(parent_digest=None, prompt=task_prompt(view, part, others), again=task_prompt(view, part, others, goes_on=True),
                              handoff="", hold_micros=hold, lane=lane, wave=1, brief=_brief(part.task),
-                             task="" if part.direct else without(part.task), agent=part.agent.id if part.agent else None)
-    if running:
+                             task="" if part.direct else without(part.task), agent=part.agent.id if part.agent else None, want=part.want)
+    if running or view.waiting:
         return Wait()
     later = [s for s in work if s.wave > 1]
     made = [s for s in first if not s.lost and s.patch_digest]
@@ -202,7 +216,7 @@ def _work(view: JobView, plan: Plan, margin: int, least: int) -> Decision:
         checks = [s for s in later if s.lane == CHECK]
         if plan.check and len(parts) == 1 and hold and len(checks) < TRIES and all(s.lost for s in checks):
             return WorkOrder(parent_digest=last.patch_digest, prompt=check_prompt(view, parts[0], last), handoff="", hold_micros=hold,
-                             wave=wave, lane=CHECK, other_than=last.source, brief="check this result and finish it")
+                             wave=wave, lane=CHECK, other_than=last.source, brief="check this result and finish it", want=plan.checker)
         return Freeze(last.patch_digest)
     repairs = [s for s in later if s.lane == REPAIR]
     if hold and len(repairs) < REPAIRS:
@@ -240,11 +254,13 @@ changes are thrown away. The person waits for you, so be quick.
 ROUTE_RULES = """\
 How to decide:
 - Is it a question, or can you answer from the project and from what you know about it? Then answer it yourself.
-- Everything else is work for agents. One agent is right for most requests, also for a whole small program. Take several (at most 4) only for parts that are in different files and can be done at the same time.
+- Everything else is work for agents. You choose how many, and there is no limit. One is right for a change that hangs together. Take several when the work has parts that can be done at the same time in different files, and as many as there are such parts: it is done sooner. Each more uses the person's plan or money and has to be fitted to the rest, so start none without a real part of its own.
+- You also choose what each agent is: its kind ("on"), and if the usual one does not fit the task, its "model" and "effort". Take a stronger model or more effort for what is hard, a faster one for what is simple. Leave out what does not matter. An agent that is there already keeps its kind.
+- Use all the kinds you have. They are good at different things and make different mistakes, and each has a limit of its own: with several tasks give some to each kind, and with one task do not always take the same.
 - An agent that worked on something before remembers it. Give it what continues its work. Write "new" for a new agent.
 - An agent sees the project, its own earlier work and the task you write, but not this conversation. So write in the task everything it needs, with the person's own wishes, and how to see that it is done. Do not decide details for it that the person left open.
-- "check": true lets a second agent test the result before the person gets it. Use it for large or risky work.
-- If it is not clear which way is right and trying is worth twice the cost, let two agents compete.
+- "check": true lets a second agent, of another kind if there is one, test the result before the person gets it. Use it for large or risky work with one agent; the work of several is always put together and tested by one more. Instead of true you can say who: {"on": "codex"}.
+- If it is not clear which way is right and trying is worth the cost, let two or more agents compete.
 - If the person only wants the project started, let an agent look up how, or say it yourself if you know. Then the final message must end with one block like this: the command, and on the next line its address if it serves a page. Pebble Swarm offers to run it on the person's computer.
 ```run
 python3 -m app 8000
@@ -256,10 +272,10 @@ End your final message with one block in exactly one of these three forms:
 {"do": "answer"}
 ```
 ```swarm
-{"do": "work", "agents": [{"name": "Flint", "task": "..."}, {"name": "new", "task": "..."}], "check": false}
+{"do": "work", "agents": [{"name": "Flint", "task": "..."}, {"name": "new", "on": "codex", "task": "..."}, {"name": "new", "on": "claude", "model": "...", "effort": "high", "task": "..."}], "check": false}
 ```
 ```swarm
-{"do": "compete", "task": "..."}
+{"do": "compete", "task": "...", "agents": [{"on": "claude"}, {"on": "codex"}]}
 ```
 What you write before the block is shown to the person: the whole answer, or one or two plain sentences on who does what. They never see the block.
 """
@@ -334,6 +350,15 @@ def _team(view: JobView) -> str:
         for a in agents)
 
 
+def _kinds(view: JobView) -> str:
+    swarm = view.swarm
+    if not swarm.kinds:
+        return ""
+    room = "" if swarm.room is None else (f"\nThis computer has memory for about {swarm.room} more agent{'s' * (swarm.room != 1)} at the same time now. "
+                                          "If you start more, they wait for their turn.")
+    return "New agents can be:\n" + crew.told(swarm.kinds, swarm.picks) + room
+
+
 def route_prompt(view: JobView, goes_on: bool) -> str:
     parts = [] if goes_on else [ROUTE]
     if goes_on:
@@ -341,7 +366,7 @@ def route_prompt(view: JobView, goes_on: bool) -> str:
     elif view.swarm.rounds or view.swarm.changed:
         parts += ["What was before, oldest first:\n" + "\n".join(_round(r, "") for r in view.swarm.rounds[-ROUNDS_TOLD:]) if view.swarm.rounds else "",
                   *_folder(view.swarm)]
-    parts += [_team(view), f"The person writes now:\n\n{view.swarm.message}", "---\n\n" + ROUTE_RULES]
+    parts += [_team(view), _kinds(view), f"The person writes now:\n\n{view.swarm.message}", "---\n\n" + ROUTE_RULES]
     return "\n\n".join(p.strip("\n") for p in parts if p) + "\n"
 
 
@@ -369,18 +394,24 @@ def task_prompt(view: JobView, part: Part, others: tuple[Part, ...], goes_on: bo
         text = _asked(view, part)
     if others:
         text += ("\nOther agents do the other parts at the same time, each in a copy of the project of its own. Leave these to them:\n"
-                 + "\n".join(f"- {_clip(p.task, 600)}" for p in others) + "\n")
+                 + "\n".join(f"- {_clip(p.task, _each(OTHERS_CHARS, others, 600))}" for p in others) + "\n")
     return text + "\n---\n\n" + (AGAIN if goes_on else HOW.format(start="It is as the person has it."))
 
 
+def _each(room: int, of, most: int) -> int:
+    """Characters for each one, so that a prompt for many still fits."""
+    return min(most, max(60, room // max(1, len(of))))
+
+
 def join_prompt(view: JobView, parts: tuple[Part, ...], first: list[SessionRecord]) -> str:
-    done = []
+    done, much = [], _each(DONE_CHARS, parts, 1_500 + SAID_CHARS)
+    task, said = much * 2 // 3, min(SAID_CHARS, much // 3)
     for lane, p in enumerate(parts):
         s = next((s for s in first if s.lane == lane and not s.lost), None)
         what = ("it was not done: do it" if s is None or not s.cli_ok and not s.patch_digest else
-                f"changes are in the project. The agent said: {_clip(s.said, SAID_CHARS)}" if s.patch_digest else
-                f"no file was changed. The agent said: {_clip(s.said, SAID_CHARS)}")
-        done.append(f"- {_clip(p.task, 1_500)}\n  Now: {what}")
+                f"changes are in the project. The agent said: {_clip(s.said, said)}" if s.patch_digest else
+                f"no file was changed. The agent said: {_clip(s.said, said)}")
+        done.append(f"- {_clip(p.task, task)}\n  Now: {what}")
     return ("Several agents each did a part of one request, at the same time and without seeing each other's work. Their changes were "
             "put together, and that is what you find in the project.\n\n"
             f"The person's request:\n\n{_request(view)}\n\nThe parts:\n" + "\n".join(done) + "\n\n{conflicts}"

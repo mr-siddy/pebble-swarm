@@ -83,6 +83,8 @@ This opens the terminal app, and starts the background service if it is not runn
 
 A folder has one swarm. Every message goes to its **orchestrator**, which answers you or gives the work to one agent or to several. The agents stay: each remembers what it did before, also when you open the app again. To talk to one agent, open it (tab, then enter) and write there, or start your message with its name: `@Flint use cents`. An agent that is working is told at once; it stops what it does and goes on with your words. Other messages wait until the work in progress is done. `/new` starts anew, with agents that know nothing of what was said; your files stay.
 
+The orchestrator decides how many agents a message needs, whether they are Claude Code or Codex, and which model and effort each one gets. `/model` lets you decide instead: for the orchestrator, for all Claude or all Codex agents, or for one agent. `/model orchestrator opus high` does it in one line, and `m` on an agent in the Agents view opens the same choice. It counts from the next turn, and what you chose always wins. With another model an agent remembers what was said; if it moves between Claude and Codex it starts a new conversation and is told what happened before. Your plan decides which models you may use: if it refuses one, you are told.
+
 To give agents a file, type `@` and choose it. `@~/` and `@/` find files outside the project; agents get a copy of those. On a Mac, ctrl+v pastes an image: a screenshot, or a file you copied in Finder. You can also drag an image into the terminal. A message can carry 20 MB, and files that look like secrets are refused. What an agent can do with an image depends on its model: a local model may not see images at all.
 
 Agents work on a copy of the folder, without files that look like secrets. A result that passes its tests is put into your folder, but never over something you changed in the meantime. `/undo` takes it out again and `/diff` shows it. If you would rather decide each time, type `/apply ask` once; then your files change only when you type `/apply`.
@@ -134,7 +136,7 @@ pebble-swarm sources --check          # what is connected, and which logins are 
 pebble-swarm disconnect claude-2      # also deletes that login from this computer
 ```
 
-A Codex login runs one agent at a time, and a Claude login up to two (`--parallel` changes that). If a login reaches its plan's limit, its work waits or goes to something else you connected, but never to another login of the same provider. Use only accounts of your own.
+A Claude login runs as many agents as are needed (`--parallel` sets a limit). A Codex login runs one at a time, because OpenAI does not allow its login file to be used by several at once; more Codex work waits for its turn, or connect a second Codex account of yours. If a login reaches its plan's limit, its work waits or goes to something else you connected, but never to another login of the same provider. Use only accounts of your own.
 
 **An API key.** This costs money. The app reads the key only when it starts, from the terminal that starts it:
 

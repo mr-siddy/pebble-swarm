@@ -19,7 +19,7 @@ from uuid import UUID
 
 import psycopg
 
-from swarm import activity, bill, chats, gate, names, orchestrator, sources, vitals
+from swarm import activity, bill, chats, gate, names, orchestrator, sources, strategies, vitals
 from swarm.grader import repo_path
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.tasks import Task, TaskError, load_task
@@ -205,7 +205,7 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
             "task": (r["asked"] or "") if asked else told.get("task") or told.get("brief") or (_goal(alone["task_path"]) if alone else ""),
             "summary": orchestrator.without_plan(res.get("summary") or ""), "error": res.get("error"),
             "patch_digest": (r["output_digest"] or None) if done else None, "verdict": r["verdict"] if done else None,
-            "vitals": doing.get(r["id"], {}), "steps": _steps(steps.get(r["id"], []), r["role"])})
+            "told": {k: told[k] for k in ("model", "effort", "by") if told.get(k)}, "vitals": doing.get(r["id"], {}), "steps": _steps(steps.get(r["id"], []), r["role"])})
     said = conn.execute(f"SELECT m.*, {chats.WAITS} AS waits, 'worker' AS kind, 0 AS nth FROM chat_messages m WHERE m.to_agent = %(a)s "
                         "OR (m.to_agent IS NULL AND m.chat_id = %(c)s AND m.position > %(p)s) ORDER BY m.position DESC LIMIT 50",
                         {"a": agent_id, "c": g["chat_id"] if g and g["kind"] == "orchestrator" else None,
@@ -303,7 +303,7 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
         "facts": typed["facts"] if typed else {},
         "target_ratio": task.perf.target_ratio if task and task.perf else None,
         "mem_ratio_max": task.perf.mem_ratio_max if task and task.perf else None,
-        "max_sessions": (job["settings"] or {}).get("max_sessions"),
+        "max_sessions": most if (most := (job["settings"] or {}).get("max_sessions")) != strategies.NO_LIMIT else None,
         "now": _iso(now), "baseline_at": _iso(base["created_at"]) if base else None,
         "reserve_left_micros": the_bill.reserve_held - the_bill.reserve_released,
         "held_micros": sum(x["held_micros"] for x in attempts),
