@@ -18,7 +18,6 @@ from swarm.tui.logo import shade
 from swarm.tui.theme import AMBER, DOT, GREEN, LINE, MUTED, PROMPT, RED, SAND, SPINNER, TEAL
 
 SHOWN = 40              # swarms, the newest
-AGENTS = 8              # of one swarm, the last ones that worked
 LIT = 12                # frames
 ITEMS = 3               # files or commands in one box
 ROOT = "pebble-swarm"
@@ -118,8 +117,8 @@ def _add(parent: Node, n: Node) -> Node:
 
 def _swarm(root: Node, s: dict, world: dict, d: dict | None, opened: dict[str, bool]) -> None:
     busy, (mark, colour, words) = s["state"] != "closed", feed.doing(s)
-    boss = next((a for a in s["agents"] if a["role"] == "route"), None)
-    team = [a for a in s["agents"] if a is not boss]
+    team, old = feed.focus(s)
+    boss = team.pop(0) if team and team[0]["role"] == "route" else None
     live = busy and d is not None
     about = Row([(feed.orchestrator(d) if live else words, colour, False)], feed.age(s, s.get("now") or world["now"]), loose=live)
     n = _add(root, Node(s["id"], "swarm", colour, [Row([(f"{mark} ", colour, True), (_one(feed.project(s)), None, True)]), about], swarm=s["id"],
@@ -131,9 +130,7 @@ def _swarm(root: Node, s: dict, world: dict, d: dict | None, opened: dict[str, b
     full = {a["id"]: a for a in feed.agents(d)} if d else {}
     if boss and boss["id"] in full and (used := _tokens(full[boss["id"]])):
         n.rows.append(used)
-    if len(team) > AGENTS:
-        n.below = f"{len(team) - AGENTS} earlier agents"
-        team = sorted(sorted(team, key=lambda a: a["ended_at"] or "~")[-AGENTS:], key=team.index)       # those that work are the last
+    n.below = _s(len(old), "earlier agent") if old else ""
     boxes: dict[str, Node] = {}
     for brief in team:
         a = full.get(brief["id"])

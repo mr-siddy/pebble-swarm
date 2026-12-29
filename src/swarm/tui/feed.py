@@ -52,6 +52,17 @@ def agents(d: dict) -> list[dict]:
     return [a for a in d.get("attempts", []) if a["kind"] == "explore"]
 
 
+def focus(s: dict) -> tuple[list[dict], list[dict]]:
+    """The agents of a swarm of GET /world: those to look at now, its orchestrator first, and the earlier ones, the last that
+    worked first. Now means: at work, or in the newest round that gave work to any agent."""
+    boss = next((a for a in reversed(s["agents"]) if a["role"] == "route"), None)       # after /new there is another one
+    jobs = {a["job_id"] for a in s["agents"] if a["role"] != "route"}
+    newest = next((r["job_id"] for r in reversed(s["rounds"]) if r["job_id"] in jobs), None)
+    now = [a for a in s["agents"] if a is boss or a["state"] == "running" or a["role"] != "route" and a["job_id"] == newest]
+    old = [a for a in s["agents"] if a not in now]
+    return sorted(now, key=lambda a: a is not boss), sorted(old, key=lambda a: a["ended_at"] or "", reverse=True)
+
+
 def tint(name: object) -> str:
     """An agent has the same colour everywhere; it goes with its name."""
     name, _, again = str(name or "").partition("-")

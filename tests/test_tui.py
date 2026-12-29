@@ -17,7 +17,7 @@ from rich.console import Console, Group
 
 from swarm import cli, service
 from swarm.install import InstallError
-from swarm.tui import feed, graph, logo, patches, replay, terminal
+from swarm.tui import feed, graph, logo, patches, replay, terminal, views
 from swarm.tui.app import COMMANDS, SwarmApp
 from swarm.tui.client import Client
 from swarm.tui.prompt import Prompt
@@ -1250,17 +1250,113 @@ def project(rounds=1, workers=2) -> tuple[dict, dict[str, dict]]:
     return one, details
 
 
-def test_a_project_is_one_box_with_its_orchestrator_and_all_its_agents():
+def test_a_project_is_one_box_with_its_orchestrator_and_the_agents_of_now():
+    s, details = project(rounds=1, workers=12)
+    assert sum(n.kind == "agent" for n in drawn(world(s), details, size=(150, 200))[0].nodes.values()) == 12      # all, however many
     s, details = project(rounds=3)
     layout, _, out = drawn(world(s), details, size=(150, 60))
-    assert [n.id for n in layout.nodes.values() if n.kind in ("swarm", "agent")] == ["s-chess", *(f"s-chess/w{i}" for i in range(4))]
+    assert [n.id for n in layout.nodes.values() if n.kind in ("swarm", "agent")] == ["s-chess", "s-chess/w2", "s-chess/w3"]
     assert layout.nodes["s-chess"].agent == "o" and "orchestrator" in out and "Message 2" in out and "↑5k ↓200" in out and "Message 0" not in out
-    assert out.count("Flint") == 1 and "Orchestrator" not in out
+    assert "2 earlier agents" in out and "Flint" not in out and out.count("Jasper") == 1 and "Orchestrator" not in out
     s, details = project(rounds=9)
     _, _, out = drawn(world(s), details, size=(150, 90))
-    assert "2 earlier agents" in out and "Flint" not in out and "Quartz" in out
+    assert "8 earlier agents" in out and "Flint" not in out and "Quartz" in out
     before = drawn(world(s), {}, size=(150, 90))[2]                     # nothing was read yet
     assert "chess" in before and "Quartz" in before and "↑5k" not in before
+
+
+def test_who_is_looked_at_now_and_who_is_earlier():
+    s, _ = project(rounds=3)
+    ids = lambda s: [[a["id"] for a in part] for part in feed.focus(s)]             # noqa: E731
+    assert [ids(s)[0], sorted(ids(s)[1])] == [["o", "w2", "w3"], ["w0", "w1"]]
+    deciding = s | {"rounds": s["rounds"] + [s["rounds"][-1] | {"job_id": "j3"}]}       # no agent has work of the new round yet
+    assert ids(deciding)[0] == ["o", "w2", "w3"]
+    w0 = next(a for a in s["agents"] if a["id"] == "w0")
+    w0 |= {"state": "running", "ended_at": None}                                        # whoever works is never put away
+    assert "w0" in ids(s)[0]
+    anew = s | {"agents": s["agents"] + [s["agents"][0] | {"id": "o2", "job_id": "j3"}]}        # after /new
+    assert ids(anew)[0][0] == "o2" and "o" in ids(anew)[1]
+
+
+def earlier_agents(swarmd) -> None:
+    s, swarmd.jobs = project(rounds=3)
+    swarmd.world = world(s)
+    swarmd.people = {a["agent_id"]: person(d, a, j, name=a["name"]) for j, d in swarmd.jobs.items() for a in d["attempts"]}
+
+
+def test_earlier_agents_are_in_a_bar_that_opens(swarmd, tmp_path):
+    earlier_agents(swarmd)
+
+    async def script(app, pilot, type_):
+        await type_("/agents")
+        page, bar = app.screen, app.screen.query_one(views.Earlier)
+        assert page.column("team").ids == ["o", "w2", "w3"] and app.agent == "o"
+        assert "▸ 2 earlier agents  e opens" in screen(app) and not bar.rows.display
+        await pilot.press("e")
+        await pilot.pause(0.2)
+        assert bar.rows.has_focus and app.agent == bar.ids[0] and "▾ 2 earlier agents" in screen(app)
+        await pilot.press("down")
+        await pilot.pause(0.2)
+        assert app.agent == bar.ids[1] and page.column("team").ids == ["o", "w2", "w3"]
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, Panel) and app.screen.agent == bar.ids[1]
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        assert app.screen is page and bar.open
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        assert app.screen is page and not bar.open and app.agent == "o" and page.column("team").has_focus
+        await pilot.click("#earlier-line")
+        await pilot.pause(0.2)
+        assert bar.open
+        await pilot.press("left")
+        await pilot.press("right")
+        await pilot.pause(0.2)
+        assert page.column("team").has_focus and app.agent in ("o", "w2", "w3")
+    drive(swarmd, tmp_path, script)
+
+
+def test_the_graph_has_the_same_bar(swarmd, tmp_path):
+    earlier_agents(swarmd)
+
+    async def script(app, pilot, type_):
+        await type_("/graph")
+        page, bar = app.screen, app.screen.query_one(views.Earlier)
+        assert "▸ 2 earlier agents  e opens" in screen(app) and "s-chess/w0" not in page.layout_.nodes
+        await pilot.press("e")
+        await pilot.pause(0.2)
+        assert bar.rows.has_focus
+        await pilot.press("down", "enter")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, Panel) and app.screen.agent == bar.ids[1]
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        assert app.screen is page and not bar.open
+        before = page.chosen
+        await pilot.press("right")
+        assert page.chosen != before                # the arrows move in the tree again
+    drive(swarmd, tmp_path, script)
+
+
+def test_an_agent_goes_to_the_bar_when_the_next_work_begins(swarmd, tmp_path):
+    earlier_agents(swarmd)
+
+    async def script(app, pilot, type_):
+        await type_("/agents")
+        await pilot.press("down")
+        await pilot.pause(0.2)
+        assert app.agent == "w2"
+        d = job("open", [agent("Amber", "running", id="a9", agent_id="w9")], goal="Next")
+        s = swarmd.world["swarms"][0]
+        swarmd.jobs["j3"], swarmd.people["w9"] = d, person(d, d["attempts"][0], "j3")
+        s |= {"job_id": "j3", "state": "open", "rounds": s["rounds"] + [s["rounds"][-1] | {"job_id": "j3"}],
+              "agents": s["agents"] + in_world("j3", d)["agents"]}
+        await pilot.pause(1.4)
+        assert app.screen.column("team").ids == ["o", "w9"] and app.agent == "w9" and "4 earlier agents" in screen(app)
+    drive(swarmd, tmp_path, script)
 
 
 def test_what_is_known_of_a_project_comes_from_all_its_rounds():

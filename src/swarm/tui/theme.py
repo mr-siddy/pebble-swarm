@@ -49,6 +49,11 @@ Agents, Graph, Panel {{ background: ansi_default; }}
                       text-wrap: nowrap; text-overflow: ellipsis; }}
 #columns OptionList > .option-list--option-highlighted {{ background: ansi_default; color: ansi_default; text-style: bold; }}
 #columns OptionList:focus > .option-list--option-highlighted {{ background: #45423a; color: #f4efe2; text-style: none; }}
+#earlier {{ height: auto; border-top: solid {LINE}; background: ansi_default; }}
+#earlier-line {{ height: 1; padding: 0 1; background: ansi_default; }}
+#old {{ height: auto; max-height: 8; border: none; padding: 0 1; background: ansi_default; text-wrap: nowrap; text-overflow: ellipsis; }}
+#old > .option-list--option-highlighted {{ background: ansi_default; color: ansi_default; text-style: bold; }}
+#old:focus > .option-list--option-highlighted {{ background: #45423a; color: #f4efe2; text-style: none; }}
 Terminal {{ height: 1fr; padding: 0 1; background: ansi_default; }}
 Terminal > Static, #columns Terminal > Static {{ height: auto; padding: 0; margin-bottom: 0; background: ansi_default; }}
 Terminal > .mine, #columns Terminal > .mine {{ background: #45423a; color: #f4efe2; margin: 1 0; }}
