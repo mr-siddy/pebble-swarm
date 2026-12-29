@@ -873,6 +873,21 @@ def test_who_starts_to_scroll_up_is_not_pulled_back(swarmd, tmp_path):
     drive(swarmd, tmp_path, script)
 
 
+def test_who_scrolls_up_just_as_something_arrives_is_not_pulled_back(swarmd, tmp_path):
+    two_swarms(swarmd)
+    swarmd.jobs["new"]["attempts"][1]["steps"] = [step("run", f"echo {i}", True) | {"id": i} for i in range(100)]
+
+    async def script(app, pilot, type_):
+        await type_("/agents")
+        shown = app.screen.query_one(terminal.Terminal)
+        assert shown.scroll_offset.y == shown.max_scroll_y > 40
+        terminal.stay_at_end(shown)             # something arrives, and the reader moves right after it is drawn
+        shown.call_after_refresh(shown.scroll_to, y=0, animate=False, immediate=True)
+        await pilot.pause(0.3)
+        assert shown.scroll_offset.y < shown.max_scroll_y - 20
+    drive(swarmd, tmp_path, script)
+
+
 def test_an_agent_is_written_to_on_its_page_while_it_works(swarmd, tmp_path, monkeypatch):
     monkeypatch.setattr("swarm.tui.views.LOOK_S", 0.05)
     monkeypatch.setattr("swarm.tui.views.LIVE_S", 0.05)

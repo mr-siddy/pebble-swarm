@@ -137,7 +137,7 @@ def stay_at_end(box: VerticalScroll) -> None:
 
     def go() -> None:
         if box.scroll_target_y >= end:
-            box.scroll_end(animate=False)
+            box.scroll_end(animate=False, immediate=True)       # later could undo a move they make in between
     if box.scroll_target_y >= end:              # where they are going, not where they are
         box.call_after_refresh(go)
 
