@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -1703,3 +1704,10 @@ def test_a_refused_model_is_explained(swarmd, tmp_path):
         await type_("Make a shop")
         assert "may not use claude-x" in screen(app) and "/model" in screen(app)
     drive(swarmd, tmp_path, script)
+
+
+def test_the_readme_lists_every_command():
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    table = readme.split("### Commands in the terminal app")[1].split("\n### ")[0]
+    first = " ".join(line.split("|")[1] for line in table.splitlines() if line.startswith("|"))
+    assert set(re.findall(r"`/([a-z]+)`", first)) == set(COMMANDS)

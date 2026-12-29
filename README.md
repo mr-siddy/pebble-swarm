@@ -91,15 +91,85 @@ Agents work on a copy of the folder, without files that look like secrets. A res
 
 To see your project work, ask for it: `start the server`. An agent says how to start it, Pebble Swarm shows you the whole command, and only if you agree it runs in your folder, **on your computer and not in a container**. It says "Running" once the address answers. `/stop` ends it, and so does closing the app. `/run` asks again, and `/run npm start` runs a command of your own.
 
-`/` lists every command, shift+tab chooses another way to work together than the orchestrator's, and esc stops the swarm. Closing the app does not stop a swarm: open it in the same folder to see how it went.
+Closing the app does not stop a swarm: open it in the same folder to see how it went.
 
-Tab goes through three views:
+### The three views
 
-- **Chat**: say what to do, and read the result.
-- **Agents**: your projects, the agents of one, and the terminal of the chosen one, live: its task, the commands it runs and what they print. Also its tokens, how full its context is and when it is compacted, its model, and its container. Enter opens an agent, with a line to write to it.
-- **Graph**: everything as a tree that grows from left to right: your projects, each with its orchestrator, their agents, the agents that went on from another one's changes, and what each one did. While a swarm works you see its messages travel: what each agent was asked to do, what it handed in, and whether that passed. `m` shows all messages with the agents' notes, and `r` plays a finished swarm once more. The arrows move, space opens and closes a box, `+` and `-` open and close whole levels, and enter on an agent shows all of its work.
+Tab goes from one to the next. The pictures show the real app with an example project. The models' answers in them are scripted, so token counts and prices are not typical.
 
-`/agents` and `/graph` open them too, and `/logins` lists your logins.
+**Chat**: say what to do, watch the agents, and read the result.
+
+<p align="center">
+  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-chat.webp" alt="The Chat view. A finished message with the files it changed, and a second one on which Flint, a Claude Code agent, and Opal, a Codex agent, work at the same time" width="100%">
+</p>
+
+**Agents**: your projects, the agents of one, and the terminal of the chosen one, live: its task, the commands it runs and what they print. Also its tokens, how full its context is and when it is compacted, its model, and its container. Enter opens an agent, with a line to write to it.
+
+<p align="center">
+  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-agents.webp" alt="The Agents view in three columns: the project, its three agents with model, tokens, context and memory, and the terminal of Flint, which is running the tests" width="100%">
+</p>
+
+**Graph**: everything as a tree that grows from left to right: your projects, each with its orchestrator, their agents, the agents that went on from another one's changes, and what each one did. While a swarm works you see its messages travel: what each agent was asked to do, what it handed in, and whether that passed.
+
+<p align="center">
+  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-graph.webp" alt="The Graph view: a tree from the project and its orchestrator to two agents and the files each one read, edited and tested, with the messages between them below" width="100%">
+</p>
+
+### Commands in the terminal app
+
+Type `/` in the chat to see them all; tab completes a name.
+
+| Command | What it does |
+| - | - |
+| **Agents and models** | |
+| `/model` | choose the model and effort of the orchestrator, of all Claude or Codex agents, or of one agent. In one line: `/model orchestrator opus high`, `/model Flint sonnet`, `/model codex auto` |
+| `/mode` | choose how the agents work together; the orchestrator decides unless you change it |
+| `/agents`, `/graph` | open these views |
+| **Your files** | |
+| `/diff` | show what the last result changed |
+| `/undo` | take the last result out of your folder again |
+| `/apply` | put a waiting result into your folder. `/apply ask` makes every result wait for this, `/apply auto` ends that |
+| `/run` | start the project on your computer with the command an agent suggested, after asking you. `/run npm start` does the same with a command of your own |
+| **The conversation** | |
+| `/stop` | stop the working swarm, or what `/run` started. If both are going, it asks which |
+| `/new` | start anew, with agents that know nothing of what was said; your files stay |
+| `/resume` | go on with an earlier conversation that has no folder; only if you opened the app in your home folder or above it |
+| **Logins** | |
+| `/login` | sign in to Claude Code or Codex. `/login claude work` adds another account and calls it `work` |
+| `/logins` | list your logins and models, and whether they are signed in |
+| `/use` | choose which logins the swarm may use: `/use claude work`, or `/use all` |
+| **The app** | |
+| `/web` | open the web app in your browser, signed in |
+| `/help` | list the commands and keys |
+| `/quit` | leave; a working swarm goes on |
+
+On an agent's own page only `/diff` and `/stop` work.
+
+### Keys in the terminal app
+
+| Where | Key | What it does |
+| - | - | - |
+| Everywhere | tab | next view: chat, agents, graph |
+| | ctrl+o | show every step, or only the newest |
+| Chat | enter, ctrl+j | send; new line |
+| | `@Flint` | write to this agent, also while it works |
+| | `@file` | give the agents a file or folder |
+| | ctrl+v | paste an image or a copied file (Mac) |
+| | ↑ ↓ | earlier messages |
+| | shift+tab | another way for the agents to work together |
+| | esc | stop the swarm |
+| | ctrl+c | clear what you typed; twice on an empty line: leave |
+| Agents | ↑ ↓ ← → | choose an agent; change the column |
+| | enter | open the agent, to write to it |
+| | m, g | choose its model; show the graph |
+| An agent's page | ↑ ↓ ← → | scroll; go to the next agent |
+| | ctrl+d | show its changes |
+| Graph | arrows | go from box to box |
+| | space, + and - | open or close a box; whole levels |
+| | enter | open the agent, with all of its work |
+| | m, r, a | all messages with the agents' notes; replay a finished swarm; the Agents view |
+| All but Chat | shift+tab | the view before |
+| | esc | back |
 
 ## Your first swarm, with a free local model
 
@@ -292,9 +362,9 @@ Local models stay in Ollama. `ollama list` shows them. Remove both the model and
 ollama rm pebble-gpt-oss-20b-64k gpt-oss:20b      # for example
 ```
 
-## Commands
+## Commands in your shell
 
-`pebble-swarm` alone opens the terminal app. `pebble-swarm COMMAND --help` shows a command's options.
+`pebble-swarm` alone opens the terminal app, which has [commands of its own](#commands-in-the-terminal-app). `pebble-swarm COMMAND --help` shows a command's options.
 
 | Command | What it does |
 | - | - |
