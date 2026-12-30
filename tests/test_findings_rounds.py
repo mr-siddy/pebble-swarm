@@ -104,7 +104,7 @@ def test_what_one_finds_to_fail_reaches_the_others_now_and_later(lab, judge, mon
 
     play(lab, gives("Paint app.py"))
     assert "proven not to work, Flint:\n> Asking twice is slow" in asked(lab, "Orchestrator") and "Only an idea" not in asked(lab, "Orchestrator")
-    assert "> Asking twice is slow" in asked(lab, "Slate") and "Caching helps" not in asked(lab, "Slate")
+    assert "> Asking twice is slow" in asked(lab, "Jasper") and "Caching helps" not in asked(lab, "Jasper")
     assert len(judge.ran) == 3
 
 

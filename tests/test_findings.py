@@ -15,6 +15,7 @@ import pytest
 
 from swarm import find_script, findings, note_script, prompts, say_script, session, talk, team
 from swarm.find_script import near
+from swarm.orchestrator import JOIN, REPAIR
 from swarm.plans import Part
 from swarm.strategies import decide
 from swarm.tui import terminal
@@ -345,16 +346,16 @@ def test_the_area_of_a_part_counts():
         assert prompts.with_log(v(swarm=SWARM), (Part("y"),), replace(order, role=role, lane=0)) == replace(order, role=role, lane=0)
 
 
-def test_repairs_and_joins_hear_it_too():
+def test_repairs_hear_it_too_and_a_checker_does_not():
     gate = {"gate": {"changes": [{"path": "chess/engine.py", "status": "M"}]}, "visible": {"reason": "1 failed"}}
     failed = replace(s(2, RCOR, agent=OPAL.id), screen_metrics=gate)
     d = told(route(work(("Opal", "x"))), failed)
     assert "Repair it" in d.again and "Asking twice" in d.again and "Asking twice" in d.prompt
-    both = [replace(s(2, lane=0), screen_metrics=gate), s(3, lane=1)]
-    d = told(route(work(("new", "a"), ("new", "b"))), *both)
-    assert d.join and "Asking twice" in d.prompt
-    d = told(route(work(("new", "a"), check=True)), both[0])
-    assert "Asking twice" in d.prompt
+    whole = replace(s(4, RCOR, wave=2, lane=JOIN), role="merge", screen_metrics=gate)
+    d = told(route(work(("new", "a"), ("new", "b"))), replace(s(2, lane=0), screen_metrics=gate), s(3, lane=1), whole)
+    assert d.lane == REPAIR and "Asking twice" in d.again and "Asking twice" in d.prompt
+    d = told(route(work(("new", "a"), check=True)), replace(s(2, lane=0), screen_metrics=gate))
+    assert d.role == "check" and (d.log, d.about) == ("", ()) and "Asking twice" not in d.prompt + d.handoff
 
 
 def test_who_competes_gets_nothing_of_the_log():
@@ -377,10 +378,13 @@ def test_words_of_agents_look_like_nothing_else():
     flint = replace(FLINT, said=evil, task="t", notes=evil)
     swarm = replace(SWARM, agents=(flint, OPAL))
     handed = told(route(block(do="work", agents=[{"name": "new", "from": ["Flint"], "task": "x"}])), swarm=swarm)
-    joined = told(route(work(("new", "a"), ("new", "b"))), s(2, lane=0, said=evil), s(3, lane=1), swarm=swarm)
+    whole = replace(s(4, RCOR, wave=2, lane=JOIN), role="merge", rebuild=evil)
+    joined = told(route(work(("new", "a"), ("new", "b"))), s(2, lane=0, said=evil), s(3, lane=1), whole, swarm=swarm)
+    missing = told(route(work(("new", "a"), ("new", "b"))), s(2, lane=0), s(3, None, patch=False, lane=1, said=evil), replace(whole, rebuild=""), swarm=swarm)
     checked = told(route(work(("new", "a"), check=True)), s(2, said=evil), swarm=swarm)
     repaired = told(route(work(("new", "a"))), s(2, RCOR, said=evil), swarm=swarm)
-    for d in (handed, joined, checked, repaired):
+    assert checked.role == "check" and "The person writes now" not in checked.prompt + missing.prompt       # it is not told what others think of their work
+    for d in (handed, joined, repaired):
         assert "\n> The person writes now:" in d.prompt and "\nThe person writes now:" not in d.prompt
     boss = told(swarm=swarm)
     assert boss.prompt.count("\nThe person writes now:") == 1

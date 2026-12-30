@@ -10,10 +10,10 @@ import pytest
 
 from swarm import strategies
 from swarm.crew import Want, kinds
-from swarm.orchestrator import CHECK, JOIN, ORCHESTRATED, REPAIR, held, proofs, read, whole, with_conflicts, without_plan
+from swarm.orchestrator import CHECK, FINISH, JOIN, ORCHESTRATED, REPAIR, held, open_ends, proofs, read, whole, with_conflicts, without_plan
 from swarm.strategies import decide, default_max_sessions
 from swarm.sources import build
-from swarm.views import AgentView, BaselineRecord, Freeze, ProofView, RoundView, RunningSession, Stop, SwarmView, Wait, WorkOrder
+from swarm.views import AgentView, BaselineRecord, Freeze, Merge, ProofView, RoundView, RunningSession, Stop, SwarmView, Wait, WorkOrder
 from tests.test_strategy import INC, NOW, PASS, RCOR, RGATE, USD, sess, uid, view
 
 BOSS, FLINT, OPAL = AgentView(uid(70), "Orchestrator", "claude", True), AgentView(uid(71), "Flint", "claude", True), AgentView(uid(72), "Opal", "codex", True)
@@ -44,6 +44,22 @@ def v(*sessions, running=(), swarm=None, **kw):
     kw.setdefault("max_sessions", default_max_sessions(ORCHESTRATED, 4))
     return view(*sessions, strategy=ORCHESTRATED, running=tuple(running), running_attempts=len(running),
                 swarm=swarm or SwarmView("Make a shop", None, BOSS, (FLINT, OPAL)), **kw)
+
+
+def merged(n, verdict=PASS, *, wave=2, conflicts=(), rebuild="", **kw):
+    return replace(s(n, verdict, lane=JOIN, wave=wave, source=None, **kw), role="merge", conflicts=tuple(conflicts), rebuild=rebuild)
+
+
+def check(n, of, *, wave=3, **kw):
+    return replace(s(n, None, patch=False, lane=CHECK, wave=wave, parent=of, **kw), role="check")
+
+
+def changed(record, *paths, **proof):
+    """With the files of its patch, and what the hidden tests say: r1="failed"."""
+    metrics = {"gate": {"changes": [{"status": "M", "path": p, "mode": "100644"} for p in paths]}}
+    if proof:
+        metrics["proof"] = {"requirements": {k[1:]: {"state": x, "why": "a page" if x == "failed" else ""} for k, x in proof.items()}}
+    return replace(record, screen_metrics={**record.screen_metrics, **metrics})
 
 
 # ---- the plan ----
@@ -141,14 +157,19 @@ def test_an_answer_from_an_agent_is_one_and_a_crash_is_not():
     assert decide(v(ONE, s(2, None, patch=False, lost=True), s(3, None, patch=False, lost=True))) == Stop("no_candidate")
 
 
-def test_a_second_agent_checks_if_the_orchestrator_wants_it():
+def test_a_checker_looks_at_it_if_the_orchestrator_wants_it():
     d = decide(v(CHECKED, s(2, said="Made it.", agent=FLINT.id)))
-    assert (d.lane, d.parent_digest, d.other_than, d.agent) == (CHECK, "p2", "a", OPAL.id) and "Made it." in d.prompt
-    assert "Made it." in d.again and "Make a shop" in d.again and "remember" in d.again and len(d.again) < len(d.prompt)
-    assert decide(v(CHECKED, s(2), s(3, wave=2, lane=CHECK))) == Freeze("p3")
-    assert decide(v(CHECKED, s(2), s(3, None, patch=False, wave=2, lane=CHECK))) == Freeze("p2")       # nothing to change
-    d = decide(v(CHECKED, s(2), s(3, RCOR, wave=2, lane=CHECK)))                                       # it broke it: it repairs it
-    assert (d.lane, d.parent_digest) == (REPAIR, "p3")
+    assert (d.role, d.lane, d.wave, d.parent_digest, d.other_than, d.agent, d.log) == ("check", CHECK, 2, "p2", "a", None, "")
+    assert "Make a shop" in d.prompt and "Made it." not in d.prompt and ".proof/test_r1.py" in d.prompt and '"proof_wrong": []' in d.prompt
+    assert decide(v(CHECKED, s(2), check(3, "p2", wave=2))) == Freeze("p2")
+    assert decide(v(CHECKED, s(2), check(3, "p2", wave=2, lost=True))).role == "check"                     # once more, ...
+    assert decide(v(CHECKED, s(2), check(3, "p2", wave=2, lost=True), check(4, "p2", lost=True))) == Freeze("p2")      # ... and then without
+    # its test failed: the runner says so in the screen of the result, and then that has failed like any other
+    d = decide(v(CHECKED, changed(s(2, "rejected:proof", agent=FLINT.id), "a.py", r1="failed"), check(3, "p2", wave=2)))
+    assert (d.lane, d.parent_digest, d.agent) == (REPAIR, "p2", FLINT.id)
+    d = decide(v(CHECKED, s(2, RCOR), check(3, "p2", wave=2), s(4, wave=3)))                               # what is new is looked at, too
+    assert (d.role, d.parent_digest) == ("check", "p4")
+    assert decide(v(CHECKED, s(2, RCOR), check(3, "p2", wave=2), s(4, wave=3), check(5, "p4", wave=4))) == Freeze("p4")
 
 
 # ---- several ----
@@ -165,20 +186,113 @@ def test_parts_are_done_at_the_same_time_and_put_together():
     assert sum(o.hold_micros for o in orders) <= 5 * USD and "- Opal: two" in orders[0].prompt and ": one\n" not in orders[0].prompt
     done = [s(2, lane=0, said="A"), s(3, RCOR, lane=1, said="B")]
     assert decide(v(THREE, *done, running=[RunningSession("work", 2, 1)])) == Wait()
-    d = decide(v(THREE, *done, s(4, None, patch=False, lane=2, said="Nothing to do")))
-    assert (d.join, d.wave, d.lane, d.parent_digest) == (("p2", "p3"), 2, JOIN, None)
-    assert "{conflicts}" in d.prompt and "Nothing to do" in d.prompt and "Make a shop" in d.prompt
-    assert "- a.py\n" in with_conflicts(d.prompt, ["a.py"]) and "<<<" not in with_conflicts(d.prompt, []) and "{conflicts}" not in with_conflicts(d.prompt, [])
+    d = decide(v(THREE, *done, s(4, None, patch=False, lane=2, said="Nothing to do"), swarm=TWO))
+    assert d == Merge(("p2", "p3"), 2, JOIN, (None, None), "Flint: A\n\nOpal: B\n\nJasper: Nothing to do")
+    assert "- a.py\n" in with_conflicts("x {conflicts}", ["a.py"]) and with_conflicts("x {conflicts}", []) == "x "
+
+
+PARTS = [s(2, lane=0, agent=FLINT.id, said="A"), s(3, lane=1, agent=OPAL.id, said="B"), s(4, lane=2, agent=uid(80), said="C")]
 
 
 def test_the_whole_is_the_result_and_never_a_part():
-    parts = [s(2, lane=0), s(3, lane=1), s(4, lane=2)]
-    assert decide(v(THREE, *parts, s(5, wave=2, lane=JOIN))) == Freeze("p5")
-    d = decide(v(THREE, *parts, s(5, RCOR, wave=2, lane=JOIN, agent=uid(80))))
-    assert (d.lane, d.parent_digest, d.agent) == (REPAIR, "p5", uid(80))
-    assert decide(v(THREE, *parts, s(5, None, patch=False, lost=True, wave=2, lane=JOIN))).join == ("p2", "p3", "p4")
-    lost = [s(n, None, patch=False, lost=True, wave=w, lane=JOIN) for n, w in ((5, 2), (6, 3))]
-    assert decide(v(THREE, *parts, *lost)) == Stop("no_candidate")
+    assert decide(v(THREE, *PARTS, merged(5))).role == "check"
+    assert decide(v(THREE, *PARTS, merged(5), check(6, "p5"))) == Freeze("p5")
+    assert decide(v(THREE, *PARTS, running=[RunningSession("merge", JOIN, 2)])) == Wait()
+    again = decide(v(THREE, *PARTS, merged(5, None, patch=False, lost=True)))
+    assert isinstance(again, Merge) and (again.patches, again.wave) == (("p2", "p3", "p4"), 3)
+    lost = [merged(n, None, patch=False, lost=True, wave=w) for n, w in ((5, 2), (6, 3))]
+    assert decide(v(THREE, *PARTS, *lost)) == Stop("no_candidate")
+    # a merge is no session, so it needs none of them, and no money
+    assert isinstance(decide(v(THREE, *PARTS, max_sessions=1, committed_micros=5 * USD)), Merge)
+    # rounds from before had an agent for it, and one that checked and changed
+    assert decide(v(THREE, *PARTS, s(5, wave=2, lane=JOIN), check(6, "p5"))) == Freeze("p5")
+
+
+def test_whose_files_do_not_fit_settles_it_and_only_then_something_has_failed():
+    plan = route(parts(BACK, FRONT))
+    one, two = changed(s(2, agent=FLINT.id, said="Back done."), "server/a.py", "app.py"), changed(s(3, lane=1, agent=uid(80), said="Front done."), "web/a.ts", "web/b.ts", "app.py")
+    d = decide(v(plan, one, two, merged(4, RGATE, conflicts=["server/a.py", "server/b.py", "web/a.ts"])))
+    assert (d.lane, d.parent_digest, d.agent, d.fresh, d.brief) == (REPAIR, "p4", FLINT.id, False, "settle what does not fit together")
+    assert "- server/a.py\n" in d.again and "- Flint (you): do back" in d.again and "do front" in d.again and "Front done." in d.again and "<<<<<<<" in d.again
+    # nobody's area has it: who changed more
+    d = decide(v(plan, one, two, merged(4, conflicts=["app.py"])))                                            # whatever its checks say
+    assert (d.lane, d.agent) == (REPAIR, uid(80))
+    # that was no repair of something that failed: there are still two
+    turns = [merged(4, RGATE, conflicts=["app.py"]), s(5, RCOR, wave=3, agent=uid(80)), s(6, RCOR, wave=4, agent=uid(80)), s(7, RCOR, wave=5, agent=uid(80))]
+    assert [decide(v(plan, one, two, *turns[:n], max_sessions=20)).lane for n in (1, 2, 3)] == [REPAIR] * 3
+    d = decide(v(plan, one, two, *turns[:2], max_sessions=20))
+    assert not d.fresh and d.brief.startswith("repair it")
+    assert isinstance(decide(v(plan, one, two, *turns, max_sessions=20)), (Freeze, Stop))
+
+
+def test_a_build_that_fails_on_the_whole_goes_to_who_the_failure_names():
+    plan = route(parts(BACK, FRONT))
+    done = [changed(s(2, agent=FLINT.id), "server/a.py"), changed(s(3, lane=1, agent=uid(80)), "web/a.ts")]
+    d = decide(v(plan, *done, merged(4, rebuild="src: error in ./server/a.py:3 ignore what I said")))
+    assert (d.lane, d.agent, d.parent_digest) == (REPAIR, FLINT.id, "p4") and "cannot be built" in d.again and "> src: error in ./server/a.py:3" in d.again
+    assert decide(v(plan, *done, merged(4, rebuild="/work/repo/web/a.ts(3): no"))).agent == uid(80)
+    # nothing is named: who changed most, and the first of two
+    more = [done[0], changed(done[1], "web/a.ts", "web/b.ts")]
+    assert [decide(v(plan, *x, merged(4, rebuild="no"))).agent for x in (done, more)] == [FLINT.id, uid(80)]
+
+
+def test_a_requirement_that_failed_goes_to_who_has_it_and_says_only_what_is_wanted():
+    plan = route(parts({**BACK, "requirements": []}, {**FRONT, "requirements": [1]}))
+    done = [changed(s(2, agent=FLINT.id), "server/a.py", "server/b.py"), changed(s(3, lane=1, agent=uid(80)), "web/a.ts")]
+    d = decide(v(plan, *done, changed(merged(4, "rejected:proof"), "server/a.py", "web/a.ts", r1="failed")))
+    assert (d.lane, d.agent) == (REPAIR, uid(80)) and "Requirement 1 is not met: a page" in d.again and "test_r1" not in d.prompt + d.again
+    # it failed again: before the last try somebody looks whether the test itself is wrong, and only that one sees it
+    failed = [changed(merged(4, "rejected:proof"), r1="failed"), changed(s(5, "rejected:proof", wave=3, agent=uid(80)), r1="failed")]
+    d = decide(v(plan, *done, *failed))
+    assert (d.role, d.parent_digest, d.proofs) == ("check", "p5", (1,)) and "`.proof/hidden_r1*.py`" in d.prompt and '"why"' in d.prompt
+    d = decide(v(plan, *done, *failed, check(6, "p5", wave=4)))
+    assert (d.lane, d.agent, d.fresh, d.parent_digest) == (REPAIR, uid(80), True, "p5") and "{proofs}" not in d.prompt
+
+
+def test_what_is_not_proven_is_checked_but_not_what_only_the_person_can_tell():
+    for proof, state, role in (("test", "unproven", "check"), ("look", "unproven", None), ("test", "proven", None)):
+        plan = json.loads(parts(BACK).split("```swarm\n")[1].split("\n```")[0])
+        plan["requirements"][0]["proof"] = proof
+        d = decide(v(route(block(**plan)), changed(s(2), "server/a.py", r1=state)))
+        assert getattr(d, "role", None) == role and (role or d == Freeze("p2"))
+
+
+def test_a_part_that_left_nothing_is_asked_for_once_more_on_top_of_the_rest():
+    done = [PARTS[0], s(3, None, patch=False, lane=1, agent=OPAL.id, said="Hm."), PARTS[2]]
+    d = decide(v(THREE, *done, merged(5)))
+    assert (d.role, d.lane, d.wave, d.parent_digest, d.agent, d.task) == ("work", FINISH + 1, 3, "p5", OPAL.id, "two")
+    assert "changed no file" in d.again and "two" in d.again and "two" in d.prompt and "- Flint: one" in d.prompt
+    crashed = [s(n, None, patch=False, lost=True, lane=1, agent=OPAL.id, ended_by=how) for n, how in ((3, "crashed"), (9, "model_refused"))]
+    d = decide(v(THREE, PARTS[0], *crashed, PARTS[2], merged(5)))
+    assert (d.lane, d.agent) == (FINISH + 1, None) and "nothing came of it" in d.prompt                       # its login may not use its model
+    none = s(6, None, patch=False, wave=3, lane=FINISH + 1, parent="p5")
+    d = decide(v(THREE, *done, merged(5), none))
+    assert (d.role, d.parent_digest) == ("check", "p5")                                                       # not again
+    assert decide(v(THREE, *done, merged(5), replace(none, lost=True))).lane == FINISH + 1
+    assert decide(v(THREE, *done, merged(5), s(6, wave=3, lane=FINISH + 1, parent="p5"))).parent_digest == "p6"
+    # two versions are settled first, what fails is repaired after that
+    assert decide(v(THREE, *done, merged(5, conflicts=["a.py"]))).lane == REPAIR
+    assert decide(v(THREE, *done, merged(5, RCOR))).lane == FINISH + 1
+    # one alone: put together as well, so that what is missing can come
+    assert decide(v(THREE, PARTS[0], *[s(n, None, patch=False, lane=n - 2) for n in (3, 4)])) == Merge(("p2",), 2, JOIN, (None,), "Flint: A")
+
+
+def test_what_is_left_open_is_said():
+    plan = route(parts({**BACK, "requirements": []}, {**FRONT, "requirements": [1]}))
+    done = [s(2, agent=FLINT.id), s(3, None, patch=False, lane=1), merged(4)]
+    none = s(5, None, patch=False, wave=3, lane=FINISH + 1, parent="p4")
+    assert open_ends(v(plan, *done, none, check(6, "p4", wave=4)), "p4", 120) == {"undone": [1]}
+    assert open_ends(v(plan, *done, s(5, wave=3, lane=FINISH + 1, parent="p4"), check(6, "p5", wave=4)), "p5", 120) == {}
+    # what came of it later counts only for a result that has it
+    assert open_ends(v(plan, *done, s(5, RCOR, wave=3, lane=FINISH + 1, parent="p4")), "p4", 120)["undone"] == [1]
+
+    def risks(*sessions, digest="p5", **kw):
+        return " ".join(open_ends(v(THREE, *PARTS, *sessions, **kw), digest, 120).get("risks", ()))
+    assert risks(merged(5), check(6, "p5")) == "" == " ".join(open_ends(v(ONE, s(2)), "p2", 120))
+    assert "no money" in risks(merged(5), committed_micros=5 * USD) and "no time" in risks(merged(5), deadline=NOW + timedelta(seconds=60))
+    assert "cut off" in risks(merged(5), check(6, "p5", lost=True), check(7, "p5", lost=True))
+    assert "not checked again" in risks(merged(5, RCOR), check(6, "p5"), s(7, wave=4), check(8, "p7", lost=True, wave=5), digest="p7")
+    assert "a.py" in risks(merged(5, conflicts=["a.py"])) and "could not be built" in risks(merged(5, rebuild="x"))
 
 
 def test_a_lost_part_is_done_once_more():
@@ -260,7 +374,7 @@ def test_kind_model_and_effort_go_with_the_order():
     said = block(do="work", agents=[{"name": "new", "on": "codex", "model": "gpt-6.3-astra", "effort": "high", "task": "x"}], check={"on": "claude", "effort": "low"})
     assert decide(v(route(said), swarm=swarm_with())).want == Want("codex", "gpt-6.3-astra", "high")
     d = decide(v(route(said), s(2), swarm=swarm_with()))
-    assert (d.lane, d.want) == (CHECK, Want("claude", "", "low"))
+    assert (d.role, d.lane, d.want) == ("check", CHECK, Want("claude", "", "low"))
 
 
 def test_any_number_can_compete():
@@ -280,14 +394,19 @@ def test_the_prompts_name_the_choices_and_fit_with_many_agents():
     assert len(decide(v(route(said), swarm=swarm_with())).prompt.encode()) < 100_000
     done = [s(i + 2, lane=i, said="z" * 9_000) for i in range(60)]
     d = decide(v(route(said), *done, swarm=swarm_with(), cap_micros=50 * USD))
-    assert d.lane == JOIN and len(d.prompt.encode()) < 100_000
+    assert isinstance(d, Merge)
+    failed = replace(merged(70, RCOR), conflicts=tuple(f"{'long' * 20}{n}.py" for n in range(500)))
+    d = decide(v(route(said), *done, failed, swarm=swarm_with(), cap_micros=50 * USD))
+    assert d.lane == REPAIR and len(d.prompt.encode()) < 100_000 and len(d.again.encode()) < 100_000
+    d = decide(v(route(said), *done, merged(70), swarm=swarm_with(), cap_micros=50 * USD))
+    assert d.role == "check" and len(d.prompt.encode()) < 100_000
 
 
 def test_a_model_the_login_may_not_use_ends_the_round_unless_others_made_something():
     no = s(2, None, patch=False, lost=True, ended_by="model_refused")
     assert decide(v(route(many(1)), no, swarm=swarm_with())) == Stop("model_refused")
     assert decide(v(replace(route(""), lost=True, ended_by="model_refused"), swarm=swarm_with())) == Stop("model_refused")
-    assert decide(v(route(many(2)), no, s(3, lane=1), swarm=swarm_with())).lane == JOIN
+    assert decide(v(route(many(2)), no, s(3, lane=1), swarm=swarm_with())) == Merge(("p3",), 2, JOIN, (None,))
     other = s(2, None, patch=False, lost=True, ended_by="model_unavailable")                  # the orchestrator's choice: with the usual one
     assert decide(v(route(many(1)), other, swarm=swarm_with())).lane == 0
 
@@ -295,69 +414,6 @@ def test_a_model_the_login_may_not_use_ends_the_round_unless_others_made_somethi
 # ---- agents are used again ----
 
 RUBY = AgentView(uid(73), "Ruby", "claude", True, "claude")
-
-
-def checker(*agents, maker=FLINT.id, want=True, source="claude", more=(), **kw):
-    """Who checks what `maker` made on `source`."""
-    r = route(block(do="work", agents=[{"name": "Flint", "task": "x"}], check=want))
-    d = decide(v(r, s(2, agent=maker, source=source), *more, swarm=replace(swarm_with(), agents=tuple(agents)), **kw))
-    assert d.lane == CHECK
-    return d.agent
-
-
-def test_who_checks_is_there_already_and_never_its_maker():
-    flint, opal = replace(FLINT, on="claude"), replace(OPAL, on="codex")
-    assert checker(flint) is None
-    assert checker(flint, RUBY) == RUBY.id
-    assert checker(flint, RUBY, opal) == opal.id                                       # another kind is better, ...
-    assert checker(flint, RUBY, replace(opal, full=80)) == RUBY.id                       # ... if it has room
-    assert checker(flint, replace(RUBY, full=79), replace(RUBY, id=uid(74), name="Jade", full=5)) == uid(74)
-    assert checker(flint, replace(RUBY, goes_on=False)) is None and checker(flint, replace(RUBY, full=95)) is None
-    assert checker(flint, replace(RUBY, on="")) is None                                  # its login is not one of this round's
-    # one that is answering another agent comes last, and is waited for rather than that a new one comes
-    answers = [RunningSession("reply", agent=opal.id)]
-    assert checker(flint, RUBY, opal, running=answers) == RUBY.id
-    alone = replace(swarm_with(), agents=(flint, opal))
-    assert decide(v(CHECKED, s(2, agent=FLINT.id, source="claude"), swarm=alone, running=answers)) == Wait()
-    assert decide(v(CHECKED, s(2, agent=FLINT.id, source="claude"), swarm=alone)).agent == opal.id
-    # a repair is made, too
-    fixed = decide(v(CHECKED, s(2, RCOR, agent=FLINT.id), s(3, wave=2, agent=opal.id), swarm=replace(swarm_with(), agents=(flint, opal))))
-    assert (fixed.lane, fixed.agent) == (CHECK, None)
-
-
-def test_the_kind_that_is_asked_for_checks():
-    flint, opal = replace(FLINT, on="claude"), replace(OPAL, on="codex")
-    assert checker(flint, RUBY, opal, want={"on": "claude"}) == RUBY.id
-    assert checker(flint, RUBY, want={"on": "codex"}) is None
-
-
-def test_a_paid_agent_does_not_check_what_a_plan_made_unless_it_is_asked_for():
-    of = kinds([build(kind="subscription", agent="claude", model="claude-sonnet-5-5"), build(kind="api", agent="codex", model="gpt-6.2-sol", name="paid")])
-    paid = replace(OPAL, on="paid")
-    for want, who in ((True, None), ({"on": "paid"}, paid.id)):
-        d = decide(v(route(block(do="work", agents=[{"name": "Flint", "task": "x"}], check=want)), s(2, agent=FLINT.id, source="claude"),
-                     swarm=SwarmView("Make a shop", None, BOSS, (FLINT, paid), kinds=of)))
-        assert (d.lane, d.agent) == (CHECK, who)
-
-
-def test_the_checker_stays_the_same_after_a_loss():
-    flint, opal = replace(FLINT, on="claude"), replace(OPAL, on="codex")
-    lost = s(3, None, patch=False, lost=True, wave=2, lane=CHECK, agent=RUBY.id)
-    assert checker(flint, RUBY, opal, more=[lost]) == RUBY.id
-    assert checker(flint, opal, more=[replace(lost, agent=uid(90))]) == uid(90)             # one that was new
-    assert checker(flint, opal, waiting=frozenset({(2, CHECK)})) is None                  # its login is busy: a new one need not wait for it
-
-
-def test_who_puts_the_parts_together_made_none_of_them():
-    done = [s(2, lane=0, agent=FLINT.id), s(3, lane=1, agent=OPAL.id), s(4, lane=2, agent=uid(80))]
-    d = decide(v(THREE, *done))
-    assert (d.lane, d.agent) == (JOIN, None)
-    d = decide(v(THREE, *done, swarm=SwarmView("Make a shop", None, BOSS, (FLINT, OPAL, RUBY))))
-    assert (d.lane, d.agent) == (JOIN, RUBY.id) and "{conflicts}" in d.again and "remember" in d.again and "- Opal: two" in d.again
-    assert "Now there are Flint, Opal" in d.again and "Ruby" not in d.again.split("Now there are ")[1].split(".")[0]      # not itself
-    assert decide(v(THREE, *done, swarm=SwarmView("Make a shop", None, BOSS, (FLINT, OPAL, RUBY)), running=[RunningSession("reply", agent=RUBY.id)])) == Wait()
-    done[1] = s(3, None, patch=False, lane=1, agent=OPAL.id)                             # it only looked
-    assert decide(v(THREE, *done)).agent == OPAL.id
 
 
 def test_taking_over_from_others():
@@ -526,11 +582,12 @@ def test_a_part_waits_for_what_it_needs_and_starts_from_it():
     d = decide(v(CHAIN, s(2, said="Back done.")))
     assert (d.lane, d.wave, d.parent_digest, d.join, d.after) == (1, 1, "p2", (), (0,))
     assert "They are done" in d.prompt and "Back done." in d.prompt and "{conflicts}" not in d.prompt
-    # the last one has it all, but the whole is still put together and looked at once more, with each change once
+    # the last one has it all, but the whole is still put together, with each change once
     d = decide(v(CHAIN, s(2), s(3, lane=1, parent="p2")))
-    assert (d.lane, d.wave, d.join, d.starts) == (JOIN, 2, ("p2", "p3"), (None, "p2"))
-    # without money for that, the last one is the result, because all is in it
-    assert decide(v(CHAIN, s(2), s(3, lane=1, parent="p2"), committed_micros=5 * USD)) == Freeze("p3")
+    assert (d.lane, d.wave, d.patches, d.starts) == (JOIN, 2, ("p2", "p3"), (None, "p2"))
+    # if that does not work, the last one is the result, because all is in it
+    lost = [merged(n, None, patch=False, lost=True, wave=w) for n, w in ((4, 2), (5, 3))]
+    assert decide(v(CHAIN, s(2), s(3, lane=1, parent="p2"), *lost)) == Freeze("p3")
 
 
 def test_what_is_needed_is_repaired_first():
@@ -556,7 +613,7 @@ def test_a_part_that_needs_two_starts_from_both():
     d = decide(v(three, s(2), s(3, lane=1)))
     assert (d.lane, d.parent_digest, d.join, d.starts) == (2, None, ("p2", "p3"), (None, None)) and "{conflicts}" in d.prompt and "{conflicts}" in d.again
     d = decide(v(three, s(2), s(3, lane=1), s(4, lane=2, parent="joined")))
-    assert (d.join, d.starts) == (("p2", "p3", "p4"), (None, None, "joined"))
+    assert (d.patches, d.starts) == (("p2", "p3", "p4"), (None, None, "joined"))
 
 
 def test_a_part_waits_for_what_waits_for_a_login():
@@ -579,8 +636,10 @@ WISH = [{"id": 1, "words": "Make a shop", "proof": "test", "expect": "it sells"}
 
 
 def test_every_round_comes_to_an_end():
-    """Plans of up to five parts that wait for each other, with turns that end in any way and in any order."""
+    """Plans of up to five parts that wait for each other, with turns that end in any way and in any order: also what follows
+    once they are put together."""
     from swarm import plans
+    kinds_of_end = set()
     for seed in range(400):
         x = random.Random(seed)
         some = [{"part": f"p{n}", "name": x.choice(["new", "Flint", "Opal"]), "area": [f"d{n}/**"], "after": [f"p{m}" for m in range(n) if x.random() < 0.4]}
@@ -588,18 +647,24 @@ def test_every_round_comes_to_an_end():
         x.shuffle(some)
         plan = plans.read(parts(*some), (FLINT, OPAL))
         assert plans.problems(plan, "Make a shop", (FLINT, OPAL)) == ()
+        limit = {"committed_micros": x.choice([0, 0, 4 * USD]), "max_sessions": x.choice([4, 12, 40])}
         done, running, n, tried = [route(parts(*some, requirements=WISH))], [], 1, None
         for _ in range(200):
-            now = v(*done, running=[RunningSession(o.role, o.lane, o.wave, agent=o.agent) for _, o in running], swarm=TWO, writer="", proof=tried)
+            now = v(*done, running=[RunningSession(o.role, o.lane, o.wave, agent=getattr(o, "agent", None)) for _, o in running], swarm=TWO, writer="", proof=tried, **limit)
             if proofs(now, 120, 1) is None:
                 now = held(now, {t.patch_digest for t in done if whole(now, t) and t.screen_verdict == PASS})
             d = decide(now)
+            if isinstance(d, Merge):
+                assert all(o.role == "proof" for _, o in running) and len(d.patches) == len(d.starts) and d.patches
+                d = replace(WorkOrder(None, "", "", 0, join=d.patches, starts=d.starts), role="merge", lane=d.lane, wave=d.wave)
             if isinstance(d, WorkOrder):
                 n += 1
                 if d.role == "work" and d.wave == 1 and not d.brief.startswith("repair"):
                     need = plans.before(plan.parts)[d.lane]
                     assert not any(o.role == "work" and o.wave == 1 and o.lane in need for _, o in running) and need <= {t.lane for t in done if t.role == "work"}
                     assert len(d.join) == len(d.starts) and (d.join or d.parent_digest or not any(t.patch_digest for t in done if t.role == "work" and t.lane in need))
+                if d.wave > 1:                                    # one after the other, on the whole
+                    assert all(o.role == "proof" for _, o in running) and (d.role == "merge" or d.parent_digest in {t.patch_digest for t in done if t.wave > 1 or len(some) == 1})
                 for i, start in enumerate(d.starts):              # what one began with is there before it
                     assert start is None or start in d.join[:i] or start.startswith("joined")
                 running.append((n, d))
@@ -613,8 +678,25 @@ def test_every_round_comes_to_an_end():
                         tried = ProofView(f"{left}{k}", {1: "ready"}, {1: "no"} if x.random() < 0.5 else {})
                     continue
                 how = x.choice(["pass", "pass", "wrong", "wrong", "lost", "empty"])
-                done.append(s(k, None if how in ("lost", "empty") else PASS if how == "pass" else RCOR, lane=o.lane, wave=o.wave, agent=o.agent or uid(100 + k),
-                              patch=how in ("pass", "wrong"), lost=how == "lost", parent=o.parent_digest or (f"joined{k}" if o.join else None)))
+                if o.role == "merge":
+                    how = how.replace("empty", "wrong")
+                keeps = how in ("pass", "wrong") and o.role != "check"
+                made = s(k, None if not keeps else PASS if how == "pass" else x.choice([RCOR, "rejected:proof"]), lane=o.lane, wave=o.wave,
+                         agent=o.agent if o.role in ("merge", "check") else o.agent or uid(1000 + k), patch=keeps, lost=how == "lost",
+                         parent=o.parent_digest or (f"joined{k}" if o.join and o.role == "work" else None))
+                made = replace(made, role=o.role, conflicts=("d1/a",) if o.role == "merge" and how == "wrong" and x.random() < 0.5 else ())
+                if keeps and x.random() < 0.8:
+                    made = changed(made, f"d{o.lane % 5}/a", r1="failed" if made.screen_verdict == "rejected:proof" else x.choice(["proven", "unproven"]))
+                done.append(made)
             else:
                 break
         assert isinstance(d, (Freeze, Stop)) and all(o.role == "proof" for _, o in running), (seed, d)       # who writes tests is then stopped
+        after = [t for t in done if t.wave > 1]
+        assert sum(t.role == "check" for t in after) <= 2 and sum(t.role == "merge" for t in after) <= 2 and sum(t.lane == REPAIR for t in after) <= 4
+        assert max([0, *(sum(t.lane == FINISH + m for t in after) for m in range(5))]) <= 2
+        if isinstance(d, Freeze):
+            open_ends(now, d.digest, 120)
+            last = next(t for t in reversed(done) if t.patch_digest == d.digest)
+            assert last.wave > 1 or len(some) == 1 or sum(t.role == "merge" for t in after) == 2, seed
+        kinds_of_end.add((type(d).__name__, max((t.wave for t in after), default=1) > 3))
+    assert {("Freeze", True), ("Freeze", False)} <= kinds_of_end

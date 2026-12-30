@@ -5,7 +5,7 @@ import pytest
 
 from tests.swarmd_stack import e2e_db, fake_stack, swarmd  # noqa: F401
 from tests.test_agents import agent_image  # noqa: F401 - fixture
-from tests.test_e2e_swarm import FIRST, NEXT, Swarm, team, work
+from tests.test_e2e_swarm import CHECKS, FIRST, NEXT, Swarm, checked, team, work
 
 pytestmark = pytest.mark.docker
 
@@ -30,11 +30,11 @@ def test_agents_write_to_each_other_and_wake_an_earlier_one(swarmd, fake_stack, 
     s.does(FIRST + "The back", *BUSY, says="Nobody asked.")
     s.does("Flint, another agent of your swarm, writes to you:", "swarm-say flint 'total, in $cents' && echo 1 > back.py", says="Back done.")
     s.does("Opal, another agent of your swarm, answers what you wrote", "echo 1 > front.py", says="Front done.")
-    s.does("make one whole of it", "echo 1 > whole.py", says="A whole shop.")
+    s.does(CHECKS, says=checked())
     d = s.end(s.say("Make a shop")["job_id"])
     assert said(s, d) == [("Flint", "Opal", "which name?"), ("Opal", "Flint", "total, in $cents")]
     assert s.file(d, "told.txt").startswith("Sent to Opal.") and (s.file(d, "front.py"), s.file(d, "back.py")) == ("1\n", "1\n")
-    assert [a["role"] for a in team(d)] == ["route", "work", "work", "work"]
+    assert [a["role"] for a in team(d)] == ["route", "work", "work", "check"]
     told = [q["body"] for q in fake_stack.requests() if "swarm-say NAME" in q["body"]]
     assert any("- Opal: The back" in q for q in told) and any("- Flint: The front" in q for q in told)      # whoever started first
     [turn] = s.look("Flint")["turns"]

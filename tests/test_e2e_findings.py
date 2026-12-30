@@ -6,7 +6,7 @@ import pytest
 
 from tests.swarmd_stack import e2e_db, fake_stack, swarmd  # noqa: F401
 from tests.test_agents import agent_image  # noqa: F401 - fixture
-from tests.test_e2e_swarm import FIRST, NEXT, Swarm, work
+from tests.test_e2e_swarm import CHECKS, FIRST, NEXT, Swarm, checked, work
 from tests.test_e2e_talk import BUSY
 
 pytestmark = pytest.mark.docker
@@ -28,7 +28,7 @@ def test_what_one_finds_out_is_known_to_the_next(swarmd, fake_stack, tmp_path, c
     s.does(FIRST + "Change engine.py", *BUSY, says="Heard nothing.")
     s.does("Other agents of your swarm found that something does not work", "swarm-find twice --files engine.py > heard.txt",
            "echo x >> /work/log/findings.json || echo locked >> heard.txt", "echo '# later' >> engine.py", says="Engine done.")
-    s.does("make one whole of it", "echo 1 > whole.py", says="A whole.")
+    s.does(CHECKS, says=checked())
     d = s.end(s.say("Make it quick")["job_id"])
     assert s.file(d, "noted.txt").startswith("Noted as failed. After your turn")
     heard = s.file(d, "heard.txt")

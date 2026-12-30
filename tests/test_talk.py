@@ -97,7 +97,7 @@ def test_answers_do_not_count_where_two_compete_or_parts_are_joined():
     a = decide(view(route(block(do="compete", task="x")), *replies, running=[FLINT_ANSWERS]))
     assert (a.role, a.wave, a.lane, a.names) == ("work", 0, 0, ())            # who competes writes to nobody
     d = decide(view(route(work(("new", "a"), ("new", "b"))), s(2, lane=0), s(3, lane=1), *replies, running=[FLINT_ANSWERS]))
-    assert (d.lane, d.wave, d.join) == (JOIN, 2, ("p2", "p3")) and d.names == ("Jasper", "Slate", "Orchestrator", "Flint", "Opal")
+    assert (d.lane, d.wave, d.patches) == (JOIN, 2, ("p2", "p3"))
 
 
 def test_everybody_is_told_the_names_also_of_those_who_start_later():
@@ -111,7 +111,7 @@ def test_everybody_is_told_the_names_also_of_those_who_start_later():
     d = decide(view(three, lost, running=[RunningSession("work", i, 1) for i in (1, 2)]))
     assert (d.lane, d.nth, d.agent) == (0, 2, uid(80))                        # tried again, it is still Jasper
     d = decide(view(route(work(("new", "x"), check=True)), s(2)))
-    assert (d.lane, d.nth) == (CHECK, None) and "Jasper" in d.names
+    assert (d.lane, d.nth, d.names, d.log) == (CHECK, None, (), "") and "swarm-" not in d.prompt       # it writes to nobody
 
 
 def test_nobody_hears_of_the_command_who_has_nobody_to_write_to():

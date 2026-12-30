@@ -7,8 +7,8 @@ block (swarm.plans) that says one of
   answer    its words are the answer, and nobody else starts;
   ask       up to three questions to the person. The round is over, and their answer is the next message. Not twice in a row;
   work      as many agents as it wants, each with its own part, at the same time, or after the parts it needs. One that is
-            named goes on with its own conversation, and can take over what others did before ("from"). Several results are
-            put together (WorkOrder.join) and one more agent finishes the whole;
+            named goes on with its own conversation, and can take over what others did before ("from"). Code puts the results
+            together (Merge);
   compete   two or more agents try the same task: the rules of adaptive_swarm.
 
 It takes the message apart into requirements, and code checks the plan (plans.problems). One that cannot be carried out goes
@@ -30,10 +30,19 @@ the others start from it as it is, and are told. **The patch of such a part hold
 patch it is the whole difference to the project; `starts` says what each one began with, so that putting them together takes
 each change once (chats.merged_patch).
 
-Who checks a result or puts parts together is one that is there, too, if one fits (`_helper`), else a new one.
+Once all parts are over, there is one whole result, and all that follows is about that (`_whole`):
 
-A result that fails its tests goes back to its maker, at most REPAIRS times, the second time with a new conversation. If none
-passes, the best that failed is frozen all the same: the round fails, but the person sees what there is and can take it.
+  - where the parts do not fit together, the agent whose files these are settles it;
+  - a part that left nothing is asked for once more, now on top of what the others did. If still nothing comes of it, the card
+    says so (`open_ends`);
+  - what fails goes back to the agent whose files or whose requirement it is (`_owner`), at most REPAIRS times, the second time
+    with a new conversation;
+  - a checker looks at it if several parts were put together, a requirement is not proven, one failed twice, or the plan asks for
+    it: at most CHECKS times. It is new each time, no agent of the project, and what it changes is thrown away. Only a test of
+    it that fails sends the work back; the runner tries that, and then the result has failed like by any other test. Without
+    money or time for a check it goes on without, and the card says so, too.
+
+If nothing is good in the end, the best that failed is frozen all the same: the round fails, but the person sees what there is and can take it.
 
 Together with the builders starts one that builds nothing, role `proof`: it writes hidden tests of what the person asked for
 (`_proof`; swarm.proof says what counts). It is no agent of the project, and everything else here is decided as if it were not
@@ -41,7 +50,7 @@ there. Only a `whole` result is held against them, and until they are there it c
 (`held`). `proofs` says when nothing more will come: its turn was lost twice, or there is no money, time or login for it.
 
 Work sessions carry wave 1 and their part as lane, also when they repair a part that others wait for; later ones a higher wave,
-and as lane what they are for.
+and as lane what they are for. In rounds from before version 0.2 an agent put the parts together: role `work`, lane JOIN.
 
 Agents can write to each other (swarm.talk). The names of new agents follow from the order of the parts (`_named`), so
 everybody can be told them before those agents start. A question to an agent that does not work wakes it for a short
@@ -50,7 +59,9 @@ an agent has one turn at a time, so its work waits until it has answered.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
+from typing import Any
 from uuid import UUID
 
 from swarm import areas, plans, proof
@@ -58,20 +69,22 @@ from swarm.attached import without
 from swarm.crew import Want
 from swarm.names import agent_name
 from swarm.plans import Part, Plan, questions, read, without_plan  # noqa: F401 - used through this module
-from swarm.prompts import (_brief, _others, back_prompt, check_prompt, compete_prompt, join_prompt, proof_prompt, repair_prompt, reply_prompt,  # noqa: F401
-                           route_prompt, task_prompt, with_conflicts, with_log)
+from swarm.prompts import (_brief, _others, back_prompt, check_prompt, compete_prompt, finish_prompt, named_files, proof_prompt, repair_prompt, reply_prompt,
+                           route_prompt, task_prompt, with_conflicts, with_log, wrong_with)
 from swarm.strategy import CANDIDATE_VERDICTS, best_candidate, best_failed, deadline_guard, failure
-from swarm.views import AgentView, Decision, Freeze, JobView, ProofView, RunningSession, SessionRecord, Stop, Wait, WorkOrder
+from swarm.views import AgentView, Decision, Freeze, JobView, Merge, ProofView, RunningSession, SessionRecord, Stop, Wait, WorkOrder
 
 ORCHESTRATED = "orchestrated"
 REFUSED = "model_refused"         # ended_by where the login may not use the model that the person chose, or its own
 TRIES = 2                        # at a turn; only a lost one is repeated
 REPAIRS = 2
-REPAIR, CHECK, JOIN = 0, 1, 2    # lanes of the waves after the first
-ROUTE_TIMEOUT_S, REPLY_TIMEOUT_S, PROOF_TIMEOUT_S = 900, 300, 600
+CHECKS = 2                       # in a round, also those that are lost
+REPAIR, CHECK, JOIN, FINISH = 0, 1, 2, 3       # lanes of the waves after the first; from FINISH on: what a part left out, by its place
+ROUTE_TIMEOUT_S, REPLY_TIMEOUT_S, CHECK_TIMEOUT_S, PROOF_TIMEOUT_S = 900, 300, 900, 600
 # Of the budget above the grading reserve. Held while a turn runs, and what it did not use comes back. The orchestrator runs alone,
 # so holding more for it takes nothing from others; with 10 percent of $3, Codex could not send its first long request
-ROUTE_PERCENT, WORK_PERCENT, LATER_PERCENT, REPLY_PERCENT, PROOF_PERCENT = 15, 45, 25, 15, 10
+ROUTE_PERCENT, WORK_PERCENT, CHECK_PERCENT, LATER_PERCENT, REPLY_PERCENT, PROOF_PERCENT = 15, 45, 10, 25, 15, 10
+SETTLE = "settle what does not fit together"      # the brief of who gets two versions of a file
 NEARLY_FULL = 80                 # percent of an agent's memory: from here on it starts anew, and gets no work that anybody can do
 MOST = 0.5                       # of a part's files: who has more owns them
 
@@ -108,8 +121,12 @@ def _as_it_is(view: JobView) -> Plan:
 
 def _read(view: JobView, s: SessionRecord) -> Plan | None:
     plan = None if s.lost else read(s.said, view.swarm.agents, view.swarm.kinds)
-    small = bool(view.swarm.kinds) and all(k.how == "endpoint" for k in view.swarm.kinds)
-    return plans.alone(plan) if plan and small else plan
+    return plans.alone(plan) if plan and _small(view) else plan
+
+
+def _small(view: JobView) -> bool:
+    """Only model servers of the person work."""
+    return bool(view.swarm.kinds) and all(k.how == "endpoint" for k in view.swarm.kinds)
 
 
 def _wrong(view: JobView, plan: Plan) -> tuple[str, ...]:
@@ -152,7 +169,7 @@ def _reply(view: JobView, margin: int, least: int) -> WorkOrder | None:
     """Wake an agent for the oldest question that somebody who works still waits for."""
     at_work, sessions = {r.agent for r in view.running}, {r.attempt_id for r in view.running if r.role != "reply"}
     hold = _share(view, REPLY_PERCENT, 1, least)
-    # held, not spent: less would not do for one request of some models. What puts the parts together has to stay possible
+    # held, not spent: less would not do for one request of some models. A repair has to stay possible
     if (not hold or view.cap_micros - view.committed_micros - hold < (view.cap_micros - view.grading_reserve_micros) * LATER_PERCENT // 100
             or deadline_guard(replace(view, session_timeout_s=min(REPLY_TIMEOUT_S, view.session_timeout_s)), margin)):
         return None
@@ -194,7 +211,9 @@ def _decide(view: JobView, compete, *, grade_margin_s: int, min_hold_micros: int
             return _best(view, [s for s in view.sessions if s.role == "work"])
         return replace(order, want=plan.parts[order.lane].want) if isinstance(order, WorkOrder) and order.wave == 0 else order
     order = _work(view, plan, margin, least)
-    return with_log(view, plan.parts, replace(order, names=_others(view, plan.parts))) if isinstance(order, WorkOrder) else order
+    if not isinstance(order, WorkOrder) or order.role == "check":        # that one writes to nobody, and nobody to it
+        return order
+    return with_log(view, plan.parts, replace(order, names=_others(view, plan.parts)))
 
 
 # ---------------------------------------------------------------- hidden tests (swarm.proof)
@@ -271,8 +290,9 @@ def out_of_time(view: JobView, margin: int) -> bool:
 
 
 def held(view: JobView, digests) -> JobView:
-    """These results wait for the tests. Until then they count as still being made, so that nothing is built on them."""
-    wait = [s for s in view.sessions if s.patch_digest in digests]
+    """These results wait for the tests, or these tests of a checker for their run. Until then they count as still being made, so
+    that nothing is built on them."""
+    wait = [s for s in view.sessions if (s.proof_digest if s.role == "check" else s.patch_digest) in digests]
     return replace(view, sessions=tuple(s for s in view.sessions if s not in wait), running_attempts=view.running_attempts + len(wait), running=(
         *view.running, *(RunningSession(s.role, s.lane, s.wave, s.parent_digest, view.now, None, s.attempt_id, s.source) for s in wait)))
 
@@ -294,7 +314,7 @@ def _share(view: JobView, percent: int, ways: int, least: int) -> int:
 
 
 def _full(view: JobView, margin: int) -> bool:
-    return len(view.sessions) + view.running_attempts >= view.max_sessions or deadline_guard(view, margin)
+    return sum(s.role != "merge" for s in view.sessions) + view.running_attempts >= view.max_sessions or deadline_guard(view, margin)
 
 
 def _route(view: JobView, margin: int, least: int) -> WorkOrder | None:
@@ -314,36 +334,6 @@ def _route(view: JobView, margin: int, least: int) -> WorkOrder | None:
         return None
     wrong = _wrong(view, bad[1])
     return replace(order, prompt=back_prompt(view, bad[0], wrong), again=back_prompt(view, bad[0], wrong, goes_on=True), brief="put the plan right")
-
-
-def _helper(view: JobView, lane: int, made: list[SessionRecord], want: Want = Want()) -> UUID | None:
-    """Who checks what was `made`, or puts it together: an agent that is there and free, remembers, has room in its memory
-    and made nothing of it, best of another kind than the maker; None: a new one.
-
-    A maker of one part does not put the parts together either: nobody looks at the whole after that, and it would judge
-    its own work. If there is nobody else a new one comes, once; it is there for the next round.
-
-    It has to be the same one whenever this is asked again. What is known of the agents is from before this round, and
-    after a loss the one that had begun goes on. One that is answering another comes last, and then the work waits for it. Only if it cannot start now (`view.waiting`) a new one does it."""
-    if any(place == lane and wave > 1 for wave, place in view.waiting):
-        return None
-    began = [s.agent for s in view.sessions if s.role == "work" and s.wave > 1 and s.lane == lane and s.agent]
-    if began:
-        return began[-1]
-    swarm = view.swarm
-    kinds = {k.id: k for k in swarm.kinds}
-    maker = next((k for k in swarm.kinds if made[0].source in k.logins), None)
-    out = {s.agent for s in view.sessions if s.lost or s.patch_digest} | {r.agent for r in view.running}
-
-    def fits(a: AgentView) -> bool:
-        if a.id in out or not a.goes_on or (a.full or 0) >= NEARLY_FULL or want.on not in ("", a.on):
-            return False
-        if not kinds:
-            return True
-        kind = kinds.get(a.on)          # None: its login is not one of this round's, so it would forget everything
-        return kind is not None and not kind.blocked and (bool(want.on) or maker is None or kind.how in ("subscription", maker.how))     # like sources.choose
-    found = [a for a in swarm.agents if fits(a)]
-    return min(found, key=lambda a: (a.id in view.answering, maker is not None and a.cli == maker.cli, a.full or 0)).id if found else None
 
 
 class _Parts:
@@ -384,11 +374,26 @@ class _Parts:
         """The patches of these parts, in an order in which they can be put together, each with what it started from."""
         out = {}
         for n in self.order:
-            if n in some and (made := self.made(n)) and made.patch_digest:
-                start = next(s for s in self.turns[n] if not s.lost).parent_digest
-                if made.patch_digest != start:              # else it changed nothing of what it found
-                    out.setdefault(made.patch_digest, start)
+            if n in some and self.left(n):
+                out.setdefault(self.made(n).patch_digest, self.start(n))
         return list(out.items())
+
+    def start(self, n: int) -> str | None:
+        return next(s for s in self.turns[n] if not s.lost).parent_digest
+
+    def left(self, n: int) -> bool:
+        """Whether it changed something, beside what it found."""
+        made = self.made(n)
+        return made is not None and made.patch_digest is not None and made.patch_digest != self.start(n)
+
+    def changed(self, n: int) -> set[str]:
+        """The files that are different since it began."""
+        made = self.made(n)
+        return _paths(made) - {p for m in self.before[n] for p in _paths(self.made(m))}
+
+    def agent(self, n: int) -> UUID | None:
+        turns, part = self.turns[n], self.parts[n]
+        return turns[-1].agent if turns else part.agent and part.agent.id
 
     def ends(self, some) -> list[SessionRecord]:
         """The fewest results that hold the work of all of these."""
@@ -401,7 +406,7 @@ def _part(view: JobView, plan: Plan, at: _Parts, n: int, hold: int) -> WorkOrder
     part, turns = plan.parts[n], at.turns[n]
     more = dict(handoff="", hold_micros=hold, lane=n, wave=1, area=part.area, requirements=part.requirements, after=part.after)
     if at.todo(n) == "repair":
-        return _repair(view, plan, at.made(n), [s for s in turns if not s.lost], at.repairs(n), **more)
+        return _repair(view, plan, at.made(n), [s for s in turns if not s.lost], at.repairs(n), who=at.made(n).agent, **more)
     needs = {m: at.made(m) for m in at.order if m in at.before[n]}
     ends, joined = at.ends(needs), at.joined(needs)
     start = {} if not ends else {"parent_digest": ends[0].patch_digest} if len(ends) == 1 else {
@@ -417,17 +422,17 @@ def _part(view: JobView, plan: Plan, at: _Parts, n: int, hold: int) -> WorkOrder
                      handed=tuple((a.id, a.tasks[-1] if a.tasks else "its earlier work") for a in part.given), why=part.why)
 
 
-def _repair(view: JobView, plan: Plan, last: SessionRecord, made: list[SessionRecord], repairs: list[SessionRecord], **more) -> WorkOrder:
+def _repair(view: JobView, plan: Plan, last: SessionRecord, made: list[SessionRecord], repairs: list[SessionRecord], *, who: UUID | None, **more) -> WorkOrder:
     """`made`: the results so far, `last` too; `repairs`: the turns that tried. The second one looks at it afresh."""
     tried = [s for s in made if s is not last]
     fresh = any(not s.lost for s in repairs)
-    return WorkOrder(parent_digest=last.patch_digest, prompt=repair_prompt(view, plan, last, tried), again=repair_prompt(view, plan, last, tried, goes_on=True),
-                     agent=last.agent, fresh=fresh and last.agent is not None, brief="repair it: " + failure(last)[0], **more)
+    return WorkOrder(parent_digest=last.patch_digest, prompt=repair_prompt(view, plan, last, tried, who), again=repair_prompt(view, plan, last, tried, who, goes_on=True),
+                     agent=who, fresh=fresh and who is not None, brief="repair it: " + wrong_with(plan, last)[0], **more)
 
 
 def _work(view: JobView, plan: Plan, margin: int, least: int) -> Decision:
-    work = [s for s in view.sessions if s.role == "work"]
-    running = {(r.wave, r.lane) for r in view.running if r.role == "work"}
+    work = [s for s in view.sessions if s.role in ("work", "merge", "check")]
+    running = {(r.wave, r.lane) for r in view.running if r.role in ("work", "merge", "check")}
     parts, at = plan.parts, _Parts(view, plan.parts)
     answers_first = False
     together = any(wave > 1 for wave, _ in (*running, *((s.wave, s.lane) for s in work)))      # then no part starts any more
@@ -444,48 +449,152 @@ def _work(view: JobView, plan: Plan, margin: int, least: int) -> Decision:
     if running or answers_first or any(w <= 1 for w, _ in view.waiting):
         return Wait()
     later = [s for s in work if s.wave > 1]
-    results = [at.made(n) for n in range(len(parts))]
-    made = [s for s in results if s and s.patch_digest]
-    if not made and not any(s.patch_digest for s in later if not s.lost):
-        return Stop("answered" if any(s.ended_by == "completed" and s.cli_ok for s in work if not s.lost) else "no_candidate")
-    wave = max(s.wave for s in work) + 1
-    hold = 0 if _full(view, margin) else _share(view, LATER_PERCENT, 1, least)
-
-    if len(parts) > 1 and not any(not s.lost and s.patch_digest for s in later):
-        if hold and len(later) < TRIES and all(s.lost for s in later):
-            who = _helper(view, JOIN, made)
-            if who in view.answering:
-                return Wait()
-            joined = at.joined(range(len(parts)))
-            return WorkOrder(parent_digest=None, join=tuple(d for d, _ in joined), starts=tuple(s for _, s in joined), handoff="",
-                             prompt=join_prompt(view, parts, results), again=join_prompt(view, parts, results, _agent(view, who)),
-                             hold_micros=hold, wave=wave, lane=JOIN, other_than=made[0].source, agent=who,
-                             brief="put the parts together and check the whole")
+    if not any(s.patch_digest for s in work):
+        return Stop("answered" if any(s.ended_by == "completed" and s.cli_ok for s in work if s.role == "work" and not s.lost) else "no_candidate")
+    if len(parts) > 1 and not _results(later):
+        joined = at.joined(range(len(parts)))
+        if joined and len(later) < TRIES:
+            said = "\n\n".join(f"{p.name}: {m.said.strip()}" for n, p in enumerate(parts) if (m := at.made(n)) and m.said.strip())
+            return Merge(tuple(d for d, _ in joined), max(s.wave for s in work) + 1, JOIN, tuple(s for _, s in joined), said)
         ends = at.ends(range(len(parts)))
         return _best(view, ends if len(ends) == 1 else [])       # one part alone is not what was asked, but all there is
+    return _whole(view, plan, at, later, margin, least)
 
-    chain = [s for s in ([] if len(parts) > 1 else made) + later if not s.lost and s.patch_digest]
-    last = chain[-1]
-    if last.screen_verdict in CANDIDATE_VERDICTS:
-        checks = [s for s in later if s.lane == CHECK]
-        if plan.check and len(parts) == 1 and hold and len(checks) < TRIES and all(s.lost for s in checks):
-            who = _helper(view, CHECK, [last], plan.checker)
-            if who in view.answering:
-                return Wait()
-            return WorkOrder(parent_digest=last.patch_digest, prompt=check_prompt(view, parts[0], last),
-                             again=check_prompt(view, parts[0], last, _agent(view, who)), handoff="", hold_micros=hold,
-                             wave=wave, lane=CHECK, other_than=last.source, brief="check this result and finish it", want=plan.checker, agent=who)
+
+def _results(later: list[SessionRecord]) -> list[SessionRecord]:
+    """The whole results, oldest first."""
+    return [s for s in later if not s.lost and s.patch_digest and s.role != "check"]
+
+
+def _chain(plan: Plan, at: _Parts, later: list[SessionRecord]) -> list[SessionRecord]:
+    first = [m for m in [at.made(0)] if m and m.patch_digest] if len(plan.parts) == 1 else []
+    return first + _results(later)
+
+
+def _whole(view: JobView, plan: Plan, at: _Parts, later: list[SessionRecord], margin: int, least: int) -> Decision:
+    """What is still to be done with the whole result; its turns are `later`."""
+    chain, wave = _chain(plan, at, later), max(s.wave for s in (*at.turns[0], *later)) + 1
+    last, hold = chain[-1], 0 if _full(view, margin) else _share(view, LATER_PERCENT, 1, least)
+    more = dict(handoff="", hold_micros=hold, wave=wave)
+    if hold and not _conflicts(last) and (n := next(iter(_undone(plan, at, later, again=True)), None)) is not None:
+        part = plan.parts[n]
+        # one whose login may not use its model would end the same way
+        who = None if any(s.ended_by == REFUSED for s in at.turns[n]) else at.agent(n)
+        if who in view.answering:
+            return Wait()
+        return WorkOrder(parent_digest=last.patch_digest, prompt=finish_prompt(view, plan, n, at.made(n)), again=finish_prompt(view, plan, n, at.made(n), goes_on=True),
+                         lane=FINISH + n, agent=who, task=without(part.task), brief="do what is still missing: " + _brief(part.task),
+                         area=part.area, requirements=part.requirements, **more)
+    good, checks = _good(last), [s for s in later if s.role == "check"]
+    twice = tuple(sorted(_failed(last) & {n for s in chain if s.patch_digest != last.patch_digest for n in _failed(s)}))
+    if (_wants_check(view, plan, at, last) if good else twice) and not _checked(last, checks) and len(checks) < CHECKS:
+        within = replace(view, session_timeout_s=min(CHECK_TIMEOUT_S, view.session_timeout_s))
+        if not _full(within, margin) and (money := _share(view, CHECK_PERCENT, 1, least)):
+            most = max(range(len(plan.parts)), key=lambda n: (len(at.changed(n)), -n))
+            maker = last.source if last.role != "merge" else at.made(most) and at.made(most).source
+            return WorkOrder(parent_digest=last.patch_digest, prompt=check_prompt(view, plan, last, twice), role="check", lane=CHECK, other_than=maker,
+                             want=plan.checker, brief="check this result, without changing it", proofs=twice, session_timeout_s=within.session_timeout_s,
+                             **{**more, "hold_micros": money})
+    if good:
         return Freeze(last.patch_digest)
     repairs = [s for s in later if s.lane == REPAIR]
+    if any(_conflicts(s) for s in later) and (first := next((s for s in repairs if not s.lost), None)):
+        repairs.remove(first)                                   # it settled what did not fit: nothing had failed yet
     if hold and len(repairs) < REPAIRS:
-        if last.agent in view.answering:
+        who = last.agent if len(plan.parts) == 1 else at.agent(_owner(plan, at, last))
+        if who in view.answering:
             return Wait()
-        return _repair(view, plan, last, chain, repairs, handoff="", hold_micros=hold, wave=wave, lane=REPAIR)
+        order = _repair(view, plan, last, chain, repairs, lane=REPAIR, who=who, **more)
+        return replace(order, brief=SETTLE) if _conflicts(last) and not repairs else order
     return _best(view, chain)
 
 
-def _agent(view: JobView, who: UUID | None) -> AgentView | None:
-    return next((a for a in view.swarm.agents if a.id == who), None)
+def _conflicts(s: SessionRecord) -> tuple[str, ...]:
+    """The files in which two versions wait for somebody to settle them."""
+    return s.conflicts or tuple((s.screen_metrics.get("gate") or {}).get("conflicts") or ())
+
+
+def _good(s: SessionRecord) -> bool:
+    return s.screen_verdict in CANDIDATE_VERDICTS and not s.conflicts and not s.rebuild
+
+
+def _states(s: SessionRecord) -> dict[int, str]:
+    """What the hidden tests say of each requirement; {} if they say nothing."""
+    found = (s.screen_metrics.get("proof") or {}).get("requirements") or {}
+    return {int(n): x.get("state", "") for n, x in found.items()}
+
+
+def _failed(s: SessionRecord) -> set[int]:
+    return {n for n, state in _states(s).items() if state == "failed"}
+
+
+def _undone(plan: Plan, at: _Parts, later: list[SessionRecord], again: bool = False) -> list[int]:
+    """The parts of which nothing is in the whole. `again`: those that nobody was asked for again."""
+    if len(plan.parts) == 1:
+        return []
+    turns = {n: [s for s in later if s.lane == FINISH + n] for n in at.order if not at.left(n)}
+    if again:
+        return [n for n, tried in turns.items() if len(tried) < TRIES and all(s.lost for s in tried)]
+    return [n for n, tried in turns.items() if not any(not s.lost and s.patch_digest and s.patch_digest != s.parent_digest for s in tried)]
+
+
+def _wants_check(view: JobView, plan: Plan, at: _Parts, last: SessionRecord) -> bool:
+    if plan.check or len(at.joined(range(len(plan.parts)))) > 1:
+        return True
+    states = _states(last)
+    return not _small(view) and any(r.proof != "look" and states.get(r.id) == "unproven" for r in plan.requirements)
+
+
+def _checked(s: SessionRecord, checks: list[SessionRecord]) -> bool:
+    return any(not c.lost and c.parent_digest == s.patch_digest for c in checks)
+
+
+def _owner(plan: Plan, at: _Parts, last: SessionRecord) -> int:
+    """The part whose agent repairs the whole: the one that has most of the files that do not fit together, else of the requirements
+    that failed, else of the files that the failure names; else the one that changed most."""
+    parts = range(len(plan.parts))
+    changed = [at.changed(n) for n in parts]
+
+    def of(files) -> Counter:
+        out: Counter = Counter()
+        for f in files:
+            out.update([n for n in parts if any(areas.covers(p, f) for p in plan.parts[n].area)] or [n for n in parts if f in changed[n]])
+        return out
+    failed = _failed(last)
+    for count in (of(_conflicts(last)), Counter(n for n in parts for i in plan.parts[n].requirements if i in failed),
+                  of(named_files("\n".join(wrong_with(plan, last)), set().union(*changed)))):
+        if count:
+            return max(count, key=lambda n: (count[n], len(changed[n]), -n))
+    return max(parts, key=lambda n: (len(changed[n]), -n))
+
+
+def _paths(s: SessionRecord | None) -> set[str]:
+    return {c["path"] for c in (s.screen_metrics.get("gate") or {}).get("changes") or ()} if s else set()
+
+
+def open_ends(view: JobView, digest: str, margin: int) -> dict[str, list]:
+    """What the card has to say of the result that is frozen, beside what was proven: `undone`, the requirements of parts that
+    nobody did, and `risks`."""
+    view = without_replies(view)
+    plan = plan_of(view) if view.swarm is not None and view.strategy == ORCHESTRATED else None
+    if plan is None or plan.do != "work":
+        return {}
+    at, later = _Parts(view, plan.parts), [s for s in view.sessions if s.wave > 1 and s.role in ("work", "merge", "check")]
+    if (last := next((s for s in reversed(_chain(plan, at, later)) if s.patch_digest == digest), None)) is None:
+        return {}
+    undone, risks = _undone(plan, at, later[:later.index(last) + 1] if last in later else []), []
+    if last.conflicts:
+        risks.append(f"Two agents changed these files in different ways, and nobody settled it: {', '.join(last.conflicts[:5])}.")
+    if last.rebuild:
+        risks.append("The project could not be built after the parts were put together, so what the build writes is from before.")
+    checks = [s for s in later if s.role == "check"]
+    if _good(last) and _wants_check(view, plan, at, last) and not _checked(last, checks):
+        late = deadline_guard(replace(view, session_timeout_s=min(CHECK_TIMEOUT_S, view.session_timeout_s)), margin)
+        risks.append("What was changed after the last check was not checked again." if any(not c.lost for c in checks) else
+                     "Nobody checked the whole result: " + ("the checks were cut off." if len(checks) >= CHECKS else
+                                                            "there was no time left for it." if late else "there was no money left for it."))
+    out: dict[str, Any] = {"undone": sorted({i for n in undone for i in plan.parts[n].requirements}), "risks": risks}
+    return {k: v for k, v in out.items() if v}
 
 
 def _best(view: JobView, sessions: list[SessionRecord]) -> Decision:

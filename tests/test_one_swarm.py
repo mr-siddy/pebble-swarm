@@ -122,6 +122,69 @@ def test_putting_together_what_was_made_one_after_the_other(repo, project):
     assert chats.merged_patch(repo, base, [one, two], [None, one])[0] == two
 
 
+def test_what_a_build_writes_is_left_out_and_put_in_anew(repo, project):
+    (project / "app").mkdir()
+    (project / "app" / "index-old.js").write_text("old\n")
+    base = chats.sync(repo, project, None).base
+
+    def patch(changes, *gone):
+        git(repo, "checkout", "-q", "-f", "--detach", base)
+        for name in gone:
+            (repo / name).unlink()
+        for name, content in changes.items():
+            (repo / name).parent.mkdir(exist_ok=True)
+            (repo / name).write_text(content)
+        git(repo, "add", "-A")
+        return subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--binary", "--no-renames"], capture_output=True, check=True, env=GIT_ENV).stdout
+    one = patch({"a.ts": "a\n", "app/index-one.js": "1\n", "app/index.html": "one\n"}, "app/index-old.js")
+    two = patch({"b.ts": "b\n", "app/index-two.js": "2\n", "app/index.html": "two\n"}, "app/index-old.js")
+    assert chats.merged_patch(repo, base, [one, two])[1] == ["app/index.html"]
+    got, conflicts = chats.merged_patch(repo, base, [one, two], leave_out=["app"])
+    c = chats.commit_patch(repo, base, got)
+    assert conflicts == [] and files(repo, c) == {"app.py", "old.py", "a.ts", "b.ts", "app/index-old.js"}
+    got = chats.with_folders(repo, base, got, ["app"], {"app/index-both.js": b"\x00\xff", "app/index.html": b"both\n"})
+    c = chats.commit_patch(repo, base, got)
+    assert files(repo, c) == {"app.py", "old.py", "a.ts", "b.ts", "app/index-both.js", "app/index.html"} and text(repo, "app/index.html", c) == "both\n"
+    # one that began with another that had built, too
+    three = patch({"a.ts": "a\n", "c.ts": "c\n", "app/index-three.js": "3\n", "app/index.html": "three\n"}, "app/index-old.js")
+    got, conflicts = chats.merged_patch(repo, base, [one, two, three], [None, None, one], ["app"])
+    assert conflicts == [] and files(repo, chats.commit_patch(repo, base, got)) == {"app.py", "old.py", "a.ts", "b.ts", "c.ts", "app/index-old.js"}
+
+
+def test_what_the_project_ignores_and_a_build_writes(repo, project):
+    (project / ".gitignore").write_text("*.map\n")
+    (project / "app").mkdir()
+    (project / "app" / ".gitignore").write_text("cache/\n")
+    base = chats.sync(repo, project, None).base
+    git(repo, "checkout", "-q", "-f", "--detach", base)
+    (repo / "app" / "old.map").write_text("1")
+    git(repo, "add", "-f", "-A")
+    commit = chats._commit(repo, git(repo, "write-tree"), [base], "x")
+    assert chats.ignored(repo, commit, ["app/a.js", "app/a.map", "app/cache/x", "app/old.map", "cache/y"]) == {"app/a.map", "app/cache/x"}
+    assert chats.ignored(repo, commit, []) == set()
+
+
+def test_marks_of_a_conflict_that_are_left(repo, project):
+    base = chats._rev(repo, "refs/heads/main")
+
+    def patch(changes):
+        git(repo, "checkout", "-q", "-f", "--detach", base)
+        return diff_for(repo, changes)
+    both, conflicts = chats.merged_patch(repo, base, [patch({"app.py": "1\n", "new one.py": "1\n"}), patch({"app.py": "2\n", "new one.py": "2\n"})])
+    assert conflicts == ["app.py", "new one.py"] == chats.unsettled(both)
+    half = text(repo, "app.py", chats.commit_patch(repo, base, both)).replace("<<<<<<< one\n", "")
+    assert chats.unsettled(patch({"app.py": half})) == ["app.py"]
+    # one that began with both versions settled one of them, and another one beside it knew nothing of that
+    some = [patch({"app.py": "1\n", "new one.py": "1\n"}), patch({"b.py": "b\n"}), patch({"app.py": "2\n", "new one.py": "2\n"})]
+    git(repo, "checkout", "-q", "-f", "--detach", chats.commit_patch(repo, base, both))
+    (repo / "app.py").write_text("3\n")
+    git(repo, "add", "-A")
+    settled = chats._difference(repo, base, chats._commit(repo, git(repo, "write-tree"), [base], "x"))
+    got, conflicts = chats.merged_patch(repo, base, [*some, settled], [None, None, None, both])
+    assert conflicts == ["new one.py"] and text(repo, "app.py", chats.commit_patch(repo, base, got)) == "3\n"
+    assert chats.unsettled(patch({"app.py": "3\n", "doc.md": "<<<<<<< HEAD\n+++ b/x\n@@ y\n"})) == [] == chats.unsettled(b"")
+
+
 # ---- messages ----
 
 def say(client, cid, words, **kw):  # noqa: F811

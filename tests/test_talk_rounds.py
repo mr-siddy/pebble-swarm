@@ -52,7 +52,7 @@ class Acts:
     def __call__(self, sandbox, db_url, spec, clock=None, **kw):
         with connect(db_url) as conn:
             r = conn.execute("SELECT t.role, t.agent_id FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.id = %s", (spec.attempt_id,)).fetchone()
-            me = Actor(conn, spec, team.get(conn, r["agent_id"]).name, r["role"])
+            me = Actor(conn, spec, team.get(conn, r["agent_id"]).name if r["agent_id"] else r["role"], r["role"])
             self.seen.append((me.name, me.role))
             act = self.script.get((me.name, me.role)) or self.script.get(me.name)
             try:
@@ -60,8 +60,9 @@ class Acts:
             except AssertionError as e:
                 self.failed.append(e)
                 raise
-        spec.talk.file.parent.mkdir(parents=True, exist_ok=True)
-        spec.talk.file.write_bytes(b"kept")
+        if spec.talk:
+            spec.talk.file.parent.mkdir(parents=True, exist_ok=True)
+            spec.talk.file.write_bytes(b"kept")
         patch = b"" if me.role == "route" else MADE.format(uuid4().hex).encode()
         return SessionResult(patch, "", CliResult(True, {}, said, f"s-{me.name}"), 0, "completed", 1.0, True)
 
@@ -112,8 +113,6 @@ def test_two_at_work_write_to_each_other_and_an_earlier_one_is_woken(lab):  # no
         return "Jasper is done."
 
     def flint(me):
-        if me.role == "work":
-            return "One whole."
         argv = me.spec.run.argv
         assert me.role == "reply" and "> why cents?" in argv[-1] and argv[argv.index("--resume") + 1] == "s-Flint"
         assert me.spec.talk.say["answering"] == "Opal" and me.spec.parent_patch == b""
@@ -121,7 +120,7 @@ def test_two_at_work_write_to_each_other_and_an_earlier_one_is_woken(lab):  # no
         return 'No floats.\n\n```swarm\n{"do": "answer"}\n```'
     d = play(lab, gives("a", "b"), {"Opal": opal, "Jasper": jasper, "Flint": flint})
     assert got["meanwhile"] == [["Orchestrator", "Opal", "Jasper"], ["Flint"], []]
-    assert shown() == [["Orchestrator", "Opal", "Jasper", "Flint"], [], []]
+    assert shown() == [["Orchestrator", "Opal", "Jasper", "Put together", "Checker"], ["Flint"], []]
     assert d["outcome"] == "accepted" and "> which name?" in got["asked"] and "> total" in got["jasper"]
     assert "> No floats." in got["flint"] and "```" not in got["flint"]
     [answers] = [a for a in d["attempts"] if a.get("role") == "reply"]
@@ -129,7 +128,7 @@ def test_two_at_work_write_to_each_other_and_an_earlier_one_is_woken(lab):  # no
     names = {a["id"]: a["name"] for a in d["attempts"] if a["kind"] == "explore"}
     assert {(names[m["from"]], names[m["to"]], m["text"]) for m in d["messages"] if m["kind"] == "say"} == {      # the clock stands still
         ("Opal", "Jasper", "which name?"), ("Jasper", "Opal", "total"), ("Opal", "Flint", "why cents?"), ("Flint", "Opal", "No floats.")}
-    assert [n for n, r in lab.acts.seen if r == "work"] == ["Opal", "Jasper", "Flint"]       # who answered puts it together, too
+    assert [n for n, r in lab.acts.seen if r == "work"] == ["Opal", "Jasper"]
 
 
 def test_a_round_ends_without_the_answer(lab):  # noqa: F811
