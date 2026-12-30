@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from swarm import chats, grader, ledger, orchestrator, requirements, store, team
+from swarm import chats, grader, ledger, orchestrator, proof, requirements, store, team
 from swarm.agents import CliResult
 from swarm.db import connect
 from swarm.grader import GradeResult, Stage
@@ -25,7 +25,7 @@ from tests.test_runner import FakeGrader, run
 class Tests(FakeGrader):
     """A patch with WRONG in it fails. It says which files changed, as the real one does."""
 
-    def grade(self, task, patch, mode, seed=None, baseline=None):  # noqa: F811
+    def grade(self, task, patch, mode, seed=None, baseline=None, **_):  # noqa: F811
         ok = b"WRONG" not in patch
         paths = [x[6:].decode() for x in patch.splitlines() if x.startswith(b"+++ b/")]
         return GradeResult(mode, "pass" if ok else "rejected:correctness",
@@ -38,12 +38,19 @@ class Work:
 
     def __init__(self, folder: Path) -> None:
         self.folder, self.route, self.does, self.says, self.seen, self.lock = folder, [], {}, {}, [], threading.Lock()
+        self.tests, self.proofs = [], []            # the files that each turn of the test writer leaves (None: it fails), and its turns
 
     def __call__(self, sandbox, db_url, spec, clock=None, **kw):
         prompt = spec.run.argv[-1]
         with connect(db_url) as conn:
-            r = conn.execute("SELECT t.role, t.lane, t.wave, t.told, t.agent_id FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.id = %s", (spec.attempt_id,)).fetchone()
-            name = team.get(conn, r["agent_id"]).name
+            r = conn.execute("SELECT t.role, t.source, t.lane, t.wave, t.told, t.agent_id FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.id = %s", (spec.attempt_id,)).fetchone()
+            name = team.get(conn, r["agent_id"]).name if r["agent_id"] else ""
+        if r["role"] == "proof":
+            with self.lock:
+                self.proofs.append({"prompt": prompt, "found": dict(spec.tests.files), "talk": spec.talk, **r})
+                left = self.tests.pop(0) if self.tests else {}
+            return SessionResult(b"thrown away", "", CliResult(left is not None, {}, "SECRET-WORDS"), 0, "completed", 1.0,
+                                 tests={f: t.encode() for f, t in (left or {}).items()})
         patch, said = b"", "Done."
         with self.lock:
             self.seen.append({"name": name, "prompt": prompt, "resumed": spec.talk.resume, **r})
@@ -132,13 +139,13 @@ def gives(*agents, words="Make a shop", **more) -> str:
 
 def test_a_plan_is_written_down_once(swarm):
     d = swarm.round("Make a shop", gives(part("cart", area=["server/**"]), start={"command": "make run", "url": "http://localhost:1"}), does={"Do the cart.": {"server/cart.py": "1\n"}})
-    assert swarm.wishes == [{"n": 1, "words": "Make a shop", "proof": "test", "expect": "it works", "state": swarm.wishes[0]["state"], "why": ""}]
+    assert swarm.wishes == [{"n": 1, "words": "Make a shop", "proof": "test", "expect": "it works", "state": swarm.wishes[0]["state"], "why": proof.LEFT_OUT}]
     rest = {"assumed": ["in euros"], "start": "make run", "url": "http://localhost:1", "interfaces": [{"name": "cart", "between": ["Flint"], "spec": "add(id)"}]}
     assert requirements.agreed(swarm.db, UUID(swarm.job)) == rest
     plan = orchestrator.read(gives(part("other"), assumed=[]), ())
     requirements.keep(swarm.db, UUID(swarm.job), plan)                   # a runner that comes back
     assert requirements.agreed(swarm.db, UUID(swarm.job)) == rest and len(swarm.wishes) == 1
-    [_, told] = [a["told"] for a in d["attempts"] if a["kind"] == "explore"]
+    [_, told] = [a["told"] for a in d["attempts"] if a["kind"] == "explore" and a["role"] != "proof"]
     assert (told["area"], told["requirements"]) == (["server/**"], [1])
     assert swarm.db.execute("SELECT area FROM agents WHERE kind = 'worker'").fetchone()["area"] == ["server/**"]
 

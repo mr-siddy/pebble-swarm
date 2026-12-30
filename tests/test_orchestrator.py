@@ -10,10 +10,10 @@ import pytest
 
 from swarm import strategies
 from swarm.crew import Want, kinds
-from swarm.orchestrator import CHECK, JOIN, ORCHESTRATED, REPAIR, read, with_conflicts, without_plan
+from swarm.orchestrator import CHECK, JOIN, ORCHESTRATED, REPAIR, held, proofs, read, whole, with_conflicts, without_plan
 from swarm.strategies import decide, default_max_sessions
 from swarm.sources import build
-from swarm.views import AgentView, BaselineRecord, Freeze, RoundView, RunningSession, Stop, SwarmView, Wait, WorkOrder
+from swarm.views import AgentView, BaselineRecord, Freeze, ProofView, RoundView, RunningSession, Stop, SwarmView, Wait, WorkOrder
 from tests.test_strategy import INC, NOW, PASS, RCOR, RGATE, USD, sess, uid, view
 
 BOSS, FLINT, OPAL = AgentView(uid(70), "Orchestrator", "claude", True), AgentView(uid(71), "Flint", "claude", True), AgentView(uid(72), "Opal", "codex", True)
@@ -40,6 +40,7 @@ def s(n, verdict=PASS, *, lane=0, wave=1, agent=None, said="", source="a", **kw)
 
 def v(*sessions, running=(), swarm=None, **kw):
     kw.setdefault("deadline", NOW + timedelta(hours=1))
+    kw.setdefault("writer", "blocked")           # no hidden tests: tests/test_proof.py
     kw.setdefault("max_sessions", default_max_sessions(ORCHESTRATED, 4))
     return view(*sessions, strategy=ORCHESTRATED, running=tuple(running), running_attempts=len(running),
                 swarm=swarm or SwarmView("Make a shop", None, BOSS, (FLINT, OPAL)), **kw)
@@ -574,6 +575,9 @@ def test_only_a_model_server_gets_one_part():
     assert decide(v(route(block(do="compete", task="x")), swarm=swarm)).wave == 1
 
 
+WISH = [{"id": 1, "words": "Make a shop", "proof": "test", "expect": "it sells"}]
+
+
 def test_every_round_comes_to_an_end():
     """Plans of up to five parts that wait for each other, with turns that end in any way and in any order."""
     from swarm import plans
@@ -584,14 +588,17 @@ def test_every_round_comes_to_an_end():
         x.shuffle(some)
         plan = plans.read(parts(*some), (FLINT, OPAL))
         assert plans.problems(plan, "Make a shop", (FLINT, OPAL)) == ()
-        done, running, n = [route(parts(*some))], [], 1
+        done, running, n, tried = [route(parts(*some, requirements=WISH))], [], 1, None
         for _ in range(200):
-            d = decide(v(*done, running=[RunningSession(o.role, o.lane, o.wave, agent=o.agent) for _, o in running], swarm=TWO))
+            now = v(*done, running=[RunningSession(o.role, o.lane, o.wave, agent=o.agent) for _, o in running], swarm=TWO, writer="", proof=tried)
+            if proofs(now, 120, 1) is None:
+                now = held(now, {t.patch_digest for t in done if whole(now, t) and t.screen_verdict == PASS})
+            d = decide(now)
             if isinstance(d, WorkOrder):
                 n += 1
-                if d.wave == 1 and not d.brief.startswith("repair"):
+                if d.role == "work" and d.wave == 1 and not d.brief.startswith("repair"):
                     need = plans.before(plan.parts)[d.lane]
-                    assert not any(o.wave == 1 and o.lane in need for _, o in running) and need <= {t.lane for t in done if t.role == "work"}
+                    assert not any(o.role == "work" and o.wave == 1 and o.lane in need for _, o in running) and need <= {t.lane for t in done if t.role == "work"}
                     assert len(d.join) == len(d.starts) and (d.join or d.parent_digest or not any(t.patch_digest for t in done if t.role == "work" and t.lane in need))
                 for i, start in enumerate(d.starts):              # what one began with is there before it
                     assert start is None or start in d.join[:i] or start.startswith("joined")
@@ -599,9 +606,15 @@ def test_every_round_comes_to_an_end():
             elif isinstance(d, Wait):
                 assert running, (seed, some)
                 k, o = running.pop(x.randrange(len(running)))
+                if o.role == "proof":
+                    left = x.choice(["d", "d", None])
+                    done.append(replace(s(k, None, patch=False, lost=x.random() < 0.3), role="proof", proof_digest=left and f"{left}{k}"))
+                    if left and not done[-1].lost:
+                        tried = ProofView(f"{left}{k}", {1: "ready"}, {1: "no"} if x.random() < 0.5 else {})
+                    continue
                 how = x.choice(["pass", "pass", "wrong", "wrong", "lost", "empty"])
                 done.append(s(k, None if how in ("lost", "empty") else PASS if how == "pass" else RCOR, lane=o.lane, wave=o.wave, agent=o.agent or uid(100 + k),
                               patch=how in ("pass", "wrong"), lost=how == "lost", parent=o.parent_digest or (f"joined{k}" if o.join else None)))
             else:
                 break
-        assert isinstance(d, (Freeze, Stop)) and not running, (seed, d)
+        assert isinstance(d, (Freeze, Stop)) and all(o.role == "proof" for _, o in running), (seed, d)       # who writes tests is then stopped

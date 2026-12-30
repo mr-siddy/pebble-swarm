@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from swarm import crew, findings, talk
 from swarm.attached import clip as _clip, without
-from swarm.plans import Part, Plan, before
+from swarm.plans import Part, Plan, Requirement, before
 from swarm.strategy import failure
 from swarm.views import AgentView, FindingView, JobView, QuestionView, RoundView, SessionRecord, WorkOrder
 
@@ -326,6 +326,8 @@ def _yours(view: JobView, plan: Plan, part: Part) -> str:
         out.append("This is agreed, and others rely on it, so keep to it exactly:\n" + "\n".join(
             f"- {x.name + ': ' if x.name and x.name != x.spec else ''}" + _clip(x.spec, much).replace("\n", "\n  ")
             + (f" (you and {_and(others)})" if plan.do == "work" and (others := [called[n] for n in x.between if n != part.label]) else "") for x in fixed))
+    if plan.start:
+        out.append(f"The result is started with `{_clip(plan.start, SAID_CHARS)}`" + (f" and has to answer at {_clip(plan.url, SAID_CHARS)}" if plan.url else "") + ".")
     if plan.assumed:
         out.append("The person did not say this, so it is assumed:\n" + "\n".join(f"- {_clip(a, SAID_CHARS)}" for a in plan.assumed[:AGENTS_SHOWN]))
     return "".join(f"\n{x}\n" for x in out)
@@ -435,6 +437,57 @@ def repair_prompt(view: JobView, plan: Plan, last: SessionRecord, tried: list[Se
     return (f"The person's request:\n\n{_request(view)}\n{mine}\nAn agent worked on it, and its changes are in the project. They were tested and are not "
             f"accepted yet:\n\n{why}\n\nIt said:\n\n{talk.quoted(_clip(last.said, 2_000))}\n\n{before}Your task: repair the result.\n\n---\n\n"
             + HOW.format(start="The changes so far are already in it.") + say)
+
+
+PROOF = """\
+You write tests for what a person asked for. Other agents build it now, and you never see their work, nor they yours. Your tests decide \
+whether the person gets it. So a test that is wrong does harm: it throws away good work. The project is in the current directory, as it was before.
+"""
+
+PROOF_RULES = """\
+How to write them:
+- One file for each requirement: `.proof/test_r1.py` for requirement 1, and so on. Plain pytest. Only these files are kept, each alone: they cannot import each other, and nothing else you change counts.
+- Test what the person said, and only through what their message or an agreement above names: an address, a command, a function, words on a page. Never guess a name, an address, a format or a wording. If nothing names what a test would need, write no file for that requirement, and say why at the end. That is a good answer.
+- Prefer what can be seen from outside: what the running project answers, what a command prints, what a page shows. Exact wording only if the person gave it. Allow every way to do it that fits their words.
+- A "test" requirement is new. Its test has to fail now, with an assertion, because the project does not do it yet, and to pass once it is there. An exception in the test itself does not count: look at the status and the format of an answer first, with `assert`, before you use it.
+- A "keeps" requirement is there already. Its test has to pass now, and still afterwards.
+- A test gives the same answer each time: no random values, no real time, no fixed waiting, nothing from the internet. Each file ends within a minute.
+
+What a test can use (`.proof/conftest.py`). It cannot import or open the project's files itself:
+{app}{page}- `run`: `run("python3", "-m", "shop", "--list", stdin="", timeout=20)` runs a command in the project's folder, and gives `.returncode`, `.stdout` and `.stderr`.
+- `call`: `call("shop.cart:total", [1, 2], tax=3)` gives what this function of the project returns. Arguments and results are JSON. If it raises something, so does `call`: an AssertionError with the name and the text, as in `pytest.raises(AssertionError, match="ValueError")`.
+- `read`: `read("README.md")` gives the text of a file of the project.
+
+Try them with `python3 -m pytest .proof`, more than once: each "test" has to fail, and each "keeps" to pass. Then say in one or two sentences for which requirements there is no test, and why.
+"""
+
+
+def proof_prompt(view: JobView, plan: Plan, asked: tuple[Requirement, ...], wrong: dict[int, str] | None = None) -> str:
+    """For who writes the hidden tests: what the person wants and what is agreed on, but not who does what. `wrong`: what is of
+    no use in its first ones, which are in the project again."""
+    answers = [r.text for r in view.swarm.rounds[-1:] if r.questions]           # then this message is only an answer
+    much = _each(WISHES_CHARS, asked, 1_000)
+    parts = [PROOF, "The person wrote:\n\n" + "\n\n".join(_clip(without(x), 8_000) for x in (*answers, view.swarm.message)),
+             "What of it needs a test, in their words:\n" + "\n".join(
+                 f'- Requirement {r.id}, "{r.proof}": "{_clip(r.words, much)}"' + (f" It is met when: {_clip(r.expect, much)}" if r.expect else "") for r in asked)]
+    if plan.interfaces:
+        room = _each(AGREED_CHARS, plan.interfaces, 4_000)
+        parts.append("This is agreed, and those who build keep to it:\n" + "\n".join(
+            f"- {x.name + ': ' if x.name and x.name != x.spec else ''}" + _clip(x.spec, room).replace("\n", "\n  ") for x in plan.interfaces))
+    if plan.start:
+        parts.append(f"The project is then started with `{plan.start}`" + (f", and answers at {plan.url}" if plan.url else "") + ".")
+    if plan.assumed:
+        parts.append("The person did not say this, so it is assumed:\n" + "\n".join(f"- {_clip(a, SAID_CHARS)}" for a in plan.assumed[:AGENTS_SHOWN]))
+    app = ('- `app`: the address of the running project, such as "http://localhost:8000". Use `urllib.request`. Tests that use it fail as long as the project '
+           "cannot be started, and that is fine for something new.\n")
+    page = ('- `page`: a new page of a browser (Playwright, sync) in which `page.goto("/")` opens the project. It fails if there is no browser here; that '
+            "is fine, too: try what you can.\n")
+    parts.append("---\n\n" + PROOF_RULES.format(app=app, page=page))
+    if wrong:
+        parts.append("You have done this already, and your tests are in `.proof` again. They were tried on the project as it is, and these are of no use yet:\n\n"
+                     + "\n\n".join(f"Requirement {n}: {_clip(w, 1_500)}" for n, w in sorted(wrong.items()))
+                     + "\n\nPut only these files right. If one cannot be tested without guessing, remove its file.")
+    return "\n\n".join(x.strip("\n") for x in parts) + "\n"
 
 
 def reply_prompt(view: JobView, q: QuestionView) -> str:

@@ -38,6 +38,14 @@ Tests run without any network. An agent with a subscription could send your code
 
 **Hidden tests** are never put in an agent's container. But a fix runs in the same process as the hidden tests that check it, so code written to cheat could look for them. Read a fix before you use it.
 
+**Hidden tests of what you asked for** are written by an agent that builds nothing. The agents that build never see them: they hear only which requirement is not met, and what one can see when it is. In the app you can see what the writer did, because it is your computer. These tests run beside the project, not in its process: as another user, from files the project cannot open. A project cannot write their result itself. It can still
+
+- see what a test asks of it, and answer only that, without doing the work. "Proven" means that what the test tried came out right;
+- make a test fail to run. Then the requirement counts as not met or not proven, never as proven;
+- attack the browser that opens its pages. Chromium runs without its own sandbox there, so a flaw in it could forge a result. There is no network in that container.
+
+The tests come from a model. They can be wrong, or miss what you meant.
+
 **Results** are signed with a key in `~/.pebble-swarm/keys`. `pebble-swarm verify` shows that a result was not changed after it was made on this computer. It does not show that the fix is good.
 
 **The spending cap** is not a security limit. See [what it covers](README.md#spending-cap).

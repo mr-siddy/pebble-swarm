@@ -65,7 +65,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Collection, Iterable
 from uuid import UUID
 
-from swarm import activity, attached, capacity, db, findings, leases, talk, vitals
+from swarm import activity, attached, capacity, db, findings, leases, proof, talk, vitals
 from swarm.agents import (AGENT_IMAGE, CODEX_HOME, INBOX, LOGIN_DIR, OUTPUT_PATHS, TALK_DIR, TALK_SCRIPT, AgentRun, CliResult,
                           parse_cli_output)
 from swarm.chats import SKIP_DIRS
@@ -129,6 +129,25 @@ for name in sorted(names)[:int(sys.argv[2])]:
     os.close(fd)
 print(json.dumps(out))
 """
+# argv: the folder, how large, the names. By the same rules
+READ_TESTS = """
+import base64, json, os, stat, sys
+out = {}
+try:
+    top = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(print("{}"))
+for name in sys.argv[3:]:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=top)
+    except OSError:
+        continue
+    s = os.fstat(fd)
+    if stat.S_ISREG(s.st_mode) and s.st_size <= int(sys.argv[2]):
+        out[name] = base64.b64encode(os.read(fd, int(sys.argv[2]))).decode()
+    os.close(fd)
+print(json.dumps(out))
+"""
 GIT_IDENTITY = ("swarm", "swarm@localhost")
 
 
@@ -164,6 +183,14 @@ class Conversation:
 
 
 @dataclass(frozen=True)
+class HiddenTests:
+    """For one who writes hidden tests (swarm.proof): what it finds in their folder, and the files that are taken from there.
+    Nothing else is kept of what it did."""
+    names: tuple[str, ...]
+    files: dict[str, bytes] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class SessionSpec:
     task: Task
     parent_patch: bytes             # b"" for the baseline parent
@@ -178,6 +205,7 @@ class SessionSpec:
     usage: capacity.Usage = field(default_factory=capacity.Usage)    # written while it runs
     talk: Conversation | None = None
     stop: threading.Event = field(default_factory=threading.Event)   # set: end it, and keep only its conversation
+    tests: HiddenTests | None = None
     env: Callable[[bytes], Env | None] | None = None     # what the project needs, for the tree it starts from (swarm.environment)
 
 
@@ -190,6 +218,7 @@ class SessionResult:
     ended_by: str                   # completed | timeout | idle | lease_lost | stopped | error
     duration_s: float
     kept: bool = False              # its conversation was saved
+    tests: dict[str, bytes] = field(default_factory=dict)        # SessionSpec.tests: those it left
     left_out: int = 0               # new files that git ignores, or installed packages: not in the patch
     environment: str = ""           # hash of the installed packages it had
 
@@ -226,8 +255,11 @@ def run_session(sandbox: DockerSandbox, db_url: str, spec: SessionSpec,
         else:
             ended_by, exit_code = "lease_lost", -1
         kept = spec.talk is not None and ended_by != "error" and _save(sandbox, handle, spec.talk.file)
-        patch, handoff, left = b"", "", 0
-        if ended_by != "stopped":
+        patch, handoff, left, tests = b"", "", 0, {}
+        if spec.tests:
+            found = json.loads(sandbox.root(handle, ["python3", "-I", "-c", READ_TESTS, f"{REPO}/{proof.FOLDER}", str(proof.MAX_FILE), *spec.tests.names]))
+            tests = {name: base64.b64decode(data) for name, data in found.items()}
+        elif ended_by != "stopped":
             with tempfile.TemporaryFile() as changed:
                 sandbox.root(handle, ["python3", "-I", "-c", COLLECT, REPO, BASE, COLLECT_HOW], out=changed)
                 changed.seek(0)
@@ -237,7 +269,7 @@ def run_session(sandbox: DockerSandbox, db_url: str, spec: SessionSpec,
         agent, model = _agent_and_model(spec.run)
         cli = parse_cli_output(agent, sandbox.read_file(handle, spec.run.output_path), model=model,
                                before=spec.talk.before if spec.talk else None)
-        return SessionResult(patch, handoff, cli, exit_code, ended_by, time.monotonic() - start, kept, left,
+        return SessionResult(patch, handoff, cli, exit_code, ended_by, time.monotonic() - start, kept, tests, left,
                              env.digest or "" if env else "")
     finally:
         try:
@@ -274,6 +306,9 @@ def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: Ses
         + " && git add -A && git commit -q --no-verify --allow-empty -m base"), SETUP_TIMEOUT_S, workdir=REPO)
     if not init.ok:
         raise SandboxError(f"git init in the workspace failed: {init.stderr[-500:]}")
+    if spec.tests:
+        sandbox.root(handle, ["rm", "-rf", f"{REPO}/{proof.FOLDER}"])       # a project could have one
+        sandbox.put_files(handle, f"{REPO}/{proof.FOLDER}", spec.tests.files)
     if env and env.volume:
         env.place(sandbox, handle, REPO)
         # `node_modules/` in a .gitignore does not mean a link

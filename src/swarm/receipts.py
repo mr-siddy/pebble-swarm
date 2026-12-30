@@ -25,6 +25,7 @@ import os
 import shlex
 import stat
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -220,12 +221,14 @@ def _sample_counts(grade: GradeResult | None) -> dict:
 
 def build_payload(*, job: dict, task: Task | None, image_digest: str | None, candidate_digest: str | None,
                   evaluator_version: str | None, grade: GradeResult | None, bill: Bill,
-                  outcome: str, reason: str | None, timestamps: dict) -> dict:
+                  outcome: str, reason: str | None, timestamps: dict, asked: Sequence[dict] = ()) -> dict:
     """The receipt payload (spec §8.6). JSON-safe; `sign` adds `public_key`.
 
     `grade.private_detail` goes under "private": a receipt belongs to the requester, so it may
     carry hidden-derived counts and final perf statistics. `grade.private_log` (raw hidden-test
     and bench output) is never included.
+
+    `asked`: what the person asked for, each with its state (requirements.states). A round has them, other jobs do not.
 
     `task` is None when the task folder cannot be loaded or no longer matches the job's
     task_digest (outcome_reason task_unavailable / task_changed): the task block then carries
@@ -281,6 +284,8 @@ def build_payload(*, job: dict, task: Task | None, image_digest: str | None, can
         "timing_sha256": None if timing is None else _digest_json(timing),
         "timestamps": dict(timestamps),
     }
+    if asked:
+        payload["requirements"] = list(asked)
     payload = jsonable(payload)
     canonical_json(payload)  # fail here, not at signing time, if anything is not JSON-safe
     return payload
