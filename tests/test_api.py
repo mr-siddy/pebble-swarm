@@ -46,7 +46,7 @@ API_BASE = "http://127.0.0.1:8700"
 def make_client(db, rate_file, home, now):
     """A TestClient over create_app (Host 127.0.0.1:8700); keyword arguments override ApiConfig
     fields. authed=True sends the home's API token on every request."""
-    def _make(images=None, authed=True, unreached=None, **over):
+    def _make(images=None, authed=True, unreached=None, look=None, **over):
         missing = set(images or ())
         token = load_or_create_api_token(home)
         cfg = dict(home=home, rate_version=rate_file.version, default_models=rate_file.default_models,
@@ -56,7 +56,7 @@ def make_client(db, rate_file, home, now):
         cfg.update(over)
         app = create_app(Settings(TEST_DATABASE_URL, home), config=ApiConfig(**cfg),
                          conn_factory=lambda: connect(TEST_DATABASE_URL), clock=lambda: now,
-                         image_exists=lambda image: image not in missing, unreached=unreached)
+                         image_exists=lambda image: image not in missing, unreached=unreached, look=look)
         headers = {"Authorization": f"Bearer {token}"} if authed else {}
         return TestClient(app, base_url=API_BASE, headers=headers)
     return _make

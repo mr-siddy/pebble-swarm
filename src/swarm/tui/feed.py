@@ -348,13 +348,13 @@ def orchestrator(d: dict) -> str:
 SWARM = "Swarm"
 
 
-def message(d: dict, m: dict) -> Text:
-    """Who told whom what: 14:05  Flint → Swarm  changes and notes."""
+def message(d: dict, m: dict, apart: bool = False) -> Text:
+    """Who told whom what: 14:05  Flint → Swarm  changes and notes. `apart`: the words in full, below who says them."""
     who = names(d) | {None: (SWARM, SAND), "you": ("you", GREEN)}
     then = when(m["at"])
     (a, one), (b, two) = who.get(m["from"], ("Agent", MUTED)), who.get(m["to"], ("Agent", MUTED))
-    out = Text.assemble((f"{then.astimezone():%H:%M}  " if then else "", MUTED), (a, f"bold {one}"), (" → ", MUTED), (b, f"bold {two}"), "  ")
-    said = clean(m["text"], 300).replace("\n", " ")
+    out = Text.assemble((f"{then.astimezone():%H:%M}  " if then else "", MUTED), (a, f"bold {one}"), (" → ", MUTED), (b, f"bold {two}"), "\n" if apart else "  ")
+    said = clean(m["text"]) if apart else clean(m["text"], 300).replace("\n", " ")
     if m["kind"] == "check":
         return out.append("your changes passed the check", TEAL) if m["good"] else out.append(f"your changes did not pass: {said}", RED)
     if m["kind"] == "lost":

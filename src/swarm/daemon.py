@@ -74,11 +74,12 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
+from uuid import UUID
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from swarm import capacity, db, relay, resources, sources
+from swarm import capacity, db, peek, relay, resources, sources
 from swarm.agents import AGENT_IMAGE
 from swarm.api import (DEFAULT_API_PORT, KEY_ENV, OWNER_TOKEN_ENV, ApiConfig, create_app, limits_from_env,
                        load_or_create_api_token, task_roots_from_env)
@@ -560,6 +561,12 @@ class Started:
             stop_gateway(self.client, self.options.gateway_container, self.instance)
 
 
+def container_of(attempt_id: UUID) -> str:
+    """The name of an agent's container. The runner is loaded late here, as in `make_runner`."""
+    from swarm.runner import agent_container
+    return agent_container(attempt_id)
+
+
 def startup(settings: Settings, options: DaemonOptions, secrets: Secrets, *, sandbox=None,
             runner_factory: Callable | None = None) -> Started:
     """Steps 1-8 (the API not yet serving). Returns what `main` serves; call .cleanup() when done.
@@ -597,7 +604,8 @@ def startup(settings: Settings, options: DaemonOptions, secrets: Secrets, *, san
             network=options.internal_network, extra_networks=options.gateway_networks,
             upstreams=options.upstreams, labels={**own, **options.extra_gateway_labels})
         app = create_app(settings, config=api_config(settings, rf, secrets, options.agent_image, options.api_port),
-                         unreached=reach_check(client, settings, instance), project_room=project_room(settings, room))
+                         unreached=reach_check(client, settings, instance), project_room=project_room(settings, room),
+                         look=peek.looker(client, container_of))
     except BaseException:
         if gateway_started:
             try:

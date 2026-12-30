@@ -4,6 +4,7 @@ from __future__ import annotations
 
 GREEN, SAND, TEAL = "#6f9a4d", "#b39b6b", "#3f8f98"       # the three pebbles
 AMBER, RED, MUTED, LINE = "#cf8f1f", "#cf5a47", "#8b8678", "#77725f"
+PANEL, PANEL_TEXT = "#26251f", "#f4efe2"            # the column on the right; it has its own background, so it looks the same on both
 AGENTS = ("#e0603a", "#5b7fe8", "#b0689a", "#3f8f98", "#cf8f1f", "#6f9a4d")      # one agent after the other
 
 
@@ -23,6 +24,22 @@ Screen {{ background: ansi_default; color: ansi_default; }}
 #feed {{ height: 1fr; padding: 1 1 0 1; background: ansi_default; }}
 #feed > Static {{ height: auto; margin-bottom: 1; background: ansi_default; }}
 #feed > .mine {{ background: #45423a; color: #f4efe2; }}
+Split {{ height: 1fr; background: ansi_default; }}
+Split.open.narrow > .beside {{ display: none; }}
+Split.open.narrow > Side {{ width: 100%; max-width: 100%; border-left: none; }}
+Side {{ width: 36%; min-width: 40; max-width: 90; height: 100%; border-left: solid {LINE}; background: {PANEL}; color: {PANEL_TEXT}; padding: 0 0 0 1; }}
+Side * {{ background: {PANEL}; color: {PANEL_TEXT}; scrollbar-background: {PANEL}; scrollbar-background-hover: {PANEL}; scrollbar-background-active: {PANEL}; }}
+.side-head {{ height: 2; }}
+.side-title {{ width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }}
+.side-close {{ width: 3; height: 1; text-align: center; color: {MUTED}; }}
+.side-close:hover {{ text-style: bold; color: {PANEL_TEXT}; }}
+.side-note {{ height: 1; margin-bottom: 1; }}
+.side-keys {{ height: 2; padding-top: 1; }}
+Side VerticalScroll {{ height: 1fr; }}
+Side VerticalScroll > Static {{ height: auto; }}
+Board VerticalScroll > Static {{ margin-bottom: 1; padding-right: 1; }}
+Side Rows {{ height: 1fr; border: none; padding: 0; text-wrap: nowrap; text-overflow: ellipsis; }}
+Side Rows > .option-list--option-highlighted {{ background: #45423a; color: {PANEL_TEXT}; text-style: none; }}
 #ask {{ height: auto; border-top: solid {LINE}; border-bottom: solid {LINE}; background: ansi_default; }}
 #ask > Static {{ width: 2; background: ansi_default; }}
 .prompt {{ height: auto; max-height: 10; border: none; padding: 0; background: ansi_default; color: ansi_default; }}
