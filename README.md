@@ -34,7 +34,20 @@ It is told to ask before it downloads a model, uses your plan or spends money, a
 
 ## What it does
 
-Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex with a free model on your own computer) work on the same bug or slow program. They run in Docker containers on your computer, pass on what they tried and what failed, and only a fix that passes hidden tests, which the agents never see, is accepted. Every job ends with a signed result: the patch, the checks and the bill.
+Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex with a free model on your own computer) work on the same project. They run in Docker containers on your computer, write to each other and pass on what they tried and what failed. You say what you want. An agent that builds nothing writes hidden tests for it, which those that build never see, and at the end you read what is proven and what is not.
+
+You can also hand over a bug or a slow program with [hidden tests of your own](#your-own-task). Then only a fix that passes them is accepted. Every job ends with a signed result: the patch, the checks and the bill.
+
+### New in version 0.2
+
+- **Each result says what is proven.** You see it for every single thing you asked for, with what was assumed and what is a risk. [How a result is checked](#how-a-result-is-checked)
+- **An unproven result goes into your folder, and says so.** One that failed waits until you type `/apply`.
+- **Your project's packages are installed** (npm and Python), so that its own build, tests and start can be tried.
+- **Code puts the work of several agents together**, not another agent, and a checker looks at the whole.
+- **The orchestrator may ask you** if something important is open, and the agents keep a log of what works in your project and what does not.
+- **ctrl+t** shows what the agents write to each other beside the chat, and the files of an agent beside its page.
+
+The tests and the checker are turns of agents too, so a message can cost more than with earlier versions.
 
 ## Know this first
 
@@ -42,7 +55,8 @@ Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex wit
 - **Free local models are unproven here.** We have not tested any of the four models that setup suggests. Small models solve fewer tasks than Claude or Codex.
 - **Only use code you trust.** Agents run in containers. With a Claude or ChatGPT subscription they also have internet access, can read that login and can reach other programs on your computer. With an API key or a local model they have none of this, with one exception on Linux ([details](https://github.com/mr-siddy/pebble-swarm/blob/main/SECURITY.md)).
 - **The example tasks are examples, not a benchmark.** Their hidden tests are in this repository.
-- **Not tested by us yet:** a real Ollama model, real Claude and Codex accounts with this version, native Linux, Windows. Our tests use stand-ins for the models.
+- **No real model has used version 0.2 yet,** neither from Claude or Codex nor from Ollama. We tested it with scripted answers. So nobody knows yet how good the hidden tests of a real model are, how often a checker is right, and what it all costs.
+- **Also not tested by us:** Windows, and Linux by hand. Our automatic tests run on Linux.
 - **The spending cap is only as right as the prices it uses.** See [what the cap covers](#spending-cap).
 
 ## What you need
@@ -83,7 +97,7 @@ This opens the terminal app, and starts the background service if it is not runn
 
 A folder has one swarm. Every message goes to its **orchestrator**, which answers you or gives the work to one agent or to several. The agents stay: each remembers what it did before, also when you open the app again. To talk to one agent, open it (tab, then enter) and write there, or start your message with its name: `@Flint use cents`. An agent that is working is told at once; it stops what it does and goes on with your words. Other messages wait until the work in progress is done. `/new` starts anew, with agents that know nothing of what was said; your files stay.
 
-An agent that is there already comes first. The orchestrator starts a new one only if nobody fits, those who fit are busy, or their memory is nearly full. Any agent can take over from another one, and starts from what that one did. While they work, agents also write to each other, for example to agree on a name, or to ask one that worked earlier. Waking one for an answer costs a short turn. This was tested with scripted answers, not yet with real models.
+An agent that is there already comes first. The orchestrator starts a new one only if nobody fits, those who fit are busy, or their memory is nearly full. Any agent can take over from another one, and starts from what that one did. While they work, agents also write to each other, for example to agree on a name, or to ask one that worked earlier. Waking one for an answer costs a short turn. They also share a log of what they found out about your project, above all what does not work. It stays when you type `/new`. This was tested with scripted answers, not yet with real models.
 
 The orchestrator decides how many agents a message needs, whether they are Claude Code or Codex, and which model and effort each one gets. `/model` lets you decide instead: for the orchestrator, for all Claude or all Codex agents, or for one agent. `/model orchestrator opus high` does it in one line, and `m` on an agent in the Agents view opens the same choice. It counts from the next turn, and what you chose always wins. With another model an agent remembers what was said; if it moves between Claude and Codex it starts a new conversation and is told what happened before. Your plan decides which models you may use: if it refuses one, you are told.
 
@@ -99,15 +113,15 @@ Closing the app does not stop a swarm: open it in the same folder to see how it 
 
 ### The three views
 
-Tab goes from one to the next. The pictures show the real app with an example project. The models' answers in them are scripted, so token counts and prices are not typical.
+Tab goes from one to the next. The pictures show the real app with an example project. The models' answers in them are scripted, so token counts and prices are not typical. They were made shortly before the columns that ctrl+t opens.
 
-**Chat**: say what to do, watch the agents, and read the result.
+**Chat**: say what to do, watch the agents, and read the result. ctrl+t opens a column on the right with what the agents, the orchestrator and you tell each other, as it is said.
 
 <p align="center">
   <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-chat.webp" alt="The Chat view. Flint, a Claude Code agent, and Opal, a Codex agent, worked on a message with three wishes. The summary below says that two are proven and one, Keep it simple, is unproven, what was assumed, a risk the checker named, and that the changes are in the folder" width="100%">
 </p>
 
-**Agents**: your projects, the agents of one, and the terminal of the chosen one, live: its task, the commands it runs and what they print. Also its tokens, how full its context is and when it is compacted, its model, and its container. Enter opens an agent, with a line to write to it. You see the agents that work now or worked last; all earlier ones are in one line at the bottom, which `e` opens.
+**Agents**: your projects, the agents of one, and the terminal of the chosen one, live: its task, the commands it runs and what they print. Also its tokens, how full its context is and when it is compacted, its model, and its container. Enter opens an agent, with a line to write to it. There, ctrl+t opens a column with the files it changed, also while it works, and shows one in full with the changed lines marked. You see the agents that work now or worked last; all earlier ones are in one line at the bottom, which `e` opens.
 
 <p align="center">
   <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-agents.webp" alt="The Agents view in three columns: the project, its agents, with model, tokens, context and memory of Opal, and the terminal of Opal, which asked Flint a question, got the answer and is running the tests" width="100%">
@@ -123,7 +137,7 @@ Tab goes from one to the next. The pictures show the real app with an example pr
 
 1. **What you asked for.** The orchestrator takes your message apart into single wishes, in your own words. For each one it says how it can be shown: by a test, or only by you looking at it ("make it prettier").
 2. **Your project's packages** are installed once, in a container of their own, and again when its package files change: npm, Python (`uv.lock`, `requirements.txt`, `pyproject.toml`), and simple pnpm and Yarn 1 projects. So `npm run build`, your tests and your app can run without internet access. What worked before and fails with the result keeps it out.
-3. **Hidden tests.** While the agents work, another one that does not see their work writes tests for your wishes. A test counts only if it fails on the project as it was. The agents that build never see it: they are told which wish is not met, and what should be there.
+3. **Hidden tests.** While the agents work, another one that does not see their work writes tests for your wishes. A test for something new counts only if it fails on the project as it was; one for something that must stay has to pass there. The agents that build never see it: they are told which wish is not met, and what should be there.
 4. **Parts of several agents** are put together by code. If they do not fit, the agent whose files they are repairs it.
 5. **A checker** looks at the whole when parts were put together, or when a test could have shown something and did not. What only you can judge does not need one. It cannot change the result. What it finds counts only if a test shows it; anything else is told to you as a risk.
 
@@ -133,6 +147,8 @@ Tab goes from one to the next. The pictures show the real app with an example pr
 | Unproven | nothing failed, but at least one wish has no test that shows it. It is in your folder: look at it, and write what should change |
 | Failed | a hidden test, a build or a test that worked before fails. It is not in your folder; `/apply` puts it in anyway |
 | Not checked | time ran out or the check broke down. It waits for `/apply`, too |
+
+If you write to one agent directly, or choose a fixed way to work with `/mode`, nobody takes your message apart. Then there are no hidden tests: your project's own checks still run, but the result is unproven at best.
 
 Proven is as good as the tests are. They are written by a model from your words, and can miss something. All of this was tested with scripted answers, not yet with real models.
 
@@ -145,7 +161,7 @@ start = "python3 -m shop.server 8000"
 url = "http://localhost:8000"
 ```
 
-Packages of the system (apt), npm workspaces and newer Yarn are not supported yet.
+Packages of the system (apt), npm workspaces, Yarn 2 or later and Poetry without a `[project]` table are not supported yet.
 
 ### Commands in the terminal app
 
