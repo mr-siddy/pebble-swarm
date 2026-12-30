@@ -1,4 +1,4 @@
-import { actName, doing, plain, resultAt, statusAt, whoName, type SwarmModel } from '../data/model';
+import { actName, doing, plain, resultAt, statusAt, team, whoName, type SwarmModel } from '../data/model';
 import { HUE, LANE_HUES, type Graph, type GraphLink, type GraphNode, type NodeState } from './model';
 
 /*
@@ -107,8 +107,8 @@ export function swarmGraph(m: SwarmModel): Graph {
 /** How many of each there are at a moment, for the sentence under the title. */
 export function swarmFacts(m: SwarmModel, t: number) {
   return {
-    agents: m.agents.filter((a) => statusAt(m, a, t) !== 'absent').length,
-    working: m.agents.filter((a) => statusAt(m, a, t) === 'active').length,
+    agents: team(m.agents).filter((a) => statusAt(m, a, t) !== 'absent').length,
+    working: team(m.agents).filter((a) => statusAt(m, a, t) === 'active').length,
     messages: m.messages.filter((x) => x.at <= t).length,
     patches: m.artifacts.filter((a) => a.place === 'field' && a.at <= t).length,
     passed: m.artifacts.filter((a) => a.place === 'field' && a.at <= t && resultAt(a, t) === 'ok').length,

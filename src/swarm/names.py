@@ -21,6 +21,8 @@ def agent_name(nth: int) -> str:
 
 
 ORCHESTRATOR = "Orchestrator"
+# turns that are no agent's: they are called by what they do, and nobody can write to them
+HELPERS = {"proof": "Proof writer", "check": "Checker", "merge": "Put together"}
 
 
 def called(kind: str, nth: int) -> str:
@@ -29,7 +31,11 @@ def called(kind: str, nth: int) -> str:
 
 
 def of_job(conn: psycopg.Connection, job_id: UUID) -> dict[UUID, str]:
-    rows = conn.execute("SELECT a.id, g.kind, g.nth FROM attempts a JOIN tasks t ON t.id = a.task_id "
+    rows = conn.execute("SELECT a.id, g.kind, g.nth, t.role FROM attempts a JOIN tasks t ON t.id = a.task_id "
                         "LEFT JOIN agents g ON g.id = t.agent_id "
-                        "WHERE a.job_id = %s AND t.kind = 'explore' ORDER BY a.created_at, a.id", (job_id,))
-    return {r["id"]: agent_name(i) if r["kind"] is None else called(r["kind"], r["nth"]) for i, r in enumerate(rows.fetchall())}
+                        "WHERE a.job_id = %s AND t.kind IN ('explore', 'merge') ORDER BY a.created_at, a.id", (job_id,)).fetchall()
+    out, nth = {}, 0
+    for r in rows:
+        out[r["id"]] = helper if (helper := r["kind"] is None and HELPERS.get(r["role"])) else agent_name(nth) if r["kind"] is None else called(r["kind"], r["nth"])
+        nth += not helper
+    return out

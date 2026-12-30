@@ -3,6 +3,7 @@ import { api } from '../data/api';
 import { UNTESTED } from '../data/live';
 import { agentOf, artifactOf, plain, resultAt, statusAt, whoName, type Artifact } from '../data/model';
 import { stepsOf } from '../data/steps';
+import { Asked } from './Asked';
 import { useSwarm } from '../state/useSwarm';
 import { showFile, showPatch } from '../views/PatchDialog';
 import { openThing } from './focus';
@@ -124,7 +125,7 @@ export function Outputs() {
   const patches = m.artifacts.filter((a) => a.place === 'field' && a.at <= t);
   const final = m.artifacts.find((a) => a.status === 'frozen' && a.at <= t);
   const winner = final && artifactOf(m, final.parents[0]);
-  const words = m.agents.filter((a) => a.lane !== 'orchestrator' && (a.notes || a.note) && ['done', 'fenced'].includes(statusAt(m, a, t)) && !a.patch && !m.artifacts.some((k) => k.by === a.id));
+  const words = m.agents.filter((a) => a.lane !== 'orchestrator' && !a.helper && (a.notes || a.note) && ['done', 'fenced'].includes(statusAt(m, a, t)) && !a.patch && !m.artifacts.some((k) => k.by === a.id));
   const ready = over && winner;
   return (
     <div className="outputs">
@@ -133,6 +134,7 @@ export function Outputs() {
         <p className={'state s-' + step.state}><StepMark state={step.state} />{over ? step.says : 'Not ready yet'}</p>
         {over && m.headline && <p className="ink">{plain(m.headline)}</p>}
         {!over && <p>{!m.live ? 'The sample swarm never finishes.' : m.open ? 'It appears here when the swarm has finished.' : 'It appears here at the end of the replay.'}{winner ? ` ${whoName(m, winner.id)} is chosen and being checked once more.` : ''}</p>}
+        {m.card && (over || (!m.live && final)) && <Asked card={m.card} job={m.jobId} sample={!m.live} chat={!!m.chatId} />}
         {ready && winner.patch && m.jobId ? <Changes job={m.jobId} digest={winner.patch} name={whoName(m, winner.id)} /> : null}
       </section>
       <section className="out-mid" aria-label="Intermediate outcomes">

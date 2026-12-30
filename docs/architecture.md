@@ -74,12 +74,13 @@ All in [`src/swarm`](../src/swarm).
 | Module | What it does |
 | - | - |
 | `app_cli.py`, `cli.py` | the commands; they talk to `swarmd` over HTTP |
-| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that pass into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, an agent's terminal in `tui/terminal.py`, the line you write on in `tui/prompt.py`, the graph view in `tui/graph.py`: its four columns, the lane beside the agents where the links between them run, and its drawing, a finished swarm as it was at some moment in `tui/replay.py` |
+| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that did not fail into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, an agent's terminal in `tui/terminal.py`, the line you write on in `tui/prompt.py`, the graph view in `tui/graph.py`: its four columns, the lane beside the agents where the links between them run, and its drawing, a finished swarm as it was at some moment in `tui/replay.py` |
 | `local_setup.py`, `ollama.py`, `models.py` | `setup` and local models |
 | `service.py`, `install.py`, `doctor.py` | start, stop and check an installed app |
 | `daemon.py`, `api.py`, `webui.py` | `swarmd`, its HTTP API, the web app's sign-in |
 | `names.py` | what an agent is called: Flint, Opal, ... |
 | `detail.py` | What the web app draws: one swarm in full, and every swarm with its agents (`GET /world`) |
+| `card.py` | What a result does of what was asked: proven, unproven or failed, and what was assumed. Only from stored facts. Both apps show it |
 | `runner.py`, `strategies.py` | moves each job forward; decides on the next session |
 | `attached.py` | images and files that come with a message: kept in the object store, put into each agent's container under `/work/attached`, outside the project |
 | `orchestrator.py`, `team.py` | who does what, and when; the agents of a project |

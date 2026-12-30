@@ -56,3 +56,6 @@ class Client:
 
     async def patch(self, job: str, digest: str) -> bytes:
         return (await self.call("GET", f"/jobs/{job}/patches/{digest}")).content
+
+    async def shot(self, job: str, digest: str) -> bytes:
+        return (await self.call("GET", f"/jobs/{job}/shots/{digest}")).content

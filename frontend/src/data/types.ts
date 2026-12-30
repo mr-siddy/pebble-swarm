@@ -23,7 +23,7 @@ export type JobOutcome =
   | 'no_candidate'
   | 'baseline_failed'
   | 'cancelled';
-export type TaskKind = 'baseline' | 'explore' | 'grade';
+export type TaskKind = 'baseline' | 'explore' | 'merge' | 'grade';
 export type AttemptState = 'pending' | 'running' | 'succeeded' | 'failed' | 'lost';
 
 /** A swarm is a job seen from the network. Coarse fields only, unless it is yours. */

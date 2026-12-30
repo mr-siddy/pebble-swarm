@@ -291,7 +291,7 @@ def test_the_terminal_app_has_one_swarm_for_its_folder(swarmd, fake_stack, tmp_p
     async def first(app, pilot, until, write) -> None:
         await until("the orchestrator decides")
         await write("Make a shop")
-        await until("Flint makes it.", "Made shop.py.", "in your folder now")
+        await until("Flint makes it.", "Made shop.py.", "In your folder · ")
         assert (folder / "shop.py").read_text() == "x = 1\n"
         await write("Add tax")
         await until("Running sleep 60")

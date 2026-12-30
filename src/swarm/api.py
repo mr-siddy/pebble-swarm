@@ -14,6 +14,7 @@ POST /local-models/connect begin to make one ready and connect it (202); GET say
 DELETE /sources/{name}     disconnect it (409 while an unfinished job uses it)
 GET  /jobs/{id}/detail     one job in full, for the web UI (swarm.detail)
 GET  /jobs/{id}/patches/{digest}  a patch the job produced, as text
+GET  /jobs/{id}/shots/{digest}    a picture of its result, taken by the grader (swarm.card)
 POST /experiments          plan and start an experiment (dry_run: only plan it)
 GET  /experiments          every experiment in brief
 GET  /experiments/{id}     one with its runs and report
@@ -76,7 +77,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import Base64Bytes, BaseModel, ConfigDict
 
-from swarm import attached, capacity, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, sources, store, strategies, webui
+from swarm import attached, capacity, card, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, sources, store, strategies, webui
 from swarm.agents import AGENT_IMAGE, AGENTS, AUTH_MODES
 from swarm.config import Settings, command, instance_id
 from swarm.money import format_micros, usd_to_micros
@@ -972,6 +973,16 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         jid = _job_uuid(job_id)
         text = _patch(conn_factory, jid, digest, objects).decode("utf-8", "replace")
         return PlainTextResponse(text, headers={"X-Content-Type-Options": "nosniff"})
+
+    @app.get("/jobs/{job_id}/shots/{digest}")
+    def job_shot(job_id: str, digest: str) -> Response:
+        """Only ever a picture: a page made by an agent was on the screen, so nothing in it may run here."""
+        jid = _job_uuid(job_id)
+        with conn_factory() as conn:
+            data = card.shot(conn, jid, digest, objects)
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"job {jid} has no picture {digest[:12]}")
+        return Response(data, media_type="image/png", headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox"})
 
     def patched(job_id: str, digest: str) -> tuple[Task, bytes]:
         """The job's task, and its project with the patch applied."""

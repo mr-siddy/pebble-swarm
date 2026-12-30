@@ -2,13 +2,16 @@
 which could move the cursor or change the terminal, never get through."""
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 
 from rich.console import Group
 from rich.markdown import Markdown
+from rich.padding import Padding
+from rich.table import Table
 from rich.text import Text
 
-from swarm.names import NAMES, ORCHESTRATOR
+from swarm.names import HELPERS, NAMES, ORCHESTRATOR
 from swarm.tui.theme import AMBER, DOT, GREEN, LINE, MUTED, RED, SAND, SPINNER, TEAL, UNDER, agent_colour
 
 STEPS = 4               # of a working agent, unless everything is shown
@@ -49,11 +52,19 @@ def when(iso: str | None) -> datetime | None:
 
 
 def agents(d: dict) -> list[dict]:
-    return [a for a in d.get("attempts", []) if a["kind"] == "explore"]
+    return [a for a in d.get("attempts", []) if a["kind"] in ("explore", "merge")]
 
 
 TALK = ("say", "handover")          # messages from one agent to another
 NO_WORK = ("route", "reply")        # turns that are not work of a round
+# turns that are no agent's (swarm.names.HELPERS): what they do, and what they did
+HELPS = {"proof": ("writes the proofs", "wrote the proofs"), "check": ("checks the result", "checked the result"),
+         "merge": ("puts the parts together", "")}
+
+
+def counted(team: list[dict]) -> list[dict]:
+    """The agents of the team that work, without the orchestrator."""
+    return [a for a in team if a["role"] != "route" and a["role"] not in HELPERS]
 
 
 def since(s: dict, details: dict[str, dict]) -> list[str]:
@@ -101,6 +112,8 @@ def tint(name: object) -> str:
     name, _, again = str(name or "").partition("-")
     if name == ORCHESTRATOR:
         return SAND
+    if name in HELPERS.values():
+        return MUTED
     return agent_colour((NAMES.index(name) if name in NAMES else 0) + len(NAMES) * (int(again) - 1 if again.isdecimal() else 0))
 
 
@@ -110,12 +123,13 @@ def whole(s: dict, details: dict[str, dict]) -> dict | None:
     now = details.get(s["job_id"])
     if now is None or "attempts" not in now:
         return None
-    who, team, evidence, said = {}, [], [], []
+    who, called, team, evidence, said = {}, {}, [], [], []
     rounds = {r["job_id"]: d for r in s["rounds"] if (d := details.get(r["job_id"])) and "attempts" in d}
     known = list(rounds.values())
     for job, d in rounds.items():
         for a in agents(d):
             who[a["id"]] = a.get("agent_id") or a["id"]
+        called |= {who[i]: name for i, name in names(d).items()}        # also those that are not in the team any more
         evidence += d.get("evidence", [])
         said += [m | {"id": f"{job}/{m['id']}", "from": who.get(m["from"], m["from"]), "to": who.get(m["to"], m["to"]),
                       "of": list(dict.fromkeys(who.get(i, i) for i in m["of"]))} for m in d.get("messages", [])]
@@ -126,7 +140,7 @@ def whole(s: dict, details: dict[str, dict]) -> dict | None:
             turn = mine[-1] | {"answers": turn["state"] == "running"} if mine else turn
         if turn:
             team.append(turn | {"id": b["id"], "job": b["job_id"], "turns": b.get("turns", 1)})
-    return now | {"attempts": team, "evidence": evidence, "messages": said, "sources": [x for d in reversed(known) for x in d.get("sources", [])]}
+    return now | {"called": called, "attempts": team, "evidence": evidence, "messages": said, "sources": [x for d in reversed(known) for x in d.get("sources", [])]}
 
 
 def title(name: object, limit: int = 60) -> str:
@@ -146,7 +160,7 @@ def standing(j: dict) -> tuple[str, str, str]:
         return "●", GREEN, "stopping" if j.get("cancel_requested") else "working"
     if j.get("reason") == "answered":
         return "✓", TEAL, "answered"
-    return {"accepted": ("✓", TEAL, "done"), "inconclusive": ("!", AMBER, "done, some tests fail"),
+    return {"accepted": ("✓", TEAL, "done"), "inconclusive": ("!", AMBER, "done, some tests fail"), "rejected": ("✗", RED, "failed its checks"),
             "cancelled": ("■", MUTED, "stopped")}.get(j.get("outcome") or "", ("✗", RED, "no result"))
 
 
@@ -180,9 +194,9 @@ def built_on(d: dict, a: dict) -> dict | None:
 
 
 def checks(d: dict, a: dict) -> dict | None:
-    """The agent whose passing result this one looks over: only then does one start from a patch that passes."""
+    """The agent whose result this one looks over: a checker's, or a passing one, for only then does one start from it."""
     passed = {e["digest"] for e in d.get("evidence", []) if e["stage"] == "screen" and e["verdict"] == "pass"}
-    return built_on(d, a) if a.get("parent_digest") in passed else None
+    return built_on(d, a) if a["role"] == "check" or a.get("parent_digest") in passed else None
 
 
 def cut_short(d: dict, a: dict) -> tuple[str, str]:
@@ -203,9 +217,11 @@ def verdict(d: dict, a: dict) -> tuple[str, str]:
     if a["role"] == "reply" and a["state"] == "succeeded":
         return "has answered", MUTED
     if a["state"] == "running":
-        return "working", GREEN
+        return HELPS.get(a["role"], ("working",))[0], GREEN
     if a["state"] == "lost":
         return cut_short(d, a)
+    if a["role"] in ("proof", "check"):
+        return HELPS[a["role"]][1], MUTED
     if not a["patch_digest"]:
         return "finished, no changes", MUTED
     said = [e["verdict"] for e in d.get("evidence", []) if e["stage"] == "screen" and e["digest"] == a["patch_digest"]]
@@ -280,7 +296,7 @@ def reason(d: dict, a: dict) -> str:
 
 def names(d: dict) -> dict[str, tuple[str, str]]:
     """Each agent's name and colour."""
-    return {a["id"]: (clean(a.get("name") or "Agent", 40), tint(a.get("name"))) for a in agents(d)}
+    return d.get("called", {}) | {a["id"]: (clean(a.get("name") or "Agent", 40), tint(a.get("name"))) for a in agents(d)}
 
 
 def given(d: dict, a: dict) -> Text | None:
@@ -309,7 +325,14 @@ def orchestrator(d: dict) -> str:
         return "decides who does what"
     if waiting:
         return f"checking {clean(waiting[0].get('name'), 40)}'s changes"
-    running = [a for a in running if a["role"] != "reply"] or running
+    working = [a for a in running if a["role"] not in ("reply", "proof")]
+    if any(a["role"] == "merge" for a in working):
+        return "putting the parts together"
+    if working and all(a["role"] == "check" for a in working):
+        return "checking the result"
+    if running and all(a["role"] == "proof" for a in running):
+        return "waits for the proofs"
+    running = [a for a in working if a["role"] != "check"] or [a for a in running if a["role"] == "reply"]
     if running:
         return f"waits for {clean(running[0].get('name'), 40)}" if len(running) == 1 else f"waits for {len(running)} agents"
     return "deciding what is next" if team else "getting ready"
@@ -346,10 +369,29 @@ def lasted(d: dict, a: dict) -> str:
     return took((end - start).total_seconds()) if start and end else ""
 
 
+def card(d: dict) -> dict | None:
+    """What the result does of what was asked (swarm.card); None if there is none."""
+    if d.get("state") != "closed" or d.get("reason") == "answered":
+        return None
+    if "card" not in d and d.get("outcome") in KEPT and d.get("frozen_digest"):     # from a service that is older than this app
+        return {"tag": "unproven" if d.get("reason") in ("pass", "inconclusive") else "ungraded", "changed": {"files": 0, "paths": []},
+                "requirements": [], "assumed": [], "risks": [], "checks": [], "shots": [], "left_out": 0}
+    return d.get("card")
+
+
+def goes_in(d: dict) -> bool:
+    """Whether the result goes into the folder by itself."""
+    return (card(d) or {}).get("tag") in ("proven", "unproven")
+
+
+def in_base(d: dict) -> bool:
+    """Whether later rounds start from this result, also if it is not in the folder (swarm.chats._keep_last)."""
+    return d.get("outcome") in KEPT and (card(d) or {"tag": "failed"})["tag"] != "failed"
+
+
 def result_digest(d: dict) -> str | None:
-    """The patch the user can take: the final one, if it was kept."""
-    kept = d.get("state") == "closed" and d.get("outcome") in KEPT and d.get("reason") != "answered"
-    return d.get("frozen_digest") if kept else None
+    """The patch the person can take: the final one, also if it failed."""
+    return d.get("frozen_digest") if card(d) else None
 
 
 def _under(text: Text) -> Text:
@@ -373,9 +415,10 @@ def _agent(d: dict, a: dict, programs: dict[str, str], now: datetime, tick: int,
     working, lost, route = a["state"] == "running", a["state"] == "lost", a["role"] == "route"
     colour, steps = tint(a.get("name")), a.get("steps") or []
     start, end = when(a["started_at"]), when(a["ended_at"])
+    by, helper = checks(d, a), a["role"] in HELPERS
     what = [programs.get(a["source"] or "", ""), clean(a["source"], 60), "planning" if a["role"] == "plan" else "decides who does what" if route and working else "",
             "answers another agent" if a["role"] == "reply" and working else "answered another agent" if a["role"] == "reply" else "",
-            f"checks {clean(by.get('name'), 40)}'s result" if (by := checks(d, a)) else ""]
+            f"{'checked' if helper and not working else 'checks'} {clean(by.get('name'), 40)}'s result" if by else HELPS[a["role"]][not working] if helper else ""]
     if start:
         what.append(took(((end or now) - start).total_seconds()))
     head = Text.assemble((SPINNER[tick % len(SPINNER)] if working else DOT, colour), " ",
@@ -390,7 +433,7 @@ def _agent(d: dict, a: dict, programs: dict[str, str], now: datetime, tick: int,
         if len(steps) > len(shown):
             out.append(_under(Text(f"{(n := len(steps) - len(shown))} earlier step{'s' * (n != 1)} (ctrl+o shows all)", MUTED)))
         out += [_under(step(s)) for s in shown]
-        if working and not steps:
+        if working and not steps and a["role"] != "merge":
             out.append(_under(Text("Starting", MUTED)))
     elif route:             # what it told the person; if that is the whole answer, it comes in full below
         if d.get("reason") != "answered" and (said := " ".join(clean(a.get("summary"), 600).split())):
@@ -398,7 +441,7 @@ def _agent(d: dict, a: dict, programs: dict[str, str], now: datetime, tick: int,
     elif a["role"] == "reply":
         if said := " ".join(clean(a.get("summary"), 600).split()):
             out.append(_under(Text(said)))
-    else:
+    elif not helper:        # what those found is on the card
         edited = len({s["text"] for s in steps if s["kind"] == "edit"})
         tests = [s for s in steps if s["kind"] == "test"]
         parts = [f"{len(steps)} step{'s' * (len(steps) != 1)}"] + ([f"edited {edited} file{'s' * (edited != 1)}"] if edited else [])
@@ -426,8 +469,11 @@ def answer(d: dict) -> str:
     """The words of the agent whose result counts, else of the last one that finished, else of the orchestrator."""
     ended = [a for a in agents(d) if a["state"] == "succeeded"]
     done = [a for a in ended if a["role"] == "work"] or [a for a in ended if a["role"] == "route" and d.get("reason") == "answered"]
-    best = [a for a in done if a["patch_digest"] and a["patch_digest"] == d.get("frozen_digest")] or done
-    return clean(best[-1]["summary"]) if best else ""
+    best = [a for a in done if a["patch_digest"] and a["patch_digest"] == d.get("frozen_digest")]
+    if not best and any(a["role"] == "merge" and a["patch_digest"] == d.get("frozen_digest") for a in ended):      # code put it together: each has its say
+        last = {a.get("name"): clean(a["summary"]).strip() for a in done if a["patch_digest"]}
+        return "\n\n".join(f"**{clean(name, 40)}:** {said}" for name, said in last.items() if said)
+    return clean((best or done)[-1]["summary"]) if done else ""
 
 
 def fate(state: str, to: str, facts: dict) -> Text:
@@ -441,8 +487,9 @@ def fate(state: str, to: str, facts: dict) -> Text:
 
 def swarm(d: dict, *, tick: int = 0, everything: bool = False,
           files: list[tuple[str, int, int]] | None = None, applied: bool = False, problem: str = "",
-          facts: dict | None = None) -> Group:
-    """What came of one message, from the orchestrator to the result. `facts`: what the swarm noticed before it began."""
+          facts: dict | None = None, folder: bool = True, newest: bool = True) -> Group:
+    """What came of one message, from the orchestrator to the result. `facts`: what the swarm noticed before it began.
+    `folder`: the conversation has one. `newest`: its result is the last one, which /diff and /apply are about."""
     now, closed = when(d.get("now")) or datetime.now().astimezone(), d.get("state") == "closed"
     programs = {s["name"]: PROGRAMS.get(s["agent"], s["agent"]) for s in d.get("sources", [])}
     team, out = agents(d), []
@@ -468,26 +515,15 @@ def swarm(d: dict, *, tick: int = 0, everything: bool = False,
 
     start = when(d.get("created_at"))
     ends = [t for a in d.get("attempts", []) if (t := when(a["ended_at"]))]
-    n = len({a.get("name") for a in team if a["role"] not in NO_WORK})
+    n = len({a.get("name") for a in counted(team) if a["role"] != "reply"})
     facts = [f"{n} agent{'s' * (n != 1)}" if n else "", took((max(ends) - start).total_seconds()) if ends and start else "", _cost(d)]
     tail = (" · ".join(x for x in facts if x), MUTED)
     if said := answer(d):
         out += [Text(""), Markdown(said, hyperlinks=False), Text("")]
     if d.get("reason") == "answered":
         out.append(Text.assemble((DOT, GREEN), " Answered, no files changed  ", tail))
-    elif d.get("outcome") in KEPT:
-        ok = d["outcome"] == "accepted"
-        tested = any(e["stage"] == "screen" and e["digest"] == d.get("frozen_digest") and (e["stages"].get("visible") or {}).get("tested") for e in d.get("evidence", []))
-        words = ("Done, tests pass" if tested else "Done, but there were no tests to run") if ok else "Done, but some tests fail"
-        out.append(Text.assemble((DOT, GREEN if ok and tested else AMBER), f" {words}  ", tail))
-        for name, plus, minus in files or []:
-            out.append(_under(Text.assemble(clean(name, 300), (f"  +{plus}", GREEN), (f" −{minus}", RED))))
-        if files:
-            if problem:
-                out.append(Text(f"  Not in your folder: {problem}", RED))
-            out.append(Text("  These files are in your folder now · /undo takes them back" if applied else
-                            "  These files are not in your folder yet · /apply puts them there · /diff shows them",
-                            GREEN if applied else AMBER))
+    elif found := card(d):
+        out += _card(d, found, tail, files or [], applied, problem, everything, folder, newest)
     elif d.get("reason") == "model_refused":
         a = next((a for a in team if "model_refused" in (a.get("lost_reason"), a.get("ended_by"))), {})
         out.append(Text.assemble((DOT, RED), f" The login {clean(a.get('source'), 60)} may not use {clean((a.get('told') or {}).get('model') or 'this model', 100)}. "
@@ -498,3 +534,114 @@ def swarm(d: dict, *, tick: int = 0, everything: bool = False,
         out.append(Text.assemble((DOT, MUTED if d.get("outcome") == "cancelled" else RED), f" {words}",
                                  f" ({reason})" if reason and d.get("outcome") != "cancelled" else "", "  ", tail))
     return Group(*out)
+
+
+# ---------------------------------------------------------------- the decision card
+
+TAGS = {"proven": ("Proven", GREEN), "unproven": ("Unproven", AMBER), "failed": ("Failed", RED), "ungraded": ("Not checked to the end", AMBER)}
+ITEM = 160              # characters of one thing on the card
+NAMED = 3               # files that are named; more are counted
+
+
+def _item(text: object) -> str:
+    said = " ".join(clean(text, ITEM + 1).split())
+    return said if len(said) <= ITEM else said[:ITEM].rstrip() + "…"
+
+
+def _wanted(r: dict, shots: set[int], many: bool) -> Text:
+    """One thing that was asked for, and what is known of it."""
+    out = Text.assemble((f"{r['n']}  ", MUTED) if many else "", _item(r["words"]))
+    why = "see the screenshot: /shots" if r["n"] in shots and r["state"] == "unproven" else _item(r["why"])
+    if r["state"] == "failed" and not why and r["expect"]:
+        why = f"expected: {_item(r['expect'])}"
+    if r["state"] == "proven" and r["proof"] == "keeps":
+        why = "still as before"
+    return out.append(f" ({why})", MUTED if r["state"] != "failed" else RED) if why else out
+
+
+def _places(paths: list[str]) -> str:
+    """The folders where most of the changes are, two levels deep."""
+    found = [p for p, _ in Counter("/".join(p.split("/")[:-1][:2]) for p in paths).most_common()]
+    named = [clean(p, 60) or "the top folder" for p in found[:2]]
+    rest = len(found) - len(named)
+    return " and ".join(named) if not rest else f"{', '.join(named)} and {rest} more"
+
+
+def _changed(c: dict, files: list[tuple[str, int, int]], everything: bool) -> Text:
+    def lines(plus: int, minus: int) -> tuple:
+        return (f" +{plus}", GREEN), (f" −{minus}", RED)
+    out, paths = Text(), [f[0] for f in files] or c["changed"]["paths"]
+    n = len(files) or c["changed"]["files"]
+    if files and (everything or n <= NAMED):
+        for i, (name, plus, minus) in enumerate(files):
+            out.append(("\n" if everything else ", ") if i else "").append_text(Text.assemble(clean(name, 300), *lines(plus, minus)))
+    elif n:
+        out.append(f"{n} file{'s' * (n != 1)}" + (f" in {_places(paths)}" if paths else ""))
+        if files:
+            out.append_text(Text.assemble(*lines(sum(f[1] for f in files), sum(f[2] for f in files))))
+    if left := c["left_out"]:
+        out.append(f"{' · ' if n else ''}{left:,} ignored file{'s' * (left != 1)} left out", MUTED)
+    return out
+
+
+def _headline(d: dict, c: dict) -> tuple[str, str]:
+    """The tag; of a round of before there were requirements, what is known of its tests."""
+    (words, colour), asked = TAGS[c["tag"]], c["requirements"]
+    n = sum(r["state"] == c["tag"] for r in asked)
+    if c["tag"] == "unproven" and asked and not n:
+        return "Proven, but some tests still fail", AMBER
+    if c["tag"] != "proven" and 0 < n and len(asked) > 1:
+        return f"{n} of {len(asked)} {c['tag']}", colour
+    if d.get("outcome") == "cancelled":
+        return "Stopped", MUTED
+    if asked or c["tag"] in ("failed", "ungraded"):
+        reason = clean(d.get("reason"), 200).replace("_", " ")
+        return words + (f" ({reason})" if c["tag"] == "ungraded" and reason else ""), colour
+    if d.get("outcome") != "accepted":
+        return "Done, but some tests fail", AMBER
+    tested = any(e["stage"] == "screen" and e["digest"] == d.get("frozen_digest") and (e["stages"].get("visible") or {}).get("tested") for e in d.get("evidence", []))
+    return ("Done, tests pass", GREEN) if tested else ("Done, but there were no tests to run", AMBER)
+
+
+def _where(c: dict, applied: bool, problem: str, folder: bool, newest: bool) -> Text:
+    """Whether the result is in the person's folder, why not, and what they can do."""
+    n, look = sum(r["state"] == "unproven" for r in c["requirements"]), " · /diff shows the changes" if newest else ""
+    if applied:
+        but = ", although it failed" if c["tag"] == "failed" else f", {n} thing{'s' * (n != 1)} unproven" if n else ", some tests still fail" if c["tag"] == "unproven" and c["requirements"] else ""
+        return Text.assemble(("In your folder", f"bold {GREEN}"), (f"{but}", AMBER), (f"{look} · /undo takes it out", MUTED))
+    if not folder:
+        return Text.assemble("This conversation has no folder", (f"{look} · /web lets you download the project", MUTED))
+    why = {"failed": ", because it failed", "ungraded": ", because it was not checked to the end"}.get(c["tag"], " yet")
+    take = {"failed": "puts it in anyway", "ungraded": "puts it in anyway"}.get(c["tag"], "puts it there")
+    return Text.assemble(("Not in your folder", f"bold {RED if problem or c['tag'] == 'failed' else AMBER}"), f": {problem}" if problem else why,
+                         (f"{look} · /apply {take}" if newest else "", MUTED))
+
+
+def _card(d: dict, c: dict, tail: tuple, files: list[tuple[str, int, int]], applied: bool, problem: str, everything: bool, folder: bool, newest: bool) -> list:
+    asked, shots, (words, colour) = c["requirements"], {x["n"] for x in c["shots"]}, _headline(d, c)
+    rows = Table.grid(padding=(0, 2, 0, 0))
+    rows.add_column(width=10, no_wrap=True)
+    rows.add_column(ratio=1)
+
+    def row(name: str, *lines: Text, colour: str = MUTED) -> None:
+        if lines and any(lines):
+            rows.add_row(Text(f"  {name}", colour), Text("\n").join(lines))
+    row("Changed", _changed(c, files, everything))
+    if asked:
+        by = {state: [_wanted(r, shots, len(asked) > 1) for r in asked if r["state"] == state] for state in ("failed", "proven", "unproven")}
+        assumed = [Text(_item(x)) for x in c["assumed"]]
+        row("Failed", *by["failed"], colour=RED)
+        row("Proven", *by["proven"], colour=GREEN)
+        nothing = Text("nothing", MUTED)
+        if by["unproven"] or assumed:
+            row("Unproven", *(by["unproven"] or [nothing]), colour=AMBER if by["unproven"] else MUTED)
+            row("Assumed", *(assumed or [nothing]))
+        else:
+            row("Unproven", Text("nothing · Assumed: nothing", MUTED))
+    row("Risk", *(Text.assemble(_item(x), (" (the checker says so, it is not shown)", MUTED)) for x in c["risks"]), colour=AMBER if c["risks"] else MUTED)
+    if c["checks"] and (asked or any(x["ok"] is False for x in c["checks"])):
+        said = [Text(f"{clean(x['name'], 80)}: {_item(x['text'])}", {True: "", False: RED, None: MUTED}[x["ok"]]) for x in c["checks"]]
+        row("Checks", Text(" · ", MUTED).join(said))
+    head = Table.grid(padding=(0, 1, 0, 0))
+    head.add_row(Text(DOT, colour), Text.assemble((words, f"bold {colour}"), "  ", tail))
+    return [head, rows, Padding(_where(c, applied, problem, folder, newest), (0, 0, 0, 2))]

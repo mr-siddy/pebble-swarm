@@ -1,6 +1,6 @@
-import type { Attempt, Evidence, JobBrief, JobDetail, JobSource } from './api';
+import type { Attempt, Card, Evidence, JobBrief, JobDetail, JobSource } from './api';
 import { usdFine as usd } from '../lib/format';
-import { kindsWith, type Agent, type AgentStatus, type Artifact, type ArtifactNode, type ArtifactStatus, type Lane, type Machine, type Message, type Slot, type Spot, type SwarmModel, type Turn } from './model';
+import { HELPERS, kindsWith, team, type Agent, type AgentStatus, type Artifact, type ArtifactNode, type ArtifactStatus, type Lane, type Machine, type Message, type Slot, type Spot, type SwarmModel, type Turn } from './model';
 
 /*
  * A real job, read from swarmd, as a SwarmModel. Pure: the same detail always gives the same
@@ -92,9 +92,23 @@ export const OUTCOME: Record<string, { text: string; tone: string; what: string 
   cancelled: { text: 'Cancelled', tone: 'muted', what: 'You cancelled this swarm.' },
 };
 
+const AS_ASKED = 'A test shows that it does what you asked';
+/** What the card says in a few words. Never more than its rows do. */
+export function cardOutcome(c: Card): { text: string; tone: string; what: string } {
+  const all = c.requirements.length;
+  const n = (state: string) => c.requirements.filter((r) => r.state === state).length;
+  const of = (state: string) => (all > 1 ? `${n(state)} of ${all} ${state}` : state === 'failed' ? 'Failed' : 'Unproven');
+  if (c.tag === 'failed') return n('failed') ? { text: of('failed'), tone: 'bad', what: 'It does not do everything that was asked.' } : { text: 'Failed', tone: 'bad', what: 'It did not pass its checks.' };
+  if (c.tag === 'ungraded') return { text: 'Not checked to the end', tone: 'warn', what: 'The last check did not finish, so nothing is certain.' };
+  if (n('unproven')) return { text: of('unproven'), tone: 'warn', what: 'It passes its checks, but not all you asked for is proven. Try what is unproven yourself.' };
+  if (c.tag === 'unproven') return { text: 'Proven, but some tests still fail', tone: 'warn', what: `${AS_ASKED}. Tests that already failed still fail.` };
+  return { text: 'Proven', tone: 'ok', what: `${AS_ASKED}${all > 1 ? ', each part of it' : ''}.` };
+}
+
 /** A typed task has no hidden tests, so its outcome must not sound as if it had passed any. */
 function openOutcome(d: JobDetail, screen: Evidence | undefined) {
   const v = screen?.stages.visible;
+  if (d.card?.requirements.length && d.outcome !== 'cancelled') return cardOutcome(d.card);
   if (d.reason === 'answered') return { text: 'Answered', tone: 'ok', what: REASON.answered };
   if (d.outcome === 'accepted') {
     if (!v?.tested) return { text: 'Done, untested', tone: 'warn', what: v?.reason ? 'The project’s tests cannot run here, so only the syntax of changed Python files was checked. Try it before you rely on it.' : 'The project has no tests, so only the syntax of changed Python files was checked. Try it before you rely on it.' };
@@ -152,6 +166,14 @@ interface Check {
 /** The label of a patch nothing could test. */
 export const UNTESTED = 'Not tested';
 
+const LACKS = 'Does not do everything that was asked';
+/** The project's own commands that fail with this patch and did not before, and an app that does not start. */
+function failing(e: Evidence): string | undefined {
+  const bad = (e.stages.checks?.list ?? []).filter((c) => !c.ok && c.before !== false && !c.changed_by_patch).map((c) => c.name);
+  if (e.stages.app?.started === false) bad.push('starting the app');
+  return bad.length ? `${bad.join(' and ')} ${bad.length > 1 ? 'fail' : 'fails'}` : undefined;
+}
+
 /** What a screen verdict means for the patch. */
 export function readCheck(e: Evidence | undefined, open: boolean): Check {
   if (!e) return open ? { status: 'run', label: 'Testing', tests: 'not tested yet' } : { status: 'flat', label: 'Not tested', tests: 'not tested' };
@@ -160,7 +182,7 @@ export function readCheck(e: Evidence | undefined, open: boolean): Check {
   const ran = v?.executed ?? 0;
   const tests = v?.executed === undefined ? (v ? 'no test report' : 'not run') : `${ran - (v.failures ?? 0) - (v.errors ?? 0)}/${ran}`;
   const ratio = p?.median_ratio;
-  const why = [v?.reason, e.stages.build?.reason, p?.reason, e.stages.gate?.reason, e.stages.apply?.reason].find((x) => x) as string | undefined;
+  const why = [failing(e), v?.reason, e.stages.build?.reason, p?.reason, e.stages.gate?.reason, e.stages.apply?.reason].find((x) => x) as string | undefined;
   const out = { ratio, tests, why };
   if (v && v.tested !== undefined) {
     // a typed task: say whether anything was really tested
@@ -172,6 +194,7 @@ export function readCheck(e: Evidence | undefined, open: boolean): Check {
     case 'pass': return { status: 'ok', label: 'Passes', ...out };
     case 'inconclusive': return { status: 'flat', label: 'Too close to call', ...out };
     case 'rejected:perf': return ratio === undefined ? { status: 'bad', label: 'Benchmark failed', ...out } : { status: 'flat', label: 'Below target', ...out };
+    case 'rejected:proof': return { status: 'bad', label: LACKS, ...out };
     case 'rejected:correctness': return { status: 'bad', label: 'Fails tests', ...out };
     case 'rejected:build': return { status: 'bad', label: 'Does not build', ...out };
     case 'rejected:gate': return { status: 'bad', label: 'Breaks the rules', ...out };
@@ -186,7 +209,7 @@ export function liveSwarm(d: JobDetail): SwarmModel {
   const sec = (iso: string) => Math.max(0, (Date.parse(iso) - t0) / 1000);
   const open = d.state !== 'closed';
   const closedAt = d.events.find((e) => e.topic === 'job.closed')?.at;
-  const explores = d.attempts.filter((a) => a.kind === 'explore');
+  const explores = d.attempts.filter((a) => a.kind === 'explore' || a.kind === 'merge');
   // an agent may have more than one turn in a round
   const turnsBy = new Map<string, number>();
   const agentId = new Map(explores.map((a) => {
@@ -243,12 +266,13 @@ export function liveSwarm(d: JobDetail): SwarmModel {
     if (a.shadow_micros > 0) facts.push(['At list prices', `${usd(a.shadow_micros)}, not charged`]);
     return {
       id, lane, status, spot, startSec: start, endSec: end,
-      role: a.role === 'route' ? 'Gives out the work' : a.role === 'plan' ? 'Planner' : a.role === 'reply' ? 'Answers another agent' : a.parent_digest ? 'Improver' : 'Implementer',
-      shape: a.role !== 'work' ? 'triangle' : a.parent_digest ? 'diamond' : 'square',
+      role: HELPERS[a.role]?.role ?? (a.role === 'route' ? 'Gives out the work' : a.role === 'plan' ? 'Planner' : a.role === 'reply' ? 'Answers another agent' : a.parent_digest ? 'Improver' : 'Implementer'),
+      helper: a.role in HELPERS ? a.role : undefined,
+      shape: a.role === 'merge' ? 'diamond' : a.role !== 'work' ? 'triangle' : a.parent_digest ? 'diamond' : 'square',
       dashed: src?.kind === 'endpoint',
       machine: src?.name ?? null,
       runsOn: src && [[RUNS_ON[src.kind], src.name], ['Program', CLI[src.agent] ?? src.agent], ['Model', src.model]],
-      cells: { [a.role !== 'work' ? 'plan' : 'explore']: status, ...(a.patch_digest ? { test: screened || d.state !== 'open' ? 'done' : 'active' } : {}) },
+      cells: { [a.role === 'proof' || a.role === 'check' ? 'test' : a.role === 'merge' || a.role === 'work' ? 'explore' : 'plan']: status, ...(a.patch_digest ? { test: screened || d.state !== 'open' ? 'done' : 'active' } : {}) },
       turns: turnsOf(a, src, sec, start, end, pid, why, status === 'fenced'),
       acts: a.steps.map((s) => ({ id: s.id, kind: s.kind, text: s.text, detail: s.detail, ok: s.ok, at: sec(s.started_at), endAt: s.ended_at ? sec(s.ended_at) : undefined })),
       costMicros: a.charged_micros,
@@ -330,10 +354,11 @@ export function liveSwarm(d: JobDetail): SwarmModel {
         : { name: 'Final grader', what: 'Grades one frozen patch against hidden tests that no agent has seen.', why: 'It runs in its own container, and its decision is what the signed receipt records.' },
     },
     kinds: kindsWith(),
+    card: d.card ?? undefined,
     finalPassed: final ? final.verdict === 'pass' : undefined,
     finalist: frozen ? { id: FINAL, tag: finalTag.toLowerCase() } : null,
     pipeline: {
-      lanes: `${explores.length} ${explores.length === 1 ? 'agent' : 'agents'} so far`, grade: typed ? 'checked twice' : 'hidden tests', gradeLane: frozen ? frozen.lane : null, gradeNote: finalTag,
+      lanes: `${team(agents).length} ${team(agents).length === 1 ? 'agent' : 'agents'} so far`, grade: typed ? 'checked twice' : 'hidden tests', gradeLane: frozen ? frozen.lane : null, gradeNote: finalTag,
       deliver: d.state === 'closed' && frozen ? 'Receipt signed' : '', time: '', risk: false,
     },
     text: {
@@ -383,7 +408,7 @@ function turnsOf(a: Attempt, src: JobSource | undefined, sec: (iso: string) => n
   const out: Turn[] = [];
   let at = start;
   const work = (until: number) => {
-    if (until - at >= 1) out.push({ k: 'work', at, sec: Math.round(until - at), label: 'Reading, editing and running commands in its container' });
+    if (until - at >= 1) out.push({ k: 'work', at, sec: Math.round(until - at), label: a.role === 'merge' ? 'Joining the parts with git' : 'Reading, editing and running commands in its container' });
   };
   for (const c of a.calls) {
     const s = sec(c.started_at);
@@ -457,7 +482,7 @@ function messagesOf(d: JobDetail, sec: (iso: string) => number, agentId: Map<str
       const from = a.parent_digest ? `from ${patchId.get(a.parent_digest) ?? 'an earlier patch'}` : d.kind === 'open' ? 'from the project as it is' : 'from the original code';
       const lead = a.told?.task ? d.attempts.filter((x) => x.role === 'route' && x.started_at < a.started_at).at(-1) : undefined;
       const task = a.told?.task || (d.strategy === 'orchestrated' && a.told?.brief);
-      say(e.at, (lead && agentId.get(lead.id)) || 'ctl', id, 'order', a.role === 'route' ? 'Decide who does what' : task ? first(task, 160) : a.role === 'plan' ? `Write a plan. ${usd(a.held_micros + a.charged_micros || Number(e.payload.hold_micros) || 0)} reserved` : `Work on the task ${from}. ${usd(Number(e.payload.hold_micros) || 0)} reserved`);
+      say(e.at, (lead && agentId.get(lead.id)) || 'ctl', id, 'order', HELPERS[a.role]?.task ?? (a.role === 'route' ? 'Decide who does what' : task ? first(task, 160) : a.role === 'plan' ? `Write a plan. ${usd(a.held_micros + a.charged_micros || Number(e.payload.hold_micros) || 0)} reserved` : `Work on the task ${from}. ${usd(Number(e.payload.hold_micros) || 0)} reserved`));
       if (finished > 0 && a.role !== 'plan' && !['independent_branches', 'orchestrated'].includes(d.strategy)) say(e.at, 'board', id, 'notify', 'Notes and results from earlier agents');
     } else if (e.topic === 'attempt.succeeded' && a && id) {
       finished++;
@@ -465,13 +490,13 @@ function messagesOf(d: JobDetail, sec: (iso: string) => number, agentId: Map<str
       if (p) {
         say(e.at, id, 'board', 'evidence', `Patch ${p}`);
         say(e.at, 'ctl', 'sandbox', 'test', `Check ${p} on a clean copy`);
-      } else say(e.at, id, 'board', 'evidence', a.role === 'route' ? 'Decided who does what' : a.role === 'plan' ? 'Its plan' : a.role === 'reply' ? 'Its answer' : 'Notes, but no patch');
+      } else say(e.at, id, 'board', 'evidence', HELPERS[a.role]?.done ?? (a.role === 'route' ? 'Decided who does what' : a.role === 'plan' ? 'Its plan' : a.role === 'reply' ? 'Its answer' : 'Notes, but no patch'));
     } else if (e.topic === 'attempt.lost' && a && id) say(e.at, 'ctl', id, 'fence', endedText(a.lost_reason));
     else if (e.topic === 'job.state' && e.payload.to === 'grading') say(e.at, 'ctl', 'grader', 'merge', `${d.kind === 'open' ? 'Check' : 'Grade'} ${patchId.get(d.frozen_digest ?? '') ?? 'the finalist'} ${d.kind === 'open' ? 'once more, from scratch' : 'against the hidden tests'}`);
     else if (e.topic === 'job.closed') say(e.at, 'ctl', 'board', 'order', `Swarm closed: ${(outcome ?? 'done').toLowerCase()}`);
   }
   for (const [digest, e] of screens) say(e.at, 'sandbox', 'board', 'evidence', `${patchId.get(digest) ?? 'Patch'}: ${shown(e)}`);
-  if (final) say(final.at, 'grader', 'board', 'merge', final.verdict === 'pass' ? (d.kind === 'open' ? (readCheck(screens.get(final.digest), false).label === UNTESTED ? 'Checked again, still without tests' : 'The chosen result passes again') : 'The finalist passes the hidden tests') : 'The finalist does not pass the final grade');
+  if (final) say(final.at, 'grader', 'board', 'merge', final.verdict === 'pass' ? (d.kind === 'open' ? (readCheck(screens.get(final.digest), false).label === UNTESTED ? 'Checked again, still without tests' : 'The chosen result passes again') : 'The finalist passes the hidden tests') : final.verdict === 'rejected:proof' ? 'The chosen result does not do everything that was asked' : 'The finalist does not pass the final grade');
   if (!out.length) say(d.created_at, 'ctl', 'board', 'order', `Swarm started with a cap of ${usd(d.cap)}`);
   return out.map((m, i) => ({ m, i })).sort((x, y) => x.m.at - y.m.at || x.i - y.i).map((x) => x.m);
 }

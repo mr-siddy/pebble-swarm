@@ -42,6 +42,7 @@ from swarm.tasks import HIDDEN_PLACEHOLDER, Task
 GRADER_VERSION = "2"
 COMMAND_TIMEOUT_S = 600
 BASE, CAND = "/work/base", "/work/cand"
+AGENTS_REPO = "/work/repo"             # session.REPO: commands of agents can have it in them
 LOG_TAIL = 2000
 MODES = ("screen", "final")
 MAX_COMPILED = 500
@@ -324,6 +325,17 @@ class Grader:
             **_exec_detail(runs[-1])}
         g.stages.append(Stage("hidden", reason is None, {"passed": reason is None}))
         return None if reason is None else "rejected:correctness"
+
+    # --- an agent's own command -----------------------------------------------------------------
+
+    def run_again(self, task: Task, patch: bytes, command: str, timeout_s: int) -> ExecResult:
+        """Run what an agent says shows something (swarm.findings), on its result and where the agent had it. This judges nothing."""
+        tree = build_candidate(repo_path(task), task.base_commit, patch, task.allowed_paths, task.protected)
+        if not tree.ok:
+            raise ValueError(f"the patch cannot be used: {tree.reason}")
+        with self._box(task, "note") as h:
+            self.sandbox.put_tree(h, AGENTS_REPO, tree.archive, uid=RUNNER_UID)
+            return self.sandbox.exec(h, command, timeout_s, AGENTS_REPO, uid=RUNNER_UID)
 
     # --- performance ----------------------------------------------------------------------------
 

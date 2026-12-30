@@ -7,6 +7,7 @@ import functools
 import os
 import re
 import signal
+import tempfile
 import time
 import webbrowser
 from dataclasses import dataclass, field
@@ -55,6 +56,7 @@ COMMANDS = {"login": "sign in with another Claude or Codex account",
             "use": "choose which of them work: /use claude work, or /use all",
             "mode": "how the agents work together (shift+tab)",
             "diff": "show what the swarm changed",
+            "shots": "open the screenshots of the latest result",
             "apply": "put results in your folder; /apply ask waits for this each time, /apply auto does not",
             "undo": "take the last result out of your folder again",
             "model": "choose the model and effort of the orchestrator and of the agents",
@@ -202,7 +204,7 @@ class SwarmApp(App[None]):
                               (feed.clean(who, 200), MUTED), "\n", (feed.clean(where, 300), MUTED), "\n\n",
                               ("Starts with an empty project. Open it inside a folder to work on that." if self.whole_disk else
                                "Agents work on a copy. Your files change only when you type /apply." if self.kept.ask else
-                               "Agents work on a copy. Results that pass go into this folder; /undo takes them back.", MUTED))
+                               "Agents work on a copy. Results go into this folder unless they fail their checks; /undo takes them out.", MUTED))
         grid = Table.grid(padding=(0, 2))
         grid.add_column(no_wrap=True, width=logo.WIDTH)
         grid.add_column(vertical="middle")
@@ -562,7 +564,7 @@ class SwarmApp(App[None]):
         """The earlier results that this one builds on and that are not in the folder, the oldest first."""
         out: list[Turn] = []
         while turn.facts.get("ahead", True):
-            before = next((t for t in reversed(self.turns[:self.turns.index(turn)]) if t.patch), None)
+            before = next((t for t in reversed(self.turns[:self.turns.index(turn)]) if t.patch and feed.in_base(t.detail)), None)
             if before is None or before.applied:
                 break
             out.insert(0, before)
@@ -570,14 +572,18 @@ class SwarmApp(App[None]):
         return out
 
     async def put_in_folder(self, turn: Turn) -> None:
-        """A result that passed goes into the folder, unless the user wants to be asked. One whose tests fail,
-        or that needs an earlier result they do not have, waits for /apply."""
+        """A result goes into the folder, also if not everything is proven, unless the user wants to be asked. One that failed
+        or was not checked to the end, or that needs an earlier result they do not have, waits for /apply."""
         if turn.job in self.kept.applied():         # another window was faster
             turn.applied = True
-            self.draw(turn)
-        if not turn.patch or turn.applied or turn.detail.get("outcome") != "accepted" or self.whole_disk or self.needs(turn) or self.kept.ask:
-            return
-        if patches.makes_links(turn.patch):
+        for t in self.turns:                        # what they say about /apply was meant for the last one
+            if t.patch and not t.applied and t.detail:
+                self.draw(t)
+        if not turn.patch or turn.applied or not feed.goes_in(turn.detail) or self.whole_disk or self.kept.ask:
+            pass
+        elif self.needs(turn):
+            turn.problem = "it builds on an earlier result that is not there either"
+        elif patches.makes_links(turn.patch):
             turn.problem = "it creates links to other places. Look at /diff first"
         else:
             await self.put([turn])
@@ -612,7 +618,11 @@ class SwarmApp(App[None]):
         stay_at_end(self.query_one("#feed", VerticalScroll))
         turn.view.update(feed.fate(turn.state, turn.to or ORCHESTRATOR, turn.facts) if turn.job is None else
                          feed.swarm(turn.detail, tick=self.tick, everything=self.everything, files=turn.files, applied=turn.applied,
-                                    problem=turn.problem, facts=turn.facts))
+                                    problem=turn.problem, facts=turn.facts, folder=not self.whole_disk, newest=turn is self.latest()))
+
+    def latest(self) -> Turn | None:
+        """The last one with a result: what /diff, /shots and /apply are about."""
+        return next((t for t in reversed(self.turns) if t.patch), None)
 
     def animate(self) -> None:
         if not self.is_running:         # it closes
@@ -878,22 +888,36 @@ class SwarmApp(App[None]):
         self.draw_foot()
 
     async def do_diff(self, _: str) -> None:
-        turn = next((t for t in reversed(self.turns) if t.patch), None)
+        turn = self.latest()
         if turn is None or turn.patch is None:
             self.say("There are no changes to show yet")
         else:
             self.push_screen(DiffScreen(turn.patch))
 
+    async def do_shots(self, _: str) -> None:
+        turn = self.latest()
+        shots = (feed.card(turn.detail) or {}).get("shots") if turn else None
+        if not turn or not shots:
+            self.say("There are no screenshots of the latest result")
+            return
+        folder = Path(tempfile.mkdtemp(prefix="pebble-swarm-"))
+        for x in shots:
+            file = folder / f"requirement-{x['n']}.png"
+            file.write_bytes(await self.client.shot(turn.job or "", x["digest"]))
+            if await asyncio.to_thread(typer.launch, str(file)):
+                self.say(f"It could not be opened. It is here: {file}", AMBER)
+        self.say(f"{len(shots)} screenshot{'s' * (len(shots) != 1)} of the latest result, opened outside this window")
+
     async def do_apply(self, rest: str) -> None:
         if rest in ("ask", "auto"):
             self.kept.ask = rest == "ask"
-            self.say("Results wait until you type /apply" if self.kept.ask else "Results that pass go into your folder by themselves")
+            self.say("Results wait until you type /apply" if self.kept.ask else "Results go into your folder by themselves, unless they fail their checks")
             self.draw_head()
             return
         if rest:
             self.say("Type /apply, /apply ask or /apply auto", RED)
             return
-        last = next((t for t in reversed(self.turns) if t.patch), None)
+        last = self.latest()
         todo = [*self.needs(last), last] if last and not last.applied else []
         if self.whole_disk:
             self.say("This conversation has no folder. /web lets you download the project.", AMBER)
@@ -967,7 +991,7 @@ class SwarmApp(App[None]):
 
     @staticmethod
     def suggested_by(turn: Turn) -> Suggestion | None:
-        good = feed.result_digest(turn.detail) or turn.detail.get("reason") == "answered"
+        good = feed.in_base(turn.detail) or turn.applied or turn.detail.get("reason") == "answered"
         return running.suggested(feed.answer(turn.detail)) if good else None
 
     def suggestion(self) -> Suggestion | None:
@@ -989,7 +1013,7 @@ class SwarmApp(App[None]):
         if self.whole_disk:
             self.say("This conversation has no folder to run something in. Open Pebble Swarm inside your project.", AMBER)
             return
-        if not own and (last := next((t for t in reversed(self.turns) if t.patch), None)) and not last.applied:
+        if not own and (last := next((t for t in reversed(self.turns) if t.patch and feed.in_base(t.detail)), None)) and not last.applied:
             self.say("The latest changes are not in your folder yet. /apply puts them there, then /run starts it.", AMBER)
             return
         where = feed.clean(str(self.folder).replace(str(Path.home()), "~", 1), 300)

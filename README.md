@@ -89,7 +89,7 @@ The orchestrator decides how many agents a message needs, whether they are Claud
 
 To give agents a file, type `@` and choose it. `@~/` and `@/` find files outside the project; agents get a copy of those. On a Mac, ctrl+v pastes an image: a screenshot, or a file you copied in Finder. You can also drag an image into the terminal. A message can carry 20 MB, and files that look like secrets are refused. What an agent can do with an image depends on its model: a local model may not see images at all.
 
-Agents work on a copy of the folder, without files that look like secrets. A result that passes its tests is put into your folder, but never over something you changed in the meantime. `/undo` takes it out again and `/diff` shows it. If you would rather decide each time, type `/apply ask` once; then your files change only when you type `/apply`.
+Agents work on a copy of the folder, without files that look like secrets. At the end of each message you see what the result does of what you asked: what is proven, what is not, and what was assumed. The result is put into your folder, also if something is unproven, but never over something you changed in the meantime. One that failed its checks, or could not be checked to the end, waits until you type `/apply`. `/undo` takes the last result out again and `/diff` shows it. If you would rather decide each time, type `/apply ask` once; then your files change only when you type `/apply`.
 
 To see your project work, ask for it: `start the server`. An agent says how to start it, Pebble Swarm shows you the whole command, and only if you agree it runs in your folder, **on your computer and not in a container**. It says "Running" once the address answers. `/stop` ends it, and so does closing the app. `/run` asks again, and `/run npm start` runs a command of your own.
 
@@ -129,8 +129,9 @@ Type `/` in the chat to see them all; tab completes a name.
 | `/agents`, `/graph` | open these views |
 | **Your files** | |
 | `/diff` | show what the last result changed |
+| `/shots` | open the screenshots of the last result, if it has any |
 | `/undo` | take the last result out of your folder again |
-| `/apply` | put a waiting result into your folder. `/apply ask` makes every result wait for this, `/apply auto` ends that |
+| `/apply` | put a waiting result into your folder, also one that failed its checks. `/apply ask` makes every result wait for this, `/apply auto` ends that |
 | `/run` | start the project on your computer with the command an agent suggested, after asking you. `/run npm start` does the same with a command of your own |
 | **The conversation** | |
 | `/stop` | stop the working swarm, or what `/run` started. If both are going, it asks which |

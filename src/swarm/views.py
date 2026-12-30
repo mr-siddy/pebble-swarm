@@ -84,6 +84,7 @@ class FindingView:
     text: str
     files: tuple[str, ...] = ()
     evidence: str = ""               # the command that shows it, and how that ended
+    failed: bool = False             # it says what does not work, also once that is proven
 
 
 @dataclass(frozen=True)
@@ -190,6 +191,8 @@ class WorkOrder:
     area: tuple[str, ...] = ()       # file patterns that are its own
     requirements: tuple[int, ...] = ()         # what it has to meet
     after: tuple[int, ...] = ()      # lanes it waited for
+    log: str = ""                    # the project's log (swarm.findings): "" none of it | read | write, which is both
+    about: tuple[str, ...] = ()      # the files its task is about: it hears at once what others find to fail there
 
 
 @dataclass(frozen=True)

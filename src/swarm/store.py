@@ -14,7 +14,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import attached, chats, crew, jobs, leases, ledger, names, orchestrator, outbox, sources, talk, team, vitals
+from swarm import attached, chats, crew, findings, jobs, leases, ledger, names, orchestrator, outbox, sources, talk, team, vitals
 from swarm.tasks import Task
 from swarm.views import AgentView, BaselineRecord, JobView, QuestionView, RoundView, RunningSession, SessionRecord, SwarmView
 
@@ -296,7 +296,8 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
                      tuple(facts.get("changed", ())[:chats.CHANGED_SHOWN]), bool(facts.get("set_aside")), _told(conn, job_id, called),
                      sources.kinds(conn, mine_are, job["rate_card_version"], at or datetime.now(timezone.utc)), now["picks"],
                      first_new=max((m.nth + 1 for m in members if m.kind == team.WORKER and m.id not in mine - old), default=0),
-                     owners=tuple((who and UUID(who), why, fresh) for who, why, fresh in job["plan"]["owners"]) if job["plan"] else None)
+                     owners=tuple((who and UUID(who), why, fresh) for who, why, fresh in job["plan"]["owners"]) if job["plan"] else None,
+                     findings=findings.before(conn, now["chat_id"], now["position"]))
 
 
 def _did(conn: psycopg.Connection, agents: list[UUID], before: int, objects: Objects | None) -> dict[UUID, dict[str, Any]]:

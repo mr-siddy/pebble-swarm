@@ -44,6 +44,17 @@ def _said(m: dict, asks: bool = False) -> RenderableType:
     return Padding(Text.assemble(("→ ", MUTED), (f"{name}  ", look), feed.clean(m["text"]).strip()), (0, 0, 0, 2))
 
 
+def _noted(m: dict) -> RenderableType:
+    """What an agent wrote into the project's log."""
+    words = {"proven": "proven", "failed": "does not work"}.get(m["label"], "not proven")
+    if m["label"] == "proven" and m.get("failed"):
+        words = "does not work, proven"
+    out = Text.assemble(("✎ ", MUTED), (f"noted, {words}  ", MUTED), feed.clean(m["text"]).strip())
+    if m.get("files"):
+        out.append(f"\n  {feed.clean(', '.join(m['files']), 300)}", MUTED)
+    return Padding(out, (0, 0, 0, 2))
+
+
 def _output(s: dict, everything: bool) -> RenderableType | None:
     lines = feed.clean(s.get("output"), 4_000).rstrip().split("\n")
     if lines == [""]:
@@ -117,10 +128,12 @@ def entries(d: dict, tick: int = 0, everything: bool = False) -> list[Entry]:
             add(t["id"], _said, asked or {"way": "from", "name": "Another agent", "text": t["task"] or ""}, True, classes="mine")
         else:
             add(t["id"], _told, FROM.get(t["from"], "Swarm"), t["task"] or "Go on", classes="mine")
-        heard = sorted([(m["told_at"], m) for m in told.pop(t["id"], [])] + [(m["at"], m) for m in said], key=lambda x: x[0])
+        heard = sorted([(m["told_at"], m) for m in told.pop(t["id"], [])] + [(m["at"], m) for m in (*said, *(t.get("noted") or []))], key=lambda x: x[0])
 
         def hear(m: dict) -> None:
-            if "way" in m:
+            if "label" in m:
+                add(f"{t['id']}/note-{m['id']}", _noted, m)
+            elif "way" in m:
                 add(f"{t['id']}/say-{m['id']}", _said, m, classes="mine" if m["way"] == "from" else "")
             else:
                 add(m["id"], _told, "You", m["text"], "", MUTED, m.get("files", ()), classes="mine")

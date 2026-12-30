@@ -19,7 +19,7 @@ from uuid import UUID
 
 import psycopg
 
-from swarm import activity, bill, chats, gate, names, orchestrator, sources, strategies, talk, vitals
+from swarm import activity, bill, card, chats, findings, gate, names, orchestrator, sources, strategies, talk, vitals
 from swarm.grader import repo_path
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.tasks import Task, TaskError, load_task
@@ -29,7 +29,10 @@ WORLD_LIMIT = 500
 NOTES_CHARS = 8_000
 GOAL_CHARS = 1_200
 SCREEN_STAGE_KEYS = ("reason", "expected", "executed", "failures", "errors", "skipped", "outcome", "tested",
-                     "median_ratio", "ci_low", "ci_high", "mem_ratio", "pairs", "error")
+                     "median_ratio", "ci_low", "ci_high", "mem_ratio", "pairs", "error",
+                     "ok", "list", "started", "url", "requirements")       # version 0.2: environment, checks, app, proof
+CHECK_KEYS = ("name", "ok", "before", "changed_by_patch")
+NO_AGENT = ("reply", *names.HELPERS)         # turns that are not counted as an agent's work
 
 
 def job_name(task_path: str | None) -> str:
@@ -45,9 +48,9 @@ def list_jobs(conn: psycopg.Connection, tenant: str, limit: int = LIST_LIMIT) ->
                COALESCE((SELECT sum(amount_micros) FROM ledger l
                          WHERE l.job_id = j.id AND l.entry_type = 'charge'), 0) AS spent,
                (SELECT count(*) FROM attempts a JOIN tasks t ON t.id = a.task_id
-                WHERE a.job_id = j.id AND t.kind = 'explore' AND t.role <> 'reply') AS sessions,
+                WHERE a.job_id = j.id AND t.kind = 'explore' AND t.role <> ALL(%s)) AS sessions,
                (SELECT count(*) FROM attempts a JOIN tasks t ON t.id = a.task_id
-                WHERE a.job_id = j.id AND t.kind = 'explore' AND t.role <> 'reply' AND a.state = 'running') AS running,
+                WHERE a.job_id = j.id AND t.kind = 'explore' AND t.role <> ALL(%s) AND a.state = 'running') AS running,
                (SELECT count(DISTINCT e.artifact_digest) FROM evidence e
                 WHERE e.job_id = j.id AND e.stage = 'screen') AS checked,
                (SELECT count(DISTINCT e.artifact_digest) FROM evidence e
@@ -59,7 +62,7 @@ def list_jobs(conn: psycopg.Connection, tenant: str, limit: int = LIST_LIMIT) ->
                m.chat_id, c.title, c.folder
         FROM jobs j LEFT JOIN chat_messages m ON m.job_id = j.id LEFT JOIN chats c ON c.id = m.chat_id
         WHERE j.tenant = %s ORDER BY j.created_at DESC, j.id LIMIT %s
-        """, (tenant, limit)).fetchall()
+        """, (list(NO_AGENT), list(NO_AGENT), tenant, limit)).fetchall()
     return [{"job_id": str(r["id"]), "name": job_name(r["task_path"]), "state": r["state"],
              "outcome": r["outcome"], "reason": r["outcome_reason"], "strategy": r["strategy"],
              "agent": r["agent"], "created_at": r["created_at"].isoformat(), "deadline": r["deadline"].isoformat(),
@@ -102,14 +105,14 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
         """
         SELECT a.id, a.job_id, a.state, a.created_at, t.role, t.source, t.parent_digest, t.told, t.agent_id, g.kind, g.nth,
                g.retired_at IS NOT NULL AS retired,
-               CASE WHEN a.state = 'succeeded' THEN NULLIF(a.output_digest, '') END AS patch,
+               CASE WHEN a.state = 'succeeded' AND t.role NOT IN ('proof', 'check') THEN NULLIF(a.output_digest, '') END AS patch,
                (SELECT e.verdict FROM evidence e WHERE e.job_id = a.job_id AND e.stage = 'screen'
                 AND e.artifact_digest = a.output_digest ORDER BY e.id DESC LIMIT 1) AS verdict,
                (SELECT max(o.created_at) FROM outbox o WHERE o.payload->>'job_id' = a.job_id::text
                 AND o.payload->>'attempt_id' = a.id::text
                 AND o.topic IN ('attempt.succeeded', 'attempt.lost')) AS ended_at
         FROM attempts a JOIN tasks t ON t.id = a.task_id LEFT JOIN agents g ON g.id = t.agent_id
-        WHERE a.job_id = ANY(%s) AND t.kind = 'explore' ORDER BY a.created_at, a.id
+        WHERE a.job_id = ANY(%s) AND t.kind IN ('explore', 'merge') ORDER BY a.created_at, a.id
         """, (ids,)).fetchall()
     maker: dict[tuple[UUID, str], str] = {}     # who first handed in a patch, in each round
     for a in sorted((a for a in found if a["patch"]), key=lambda a: a["ended_at"] or now):
@@ -123,8 +126,9 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
         one = {"job_id": str(r["id"]), "text": _first_line(r["text"]) if r["text"] else job_name(r["task_path"]), "state": r["state"],
                "outcome": r["outcome"], "reason": r["outcome_reason"], "strategy": r["strategy"], "created_at": _iso(r["created_at"]),
                "closed_at": _iso(r["closed_at"]), "tested": r["tested"], "cancel_requested": r["cancel_requested_at"] is not None,
-               "agents": list(dict.fromkeys(str(a["agent_id"] or a["id"]) for a in turns[r["id"]] if a["role"] != "reply"))}
+               "agents": list(dict.fromkeys(str(a["agent_id"] or a["id"]) for a in turns[r["id"]] if a["role"] not in NO_AGENT))}
         s = swarms.pop(key, None) or {"created_at": one["created_at"], "spent_micros": 0, "rounds": [], "agents": {}}
+        s["agents"] = {k: a for k, a in s["agents"].items() if a["role"] not in names.HELPERS}      # those of the latest round only
         s |= {k: v for k, v in one.items() if k not in ("text", "agents", "created_at")}         # of the latest round
         s |= {"id": str(key), "name": chats.name_of(r) if r["chat_id"] else job_name(r["task_path"]), "folder": r["folder"],
               "typed": r["chat_id"] is not None, "chat_id": str(r["chat_id"]) if r["chat_id"] else None, "experiment": r["experiment"],
@@ -140,7 +144,8 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
             parts = [maker[a["job_id"], x] for x in (a["told"] or {}).get("joins", []) if (a["job_id"], x) in maker]
             by = parts[0] if parts else maker.get((a["job_id"], a["parent_digest"]))
             s["agents"][aid] = {
-                "id": aid, "name": names.agent_name(len(s["agents"])) if a["kind"] is None else names.called(a["kind"], a["nth"]),
+                "id": aid, "name": names.called(a["kind"], a["nth"]) if a["kind"] else names.HELPERS.get(a["role"]) or names.agent_name(sum(
+                    x["role"] not in names.HELPERS for x in s["agents"].values())),
                 "role": a["role"], "source": a["source"], "state": a["state"], "retired": bool(a["retired"]),
                 "started_at": old["started_at"] if old else _iso(a["created_at"]), "ended_at": _iso(a["ended_at"]),
                 "worked": (old["worked"] if old else []) + [[_iso(a["created_at"]), _iso(a["ended_at"])]],       # each turn
@@ -176,9 +181,10 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
     the steps with what commands printed, and its words at the end; and the person's messages to it."""
     g = conn.execute("SELECT g.*, c.title, c.folder, c.merged_into, c.fresh_from FROM agents g JOIN chats c ON c.id = g.chat_id WHERE g.id = %s AND c.tenant = %s",
                      (agent_id, tenant)).fetchone()
-    alone = None if g else conn.execute(        # the agent of a job that belongs to no project: it had this one turn
-        "SELECT a.job_id, t.source, j.task_path FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN jobs j ON j.id = a.job_id "
-        "WHERE a.id = %s AND j.tenant = %s AND t.kind = 'explore'", (agent_id, tenant)).fetchone()
+    alone = None if g else conn.execute(        # a turn that is no agent's of a project: of a job without one, or a helper's (names.HELPERS)
+        "SELECT a.job_id, t.source, j.task_path, c.title, c.folder, m.chat_id FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN jobs j ON j.id = a.job_id "
+        "LEFT JOIN chat_messages m ON m.job_id = j.id LEFT JOIN chats c ON c.id = m.chat_id "
+        "WHERE a.id = %s AND j.tenant = %s AND t.kind IN ('explore', 'merge')", (agent_id, tenant)).fetchone()
     if g is None and alone is None:
         return None
     rows = conn.execute(
@@ -196,11 +202,12 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
         """, {"a": agent_id, "one": g is None, "n": TURNS_SHOWN}).fetchall()[::-1]
     ids = [r["id"] for r in rows]
     steps, doing, words = activity.of_attempts(conn, ids, output=True), vitals.of_attempts(conn, ids), talk.of_attempts(conn, ids)
+    noted = findings.of_attempts(conn, ids)
     turns = []
     for r in rows:
         res, told = r["result"] or {}, r["told"] or {}
         asked = r["role"] == "route" or r["role"] != "reply" and r["to_agent"] == agent_id and not told.get("brief", "").startswith("repair")   # their words are its task
-        done = r["state"] == "succeeded"
+        done = r["state"] == "succeeded" and r["role"] not in ("proof", "check")        # their changes are thrown away
         turns.append({
             "id": str(r["id"]), "job_id": str(r["job_id"]), "state": r["state"], "role": r["role"], "source": r["source"],
             "cli": next((s.agent for s in sources.job_sources(r) if s.name == r["source"]), ""),
@@ -210,7 +217,7 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
             "summary": orchestrator.without_plan(res.get("summary") or ""), "error": res.get("error"),
             "patch_digest": (r["output_digest"] or None) if done else None, "verdict": r["verdict"] if done else None,
             "told": {k: told[k] for k in ("model", "effort", "by") if told.get(k)}, "vitals": doing.get(r["id"], {}), "steps": _steps(steps.get(r["id"], []), r["role"]),
-            "said": words[r["id"]]})
+            "said": words[r["id"]], "noted": noted[r["id"]]})
     said = conn.execute(f"SELECT m.*, {chats.WAITS} AS waits, 'worker' AS kind, 0 AS nth FROM chat_messages m WHERE m.to_agent = %(a)s "
                         "OR (m.to_agent IS NULL AND m.chat_id = %(c)s AND m.position > %(p)s) ORDER BY m.position DESC LIMIT 50",
                         {"a": agent_id, "c": g["chat_id"] if g and g["kind"] == "orchestrator" else None,
@@ -218,7 +225,7 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
     out = {"id": str(agent_id), "now": _iso(now), "working": any(t["state"] == "running" for t in turns), "turns": turns,
            "messages": [{k: v for k, v in chats.message(m).items() if k not in ("to", "to_name")} for m in said]}
     if g is None:
-        return out | {"chat_id": None, "project": job_name(alone["task_path"]), "folder": None, "kind": "worker",
+        return out | {"chat_id": None, "project": chats.name_of(alone) if alone["chat_id"] else job_name(alone["task_path"]), "folder": None, "kind": "worker",
                       "name": names.of_job(conn, alone["job_id"]).get(agent_id, ""), "source": alone["source"], "remembers": False, "can_talk": False}
     return out | {"chat_id": str(g["merged_into"] or g["chat_id"]), "project": chats.name_of(g), "folder": g["folder"], "kind": g["kind"],
                   "name": names.called(g["kind"], g["nth"]), "source": g["source"], "remembers": bool(g["session"]), "can_talk": g["retired_at"] is None}
@@ -281,10 +288,10 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
             "charged_micros": line.charged, "held_micros": line.hold - line.charged - line.released,
             "shadow_micros": line.shadow_micros, "calls": calls.get(a["id"], []),
         }
-        if a["kind"] == "explore":   # a grade's result holds hidden-test details: never copied
+        if a["kind"] in ("explore", "merge"):   # a grade's result holds hidden-test details: never copied
             out |= {"name": called[a["id"]], "agent_id": str(a["agent_id"]) if a["agent_id"] else None, "steps": _steps(steps.get(a["id"], []), a["role"]),
                     "vitals": doing.get(a["id"], {}), "told": a["told"] or {},
-                    "patch_digest": (a["output_digest"] or None) if a["state"] == "succeeded" else None,
+                    "patch_digest": (a["output_digest"] or None) if a["state"] == "succeeded" and a["role"] not in ("proof", "check") else None,
                     "ended_by": res.get("ended_by"), "cli_ok": res.get("cli_ok"),
                     "summary": orchestrator.without_plan(res.get("summary") or ""), "error": res.get("error"),
                     "notes": _notes(objects, a["handoff_digest"])}
@@ -315,11 +322,17 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
         "shadow_micros": the_bill.shadow_total,
         "attempts": attempts,
         "evidence": checks,
+        "card": card.of_job(conn, job),
         "messages": messages(attempts, checks, events, job, typed, told, talk.heard(conn, jid)),
+        "findings": findings.of_job(conn, jid),
         "frozen_digest": frozen["parent_digest"] if frozen else None,
         "events": [{"id": e["id"], "topic": e["topic"], "at": _iso(e["created_at"]),
                     "payload": {k: v for k, v in e["payload"].items() if k != "job_id"}} for e in events],
     }
+
+
+HELPS = {"proof": "write a test for each thing that was asked", "check": "check this result, without changing it", "merge": "put the parts together"}
+HELPED = {"proof": "tests for what was asked", "check": "what it found"}
 
 
 def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: dict, asked: dict | None = None,
@@ -330,7 +343,7 @@ def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: 
     None is the swarm, "you" the person. A `handover` can come from an agent that has no turn in this round: then `from` is
     its own id. `of`: whose changes or notes come along. `asked`: the person's message; `told`: what they wrote to agents
     meanwhile."""
-    team = [a for a in attempts if a["kind"] == "explore"]
+    team = [a for a in attempts if a["kind"] in ("explore", "merge")]
     names_, passed = {a["id"]: a["name"] for a in team}, {}
     maker: dict[str, str] = {}
     for a in sorted((a for a in team if a["patch_digest"]), key=lambda a: a["ended_at"] or ""):
@@ -365,14 +378,14 @@ def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: 
             continue
         starts = [maker[x] for x in a["told"].get("joins") or [a["parent_digest"]] if x in maker and maker[x] != a["id"]]
         notes = [i for i in a["told"].get("notes_from", []) if i in names_]
-        brief = a["told"].get("brief") or ("only make a plan" if a["role"] == "plan" else "do it" if not starts else
+        brief = a["told"].get("brief") or HELPS.get(a["role"]) or ("only make a plan" if a["role"] == "plan" else "do it" if not starts else
                                            "check this result and finish it" if passed.get(a["parent_digest"]) else "improve this result")
         along = ([f"{_and([names_[i] + "'s" for i in starts])} changes"] if starts else []) + ([f"notes from {_and([names_[i] for i in notes])}"] if notes else [])
-        say(a["started_at"], "task", giver, a["id"], brief + (f", with {_and(along)}" if along else ""), list(dict.fromkeys([*starts, *notes])))
+        say(a["started_at"], "task", None if a["role"] in names.HELPERS else giver, a["id"], brief + (f", with {_and(along)}" if along else ""), list(dict.fromkeys([*starts, *notes])))
         for h in a["told"].get("handed", []):
             say(a["started_at"], "handover", next((x["id"] for x in team if x["agent_id"] == h["agent"]), h["agent"]), a["id"], h["about"])
         if a["state"] == "succeeded":
-            what = ("changes and notes" if a["notes"] else "changes") if a["patch_digest"] else \
+            what = HELPED[a["role"]] if a["role"] in HELPED else ("changes and notes" if a["notes"] else "changes") if a["patch_digest"] else \
                 "a plan" if a["role"] == "plan" else "notes, no changes" if a["notes"] else "no changes"
             say(a["ended_at"], "done", a["id"], None, what)
         elif a["state"] == "lost":
@@ -385,7 +398,7 @@ def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: 
     if end:
         best = next((a["parent_digest"] for a in attempts if a["kind"] == "grade"), None)
         by = maker.get(best or "") if job["outcome"] in ("accepted", "inconclusive") else None
-        who = next((a for a in reversed(team) if a["state"] == "succeeded" and a["role"] != "reply"), None) if job["outcome_reason"] == "answered" else None
+        who = next((a for a in reversed(team) if a["state"] == "succeeded" and a["role"] not in NO_AGENT), None) if job["outcome_reason"] == "answered" else None
         if who:
             say(_iso(end["created_at"]), "answer", who["id"], "you", who["summary"])
         else:
@@ -397,12 +410,16 @@ def why(check: dict) -> str:
     """Why changes did not pass, from the public part of their check."""
     if check["verdict"].startswith("error:"):
         return "the check itself failed"
+    if check["verdict"] == "rejected:proof":
+        return "does not do everything that was asked"
     for name in ("gate", "build", "visible", "perf"):
         d = check["stages"].get(name) or {}
         if d.get("reason"):
             return str(d["reason"])
         if bad := (d.get("failures") or 0) + (d.get("errors") or 0):
             return f"{bad} of {d.get('executed') or bad} tests fail"
+    if bad := [c["name"] for c in (check["stages"].get("checks") or {}).get("list", []) if not c["ok"] and c["before"] is not False]:
+        return f"{_and(bad)} fail{'s' * (len(bad) == 1)}"
     return check["verdict"].removeprefix("rejected:").replace("_", " ")
 
 
@@ -455,6 +472,8 @@ def _evidence(e: dict) -> dict:
     for name, d in metrics.items():
         if screen and isinstance(d, dict):
             stages[name] = {k: d[k] for k in SCREEN_STAGE_KEYS if d.get(k) is not None}
+            if "list" in stages[name]:
+                stages[name]["list"] = [{k: c.get(k) for k in CHECK_KEYS} for c in d["list"]]
     return {"digest": e["artifact_digest"], "stage": e["stage"], "verdict": e["verdict"],
             "at": _iso(e["created_at"]), "stages": stages}
 
