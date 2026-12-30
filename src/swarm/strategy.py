@@ -245,6 +245,24 @@ def _key_metric(s: SessionRecord) -> str | None:
     return None
 
 
+def _project_worse(m: dict[str, Any]) -> list[str]:
+    """What a project had before the patch and has no more: its own checks, its start (swarm.grader), its packages."""
+    out: list[str] = []
+    tails: list[Any] = []
+    env, checks, app = (m.get(k) if isinstance(m.get(k), dict) else {} for k in ("environment", "checks", "app"))
+    if env.get("reason") and "build" not in m:      # the grade ended there
+        out.append(f"reason: {_clip(env['reason'], _REASON_CHARS)}")
+    for c in checks.get("list") or ():
+        if c.get("before") and not c.get("ok") and not c.get("changed_by_patch"):
+            at = "" if c.get("folder") in (None, ".") else f" (in {c['folder']})"
+            out.append(f"reason: `{c['name']}`{at} worked before and fails now")
+            tails.append(c.get("tail"))
+    if app.get("before") and not app.get("started"):
+        out.append(f"reason: the project started before and does not now (`{app.get('command')}`)")
+        tails.append(app.get("tail"))
+    return out + ["it printed:\n" + _fence(_clip(t, _TAIL_CHARS)) for t in tails if t]
+
+
 def _why(s: SessionRecord) -> list[str]:
     """Why a session did not pass the screen, from its public screen details only."""
     if s.lost:
@@ -254,6 +272,8 @@ def _why(s: SessionRecord) -> list[str]:
     if s.screen_verdict is None:
         return ["the patch was not screened"]
     m = s.screen_metrics
+    if (worse := _project_worse(m)) and s.screen_verdict in ("rejected:build", "rejected:correctness"):
+        return worse
     stage = {"rejected:apply": "gate", "rejected:gate": "gate", "rejected:build": "build",
              "rejected:correctness": "visible", "rejected:perf": "perf", "inconclusive": "perf"
              }.get(s.screen_verdict)

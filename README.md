@@ -298,7 +298,7 @@ between words, and none at the ends. Fix slug.py.
 kind = "bugfix"
 repo = "repo"                    # or an absolute path
 base_commit = "PUT THE COMMIT HERE"
-image = "swarm-task-python:2"    # Python 3.12, git and pytest, nothing else
+image = "swarm-task-python:3"    # Python 3.12, Node 22, git and pytest
 allowed_paths = ["slug.py"]      # a fix may change only these
 protected = ["tests/**"]
 
@@ -358,7 +358,7 @@ rm -rf ~/.pebble-swarm
 uv tool uninstall pebble-swarm
 ```
 
-If nothing else on your computer uses them, also remove the shared images: `docker image rm swarm-task-python:2 postgres:16`, and the `pebble-swarm-agent` images that `docker image ls` shows. To end a subscription login everywhere, use the provider's website.
+If nothing else on your computer uses them, also remove the shared images: `docker image rm swarm-task-python:3 postgres:16`, and the `pebble-swarm-agent` images that `docker image ls` shows. To end a subscription login everywhere, use the provider's website.
 
 Local models stay in Ollama. `ollama list` shows them. Remove both the model and the copy whose name starts with `pebble-`, because they share their files:
 

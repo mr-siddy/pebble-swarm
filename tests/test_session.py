@@ -37,7 +37,7 @@ CLAUDE_OK = json.dumps({"type": "result", "subtype": "success", "is_error": Fals
 # --- workspace_patch (host only) -------------------------------------------------------------
 
 
-def collected(repo, commit, entries: dict[str, bytes | tuple]) -> io.BytesIO:
+def collected(repo, commit, entries: dict[str, bytes | tuple], added=()) -> io.BytesIO:
     """What the collector says of a workspace with these files.
     name -> content | ("sym", target) | ("link", name) | ("x", mode, content) | ("fifo", "")"""
     with tempfile.TemporaryDirectory() as tmp:
@@ -56,9 +56,9 @@ def collected(repo, commit, entries: dict[str, bytes | tuple]) -> io.BytesIO:
             else:
                 to.write_bytes(spec[2])
                 to.chmod(spec[1])
-        Path(tmp, "base").write_bytes(session_mod.manifest(repo, commit))
-        r = subprocess.run([sys.executable, "-I", "-c", session_mod.COLLECT, str(root), f"{tmp}/base"],
-                           capture_output=True, check=True)
+        Path(tmp, "base").write_bytes(session_mod.manifest(repo, commit, added))
+        r = subprocess.run([sys.executable, "-I", "-c", session_mod.COLLECT, str(root), f"{tmp}/base", session_mod.COLLECT_HOW],
+                           capture_output=True, check=True, timeout=100)
         return io.BytesIO(r.stdout)
 
 
@@ -148,6 +148,102 @@ def test_installed_packages_do_not_make_a_good_patch_too_large(tmp_path):
     patch, _ = workspace_patch(repo, commit, tree)
     gate = build_candidate(repo, commit, patch, ("**",), ())
     assert [c.path for c in gate.changes] == ["lib/node_modules/ours/a.js", "node_modules", "package.json"]
+
+
+def paths_of(repo, commit, entries, added=()) -> tuple[set[str], int]:
+    """The files in the patch, and how many were left out."""
+    out = collected(repo, commit, entries, added)
+    left = session_mod.left_out(out)
+    out.seek(0)
+    gate = build_candidate(repo, commit, workspace_patch(repo, commit, out)[0], ("**",), ())
+    return {c.path for c in gate.changes}, left
+
+
+RULES = b"dist/\n*.log\n!keep.log\n/secret\nHANDOFF.md\nweb/built/\n"
+
+
+def test_what_the_project_ignores_is_left_out(tmp_path):
+    repo = tmp_path / "repo"
+    commit = make_repo(repo, {".gitignore": RULES.decode(), "a.py": "1\n"})
+    git(repo, "add", "-f", "--", ".")
+    base = {".gitignore": RULES, "a.py": b"1\n"}
+    found, left = paths_of(repo, commit, base | {
+        "dist/x.js": b"x", "sub/dist/deep/y.js": b"y", "a.log": b"l", "keep.log": b"k", "secret": b"s", "sub/secret": b"no",
+        "dist2/x": b"x", "web/dist": b"a file, and the rule is for folders\n", "node_modules/p/i.js": b"i", "venv/bin/x": b"x",
+        "__pycache__/a.pyc": b"c", ".mypy_cache/a": b"c", "new/.gitignore": b"*\n!*.py\n", "new/b.py": b"b", "new/c.txt": b"c"})
+    assert found == {"keep.log", "sub/secret", "dist2/x", "web/dist", "new/b.py"}
+    assert left == 8         # not the caches
+    # its notes always come out, also if the project ignores such files
+    out = collected(repo, commit, base | {"HANDOFF.md": b"notes\n"})
+    assert workspace_patch(repo, commit, out) == (b"", "notes\n")
+
+
+def test_ignored_files_of_the_base_or_the_parent_patch_always_count(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "dist").mkdir()
+    for name in ("dist/kept", "dist/edited", "dist/gone", ".venv"):
+        (repo / name).write_text("1\n")
+    (repo / ".gitignore").write_text("dist/\n.venv\n")
+    git(repo, "init", "-q")
+    git(repo, "add", "-f", "-A")
+    git(repo, "commit", "-q", "-m", "base")
+    commit = git(repo, "rev-parse", "HEAD")
+    now = {".gitignore": b"dist/\n.venv\n", ".venv": b"2\n", "dist/kept": b"1\n", "dist/edited": b"2\n", "dist/new": b"n", "dist/parents": b"p"}
+    assert paths_of(repo, commit, now, added=["dist/parents", "dist/removed-again"]) == ({".venv", "dist/edited", "dist/gone", "dist/parents"}, 1)
+
+
+def test_a_repository_inside_the_workspace_is_collected_file_by_file(base_repo):
+    repo, commit = base_repo
+    same = {"src/calc.py": CALC_BUGGY.encode(), "src/old.py": b"old\n", "README": b"r\n"}
+    found, left = paths_of(repo, commit, same | {
+        "inner/.git/HEAD": b"ref: refs/heads/main\n", "inner/.git/config": b"[core]\n\tworktree = /etc\n", "inner/.git/objects/x": b"", "inner/.git/refs/x": b"",
+        "inner/.gitignore": b"skip\n", "inner/a.txt": b"a", "inner/skip": b"s", "other/.git": b"gitdir: /etc\n", "other/b.txt": b"b"})
+    assert (found, left) == ({"inner/.gitignore", "inner/a.txt", "other/b.txt"}, 1)
+
+
+def test_the_agents_own_git_settings_are_not_asked(base_repo, tmp_path, monkeypatch):
+    repo, commit = base_repo
+    (tmp_path / "its/.config/git").mkdir(parents=True)
+    (tmp_path / "its/.config/git/ignore").write_text("*\n")
+    (tmp_path / "its/.gitconfig").write_text(f"[core]\n\texcludesFile = {tmp_path}/its/.config/git/ignore\n\tfsmonitor = touch {tmp_path}/ran\n")
+    monkeypatch.setenv("HOME", str(tmp_path / "its"))
+    same = {"src/calc.py": CALC_BUGGY.encode(), "src/old.py": b"old\n", "README": b"r\n"}
+    found, left = paths_of(repo, commit, same | {".gitignore": b"x\n", "new": b"n", ".git/info/exclude": b"*\n",
+                                                 ".git/config": f"[core]\n\tfsmonitor = touch {tmp_path}/ran\n".encode()})
+    assert (found, left) == ({".gitignore", "new"}, 0) and not (tmp_path / "ran").exists()
+
+
+@pytest.mark.parametrize("rules, ignores", [
+    (("sym", "/private/outside"), False),                # a link is never followed, git does not either
+    (("fifo", ""), False),                               # reading it would never end
+    (b"*\n" + b"#" * (1 << 20), False),                  # too large to have a say
+    (b"\xff\xfe\n[\n\\\n***/**/***\n!\n/\n*\n", True),        # nonsense beside a rule
+    (b"a*" * 40 + b"b\n", False),
+])
+def test_a_hostile_gitignore_neither_reads_elsewhere_nor_stops_collecting(base_repo, rules, ignores):
+    repo, commit = base_repo
+    same = {"src/calc.py": CALC_BUGGY.encode(), "src/old.py": b"old\n", "README": b"r\n"}
+    names = {"new": b"n", ":(exclude)x": b"x", "-n": b"n", "a" * 200: b"a", " two\nlines ": b"t", 'q"\\': b"q"}
+    out = collected(repo, commit, same | names | {".gitignore": rules})
+    with tarfile.open(fileobj=out) as tar:
+        got = set(tar.getnames()) - {"gone", ".gitignore"}
+    assert got == (set() if ignores else set(names))
+
+
+def test_a_file_named_like_an_ignored_folder_and_links_to_packages(base_repo):
+    repo, commit = base_repo
+    same = {"src/calc.py": CALC_BUGGY.encode(), "src/old.py": b"old\n", "README": b"r\n"}
+    out = collected(repo, commit, same | {".gitignore": b"node_modules/\nlogs/\n", "node_modules": ("sym", "/opt/env/p/node_modules"), "logs": ("sym", "/tmp")})
+    with tarfile.open(fileobj=out) as tar:
+        assert set(tar.getnames()) == {"gone", ".gitignore", "logs"}        # the gate refuses new links, but this one is not the agent's
+
+
+def test_ignored_files_never_leave_the_container(base_repo):
+    repo, commit = base_repo
+    big = tarfile.BLOCKSIZE * 1000
+    out = collected(repo, commit, {"src/calc.py": CALC_BUGGY.encode(), "src/old.py": b"old\n", "README": b"r\n", ".gitignore": b"big\n", "big": bytes(big)})
+    assert len(out.getvalue()) < big
 
 
 @pytest.mark.parametrize("path", ["notes.txt", ".pytest_cache_x/a", "__pycache__", "calc.pyc"])
@@ -297,6 +393,17 @@ def test_session_completes_and_collects_patch_against_base(sandbox, agent_image,
         assert tar.extractfile("src/calc.py").read() == CALC_FIXED.encode()
     # the grader's own gate then rejects the out-of-bounds files
     assert build_candidate(repo, t.base_commit, result.patch, t.allowed_paths, t.protected).verdict == "rejected:gate"
+
+
+@pytest.mark.docker
+def test_ignored_files_are_left_out_also_when_the_agent_filled_tmp(sandbox, agent_image, task, attempt):  # noqa: F811
+    t, repo = task
+    script = ("echo dist/ > .gitignore; mkdir -p dist node_modules/p src/inner; echo 1 > dist/a.js; echo 1 > node_modules/p/i.js; "
+              "(cd src/inner && git init -q && echo 1 > new.py); git config --global core.excludesFile /work/repo/src/all; echo '*' > src/all; "
+              "head -c 2G /dev/zero > /tmp/full; exit 0")
+    result = session(sandbox, agent_image, spec_for(task, attempt, fake_run(script)))
+    gate = build_candidate(repo, t.base_commit, result.patch, ("**",), ())
+    assert {c.path for c in gate.changes} == {".gitignore", "src/inner/new.py", "src/all"} and result.left_out == 2
 
 
 @pytest.mark.docker

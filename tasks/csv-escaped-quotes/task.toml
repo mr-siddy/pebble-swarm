@@ -2,7 +2,7 @@
 kind = "bugfix"
 repo = "repo"
 base_commit = "64152c2e7cec8f9cf12d54a73adecac4cb797375"
-image = "swarm-task-python:2"
+image = "swarm-task-python:3"
 allowed_paths = ["csvlite/**"]
 protected = ["tests/**", "README.md"]
 

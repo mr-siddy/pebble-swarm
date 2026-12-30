@@ -6,7 +6,7 @@ removed afterwards):
 
     fake provider container  --bridge `-bridge`--  gateway container (started BY swarmd)
                                                         |  internal network `-internal`, alias `gateway`
-                                                    agent containers (swarm-agent:1, real `claude`)
+                                                    agent containers (swarm-agent:2, real `claude`)
 
 swarmd runs as `python -m swarm.daemon` with its own database (`<test db>_e2e`, created here and
 dropped at the end of the session), a temporary SWARM_HOME per test, a test rate card, dummy API
@@ -55,7 +55,7 @@ GATEWAY = f"{PREFIX}-gateway"
 INTERNAL = f"{PREFIX}-internal"
 BRIDGE = f"{PREFIX}-bridge"
 FAKE = f"{PREFIX}-fake"
-AGENT_IMAGE = "swarm-agent:1"
+AGENT_IMAGE = "swarm-agent:2"
 MODEL = "claude-sonnet-5-5"
 KEYS = {"ANTHROPIC_API_KEY": "sk-ant-1dx-DUMMY-not-a-real-key", "OPENAI_API_KEY": "sk-oai-1dx-DUMMY-not-a-real-key"}
 # Variables never passed on to swarmd or the CLI (real keys/tokens of whoever runs the tests).

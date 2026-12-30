@@ -1,4 +1,4 @@
-"""Regenerate tests/fixtures/gateway/*.json.gz: run the real CLIs from the agent image (swarm-agent:1)
+"""Regenerate tests/fixtures/gateway/*.json.gz: run the real CLIs from the agent image (swarm-agent:2)
 against recording_fake.py (scripted: thinking + shell command, image read, file write, final
 answer) and write every request they send, with the lease token redacted.
 
@@ -22,7 +22,7 @@ def main(out_dir, runs):
     sfx = uuid4().hex[:8]
     net = client.networks.create(f"swarm-pkgb-test-cap-{sfx}", driver="bridge", labels=LABELS)
     name = f"swarm-pkgb-test-capfake-{sfx}"
-    fake = client.containers.run("swarm-task-python:2", ["python3", "-u", "-c", (HERE / "recording_fake.py").read_text()],
+    fake = client.containers.run("swarm-task-python:3", ["python3", "-u", "-c", (HERE / "recording_fake.py").read_text()],
                                  name=name, detach=True, labels=LABELS, network=net.name)
     try:
         while fake.exec_run(["python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080))"]).exit_code:

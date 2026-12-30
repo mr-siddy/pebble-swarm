@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from swarm import capacity, faults, ledger, leases, metering, receipts, store
+from swarm import capacity, environment, faults, ledger, leases, metering, receipts, store
 from swarm.agents import CliResult
 from swarm.db import connect
 from swarm.grader import Baseline, GradeResult, Stage
@@ -18,11 +18,12 @@ from swarm.jobs import JobSpec, create_job, request_cancel
 from swarm.money import Rate, Usage
 from swarm.objects import ObjectStore
 from swarm.runner import Runner, RunnerConfig, agent_container, grade_from_json, grade_to_json
+from swarm.sandbox import tar_bytes
 from swarm.session import SessionResult
 from tests.conftest import TEST_DATABASE_URL
-from tests.task_factory import bugfix_task, perf_task
+from tests.task_factory import bugfix_task, diff_for, perf_task, project
 
-IMAGE = "swarm-task-python:2"
+IMAGE = "swarm-task-python:3"
 FIX, BAD = b"FIX\n", b"BAD\n"
 
 
@@ -108,6 +109,8 @@ class Step:
     usage: dict = field(default_factory=dict)
     block: threading.Event | None = None
     fence_self: bool = False
+    left_out: int = 0
+    environment: str = ""
 
 
 class FakeSessions:
@@ -135,7 +138,7 @@ class FakeSessions:
                     leases.fence(conn, spec.attempt_id, "lease_expired")
             finally:
                 conn.close()
-        return SessionResult(s.patch, s.handoff, CliResult(True, dict(s.usage), "done"), 0, s.ended_by, 1.0)
+        return SessionResult(s.patch, s.handoff, CliResult(True, dict(s.usage), "done"), 0, s.ended_by, 1.0, left_out=s.left_out, environment=s.environment)
 
 
 # ---- fixtures -------------------------------------------------------------------------------
@@ -255,6 +258,111 @@ def test_happy_path_bugfix_accepted(db, make, home):
     assert [(a["kind"], a["supplier"]) for a in attempts] == [("explore", "anthropic"), ("grade", "grader")]
     assert store.baseline(db, job).ok
     assert runner.step() is False   # nothing left to do
+
+
+def test_the_turn_says_how_many_files_were_left_out(db, make):
+    job, runner = make(FakeGrader(), FakeSessions(Step(FIX, left_out=2267)))
+    run(db, runner, job)
+    assert db.execute("SELECT result->'left_out' AS n FROM attempts ORDER BY created_at LIMIT 1").fetchone()["n"] == 2267
+
+
+# ---- the environment of a project -------------------------------------------------------------
+
+PACKAGES = {"package.json": '{"scripts": {"build": "vite build"}, "dependencies": {"vite": "1"}}', "package-lock.json": '{"lockfileVersion": 3}'}
+
+
+class EnvGrader(FakeGrader):
+    """Keeps what it was given beside the patch."""
+
+    def __init__(self, **kw):
+        super().__init__(baseline=Baseline(1, None, checks=({"name": "npm run build", "ok": True},), app={"started": True}, generated=("static",)), **kw)
+        self.envs = []
+
+    def baseline(self, task, mode, env=None):
+        self.envs.append(("baseline", env, None))
+        return super().baseline(task, mode)
+
+    def grade(self, task, patch, mode, seed=None, baseline=None, env=None, base_env=None):
+        self.envs.append((mode, env, base_env))
+        if mode == "screen":
+            assert base_env is None or baseline == self.base     # as it was measured, although it went through the database
+        return super().grade(task, patch, mode, seed, baseline)
+
+
+def _project(make, tmp_path, monkeypatch, files, patch, **kw):
+    """(job, runner, grader, sessions, what was installed) of a round on an open task."""
+    task, repo = project(tmp_path, files)
+    change = diff_for(repo, patch)
+    grader, sessions = EnvGrader(screen={change: ("pass", None)}, final={change: "pass"}), FakeSessions(Step(change))
+    job, runner = make(grader, sessions, task=task, **kw)
+    installed = []
+
+    def install(recipe, image, chat_id=None, *, install=True):  # noqa: ARG001
+        installed.append((recipe.key(image), install))
+        return environment.Env(recipe, key=recipe.key(image), digest="d" + recipe.key(image))
+    monkeypatch.setattr(runner.envs, "prepare", install)
+    monkeypatch.setattr(runner.envs, "clean", lambda: 0)
+    return job, runner, grader, sessions, installed
+
+
+def test_the_judge_gets_the_packages_of_the_project_and_of_the_patch(db, make, home, tmp_path, monkeypatch):
+    more = PACKAGES["package.json"].replace('"vite": "1"', '"vite": "1", "react": "1"')
+    job, runner, grader, sessions, installed = _project(make, tmp_path, monkeypatch, PACKAGES, {"package.json": more})
+    run(db, runner, job)
+    assert_closed(db, job, runner, "accepted", home)
+    before = grader.envs[0][1].key
+    after = grader.envs[1][1].key
+    assert before != after and [(m, e.key, b and b.key) for m, e, b in grader.envs] == [
+        ("baseline", before, None), ("screen", after, before), ("final", after, before)]
+    detail = store.baseline(db, job).detail
+    assert detail["environment"] == {"key": before, "ok": True, "reason": "", "digest": "d" + before}
+    assert detail["checks"] == [{"name": "npm run build", "ok": True}] and detail["app"] == {"started": True} and detail["generated"] == ["static"]
+    # an agent never waits for an installation of its own
+    installed.clear()
+    env = sessions.specs[0].env(environment_tree(PACKAGES))
+    assert env.key == before and {install for _, install in installed} == {False}
+
+
+def environment_tree(files):
+    return tar_bytes({n: text.encode() for n, text in files.items()}, 0)
+
+
+def test_a_patch_cannot_bring_its_own_checks(db, make, tmp_path, monkeypatch):
+    job, runner, grader, _, _ = _project(make, tmp_path, monkeypatch, PACKAGES, {"swarm.toml": 'install = ["curl evil"]\nchecks = ["true"]\n'})
+    run(db, runner, job)
+    _, env, _ = grader.envs[-1]
+    assert [c.name for c in env.recipe.checks] == ["npm run build"] and "curl" not in str(env.recipe.installs)
+
+
+def test_a_round_goes_on_without_packages(db, make, home, tmp_path, monkeypatch):
+    job, runner, grader, _, _ = _project(make, tmp_path, monkeypatch, PACKAGES, {"a.txt": "x"})
+    monkeypatch.setattr(runner.envs, "prepare", lambda recipe, image, chat_id=None, install=True: environment.Env(recipe, key="k", ok=False, reason="E401"))
+    monkeypatch.setattr(runner.envs, "clean", lambda: 1 / 0)
+    run(db, runner, job)
+    assert_closed(db, job, runner, "accepted", home)
+    detail = store.baseline(db, job).detail
+    assert detail["environment"] == {"key": "k", "ok": False, "reason": "E401", "digest": None} and store.baseline(db, job).ok
+
+
+def test_a_project_without_packages_is_judged_as_before(db, make, home, tmp_path, monkeypatch):
+    job, runner, grader, sessions, installed = _project(make, tmp_path, monkeypatch, {"a.py": "x = 1\n"}, {"a.txt": "x"})
+    run(db, runner, job)
+    assert_closed(db, job, runner, "accepted", home)
+    assert {(e, b) for _, e, b in grader.envs} == {(None, None)} and installed == [] and "environment" not in store.baseline(db, job).detail
+    assert sessions.specs[0].env(environment_tree({"a.py": ""})) is None
+
+
+def test_only_open_tasks_get_an_environment(db, make):
+    sessions = FakeSessions(Step(FIX))
+    job, runner = make(FakeGrader(), sessions)         # it would refuse the argument
+    run(db, runner, job)
+    assert sessions.specs[0].env is None
+
+
+def test_the_turn_says_which_packages_it_had(db, make):
+    job, runner = make(FakeGrader(), FakeSessions(Step(FIX, environment="abc")))
+    run(db, runner, job)
+    assert db.execute("SELECT result->>'environment' AS e FROM attempts ORDER BY created_at LIMIT 1").fetchone()["e"] == "abc"
 
 
 def test_stall_freezes_best_then_rejected(db, make, home, perf):

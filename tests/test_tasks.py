@@ -198,7 +198,7 @@ OPEN_TOML = """
 kind = "open"
 repo = "repo"
 base_commit = "0123456789abcdef0123456789abcdef01234567"
-image = "swarm-task-python:2"
+image = "swarm-task-python:3"
 allowed_paths = ["**"]
 [checks]
 build = "true"

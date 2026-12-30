@@ -3,7 +3,7 @@
 kind = "bugfix"
 repo = "repo"
 base_commit = "8a3ed12b37fdf0236d3e832895ed2c2c66c32526"
-image = "swarm-task-python:2"
+image = "swarm-task-python:3"
 allowed_paths = ["temperature.py"]
 protected = ["tests/**", "README.md"]
 

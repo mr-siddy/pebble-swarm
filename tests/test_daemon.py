@@ -90,7 +90,7 @@ class FakeRunnerConfig:
     home: Path
     gateway_url: str
     network: str
-    agent_image: str = "swarm-agent:1"
+    agent_image: str = "swarm-agent:2"
     poll_s: float = 15.0
     max_parallel_sessions: int = 2
     owner_tokens: dict = field(default_factory=dict)

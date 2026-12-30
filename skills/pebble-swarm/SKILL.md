@@ -59,7 +59,7 @@ fix-slug/
 kind = "bugfix"
 repo = "/absolute/path/to/project"
 base_commit = "output of: git rev-parse HEAD"
-image = "swarm-task-python:2"
+image = "swarm-task-python:3"
 allowed_paths = ["slug.py"]      # for a package: ["shop/**"]. A patch that changes anything else is rejected
 protected = ["tests/**"]
 

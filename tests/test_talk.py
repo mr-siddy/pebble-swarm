@@ -418,3 +418,10 @@ def test_an_answer_changes_nothing_of_what_an_agent_did(three, client, db):  # n
     r = client.post(f"/chats/{three.chat}/messages", json={"text": "Two"})
     assert r.status_code == 200 and r.json()["job_id"], r.text
     assert store.swarm_view(db, UUID(r.json()["job_id"])).rounds[0].work == (("Flint", "Done."), ("Opal", ""))
+
+
+@pytest.mark.parametrize("has, path", [({}, None), ({"say": {"names": ["Opal"]}}, session.PATHS), ({"note": {"most": 1}}, session.PATHS), ({"log": "read"}, session.PATHS)])
+def test_each_of_the_commands_is_found(has, path):
+    talks = session.Conversation(Path("x"), **has)
+    assert bool(talks.commands()) == bool(has)
+    assert session._variables(type("Spec", (), {"talk": talks}), None).get("PATH") == path

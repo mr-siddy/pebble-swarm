@@ -344,3 +344,18 @@ def test_decide_properties(v, min_hold):
 def _screened_digests(v: JobView) -> set[str]:
     return {s.patch_digest for s in v.sessions
             if s.patch_digest and not s.lost and s.screen_verdict in (PASS, INC, RPERF)}
+
+
+def test_the_agent_hears_what_its_patch_broke_in_the_project():
+    def why(verdict, **metrics):
+        return strategy.failure(sess(1, verdict, metrics=metrics))
+    ok = {"name": "npm test", "folder": ".", "ok": True, "before": True, "changed_by_patch": False, "tail": ""}
+    broken = ok | {"name": "npm run build", "folder": "web", "ok": False, "tail": "Unexpected token"}
+    passed = {"build": {"exit_code": 0}, "visible": {"tested": True, "executed": 1}}
+    lines = why("rejected:build", **passed, checks={"list": [ok, broken, broken | {"before": False, "name": "x"}, broken | {"changed_by_patch": True, "name": "y"}]})
+    assert lines == ["reason: `npm run build` (in web) worked before and fails now", "it printed:\n~~~\nUnexpected token\n~~~"]
+    lines = why("rejected:correctness", **passed, app={"started": False, "before": True, "command": "python3 app.py", "tail": ""})
+    assert lines == ["reason: the project started before and does not now (`python3 app.py`)"]
+    assert why("rejected:build", environment={"key": "k", "ok": False, "reason": "No matching version"}) == ["reason: No matching version"]
+    # packages that could not be installed before either are not why a Python file does not compile
+    assert why("rejected:build", environment={"key": "k", "ok": False, "reason": "x"}, build={"reason": "SyntaxError"}) == ["reason: SyntaxError"]
