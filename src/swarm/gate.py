@@ -28,6 +28,8 @@ from pathlib import Path
 
 FILE_MODES = {"100644": 0o644, "100755": 0o755}  # the only modes a candidate may produce
 DELETED = "000000"
+# control characters, other line ends, and what turns the direction of writing: a name with these does not read as it is
+_UNSEEN = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
 MAX_PATCH_BYTES = 8 * 1024 * 1024
 GIT_TIMEOUT_S = 120
 KEEP_TREE_S = 120.0       # a built tree that nobody asked for since is dropped after this
@@ -133,6 +135,16 @@ def _violation(c: Change, allowed: tuple[str, ...], protected: tuple[str, ...]) 
     return None
 
 
+def _odd_name(repo: Path, base: str, changes: tuple[Change, ...]) -> str | None:
+    """A name that does not read as it is, unless the project has it already, also elsewhere."""
+    odd = {part: c.path for c in changes if c.status == "A" for part in c.path.split("/") if _UNSEEN.search(part)}
+    if odd:
+        there = _git(repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", base).stdout.decode("utf-8", "surrogateescape")
+        for known in {part for path in there.split("\0") for part in path.split("/")}:
+            odd.pop(known, None)
+    return f"the name of the new file {next(iter(odd.values()))!r} has signs that nobody can see" if odd else None
+
+
 class _Trees:
     """The trees built last, for a short time: agents that start together, and the checks of what they start from,
     all need the same one. The result depends only on the key. Two that ask at once wait for one build."""
@@ -202,6 +214,8 @@ def _build_candidate(repo: Path, base: str, patch: bytes, allowed: tuple[str, ..
             reason = _violation(c, allowed, protected)
             if reason:
                 return GateResult("rejected:gate", reason, changes)
+        if reason := _odd_name(repo, base, changes):
+            return GateResult("rejected:gate", reason, changes)
         tree = _git(repo, "write-tree", env=env).stdout.decode().strip()
         return GateResult(None, None, changes, tree, tree_archive(repo, tree, env))
 

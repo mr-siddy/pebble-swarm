@@ -144,6 +144,9 @@ def test_every_kind_of_agent_works_and_another_one_checks(swarmd, fake_stack, tm
     assert any(v.get("context") and v.get("box", "").startswith("swarm-agent-") and v.get("memory_used") for v in seen), seen[-3:]
     v, w = a["vitals"], b["vitals"]
     assert (v["input"], v["output"], v["calls"]) == (1500, 120, 2) and v["context"] == 620 and v["memory"] > 0
+    with psycopg.connect(swarmd.database_url, row_factory=dict_row) as conn:
+        kept = conn.execute("SELECT result FROM attempts WHERE id = ANY(%s::uuid[]) ORDER BY created_at", ([a["id"], b["id"]],)).fetchall()
+    assert [(x["result"]["cli"], len(x["result"]["prompt_sha256"])) for x in kept] == [(v["program"], 64), (w["program"], 64)]
     assert v["program"][0].isdigit() and w["program"][0].isdigit() and w["input"] and 0 < w["compact_at"] < w["window"]
     assert any(x["vitals"].get("compact_at", 0) > 100_000 for x in d["attempts"] if x["source"] == "one")
     # who told whom what

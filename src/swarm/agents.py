@@ -42,7 +42,7 @@ OUTPUT_PATHS = {"claude": "/work/cli-output.json", "codex": "/work/cli-output.js
 LOGIN_DIR = "/login"            # a subscription's login volume (swarm.logins)
 LEASE_ENV = "SWARM_LEASE_TOKEN"
 SUMMARY_LIMIT = 48 * 1024
-MAX_PROMPT_BYTES = 100_000       # one argv entry is capped at 128 KiB by Linux (MAX_ARG_STRLEN)
+MAX_PROMPT_BYTES = 120_000       # one argv entry is capped at 128 KiB by Linux (MAX_ARG_STRLEN)
 # api mode: Claude Code's max_tokens per request (CLAUDE_CODE_MAX_OUTPUT_TOKENS). The gateway
 # reserves max_tokens at worst case against the session's hold, and newer models default to 128k
 # (about $1.28 a request at $10/Mtok output), more than a session's hold under a small cap. Same

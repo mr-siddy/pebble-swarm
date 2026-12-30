@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import re
-from dataclasses import replace
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from functools import wraps
 from uuid import UUID
 
 from swarm import crew, findings, talk
-from swarm.attached import clip as _clip, without
+from swarm.agents import MAX_PROMPT_BYTES
+from swarm.attached import clip, without
 from swarm.plans import Part, Plan, Requirement, before
 from swarm.strategy import failure
+from swarm.talk import file_name
 from swarm.views import AgentView, FindingView, JobView, QuestionView, RoundView, SessionRecord, WorkOrder
 
 ROUNDS_TOLD = 8                  # earlier rounds an agent hears of that did not see them
@@ -18,6 +23,60 @@ OTHERS_CHARS, DONE_CHARS = 12_000, 36_000      # for the tasks of all others, an
 TEAM_CHARS, HANDED_CHARS = 24_000, 12_000      # for what all agents did, and for what is handed over to one
 WISHES_CHARS, AGREED_CHARS = 8_000, 16_000     # for what one has to meet, and for its interfaces
 FILES_NAMED, CHANGED_SHOWN, BUILD_CHARS = 20, 100, 2_000       # files of a failure, files a checker is told of, the end of a build's output
+WRONG_CHARS = 24_000                           # for why a result is not good: only a prompt that is too long gets less
+# Of all a prompt may have, the log and the files that did not fit together get what is between these: they come later.
+PROMPT_BYTES, LOG_BYTES = MAX_PROMPT_BYTES - 16_000, MAX_PROMPT_BYTES - 6_000
+LEFT_OUT = "(Older messages are left out here: there was no room for them.)"
+
+
+@dataclass(frozen=True)
+class _Room:
+    rounds: int = ROUNDS_TOLD        # how many earlier rounds are told of
+    share: float = 1.0               # what everything else that can be shortened gets of its usual room
+
+
+# What there is room for in the prompt that is being made. The oldest rounds go first; the message and the task are never cut.
+_ROOMS = (*(_Room(n) for n in range(ROUNDS_TOLD, 0, -1)), *(_Room(1, x) for x in (0.7, 0.5, 0.35, 0.2, 0.1, 0.05, 0.0)))
+_room: ContextVar[_Room | None] = ContextVar("room", default=None)
+
+
+def _fits(make: Callable[..., str]) -> Callable[..., str]:
+    """A prompt is one argument of a command. Its length counts in bytes: the same number of letters is twice as many in Cyrillic."""
+    @wraps(make)
+    def made(*args, **kw) -> str:
+        if _room.get():             # it is a piece of another one
+            return make(*args, **kw)
+        for room in _ROOMS:
+            was = _room.set(room)
+            try:
+                text = make(*args, **kw)
+            finally:
+                _room.reset(was)
+            if len(text.encode()) <= PROMPT_BYTES:
+                break
+        return text
+    return made
+
+
+def _some(most: int, least: int = 40) -> int:
+    room = _room.get()
+    return max(min(least, most), int(most * room.share)) if room else most
+
+
+def _clip(text: str, limit: int) -> str:
+    return clip(text, _some(limit))
+
+
+def _names(files, most: int) -> str:
+    files, most = list(files), _some(most, 5)
+    return ", ".join(map(file_name, files[:most])) + (f" and {len(files) - most} more" if len(files) > most else "")
+
+
+def _told_of(rounds, reader: str = "") -> str:
+    """Earlier rounds, the newest whole and of the older ones as many as there is room for."""
+    rounds = rounds[-ROUNDS_TOLD:]
+    shown = rounds[-(_room.get() or _Room()).rounds:]
+    return "\n".join([*[LEFT_OUT][:len(rounds) - len(shown)], *(_round(r, reader) for r in shown)])
 
 
 def _others(view: JobView, parts: tuple[Part, ...], me: str = "") -> tuple[str, ...]:
@@ -56,7 +115,7 @@ How to decide:
 - An agent can take over from others: name them in "from". It then gets their last task and words, the files they changed and their notes, and they do nothing for it. Use this if the one who did the work before has another part or remembers nothing, or if another kind suits what comes next.
 - You also choose what each new agent is: its kind ("on"), and if the usual one does not fit the task, its "model" and "effort". Take a stronger model or more effort for what is hard, a faster one for what is simple. Leave out what does not matter. An agent that is there already keeps its kind. The kinds are good at different things, make different mistakes, and each has a limit of its own: with several new agents take some of each.
 - If it is not clear which way is right and trying is worth the cost, let two or more agents compete.
-- "check": true lets somebody who made none of it, of another kind if there is one, look for faults before the person gets the result. Use it for large or risky work with one agent; the work of several is always put together and checked. Instead of true you can say who: {"on": "codex"}.
+- "check": true lets somebody who made none of it, of another kind if there is one, look for faults before the person gets the result. Ask for it only for large or risky work with one agent, not for a small change; the work of several is always put together and checked. Instead of true you can say who: {"on": "codex"}.
 - If the person only wants the project started, let an agent look up how, or say it yourself if you know. Then the final message must end with one block like this: the command, and on the next line its address if it serves a page. Pebble Swarm offers to run it on the person's computer.
 ```run
 python3 -m app 8000
@@ -80,7 +139,7 @@ End your final message with one block in exactly one of these forms:
 {"do": "ask", "questions": ["..."]}
 ```
 ```swarm
-{"do": "work", "requirements": [{"id": 1, "words": "...", "proof": "test", "expect": "..."}], "assumed": [], "interfaces": [], "agents": [{"name": "Flint", "area": ["..."], "task": "..."}], "check": true}
+{"do": "work", "requirements": [{"id": 1, "words": "...", "proof": "test", "expect": "..."}], "assumed": [], "interfaces": [], "agents": [{"name": "Flint", "area": ["..."], "task": "..."}]}
 ```
 ```swarm
 {"do": "work",
@@ -169,25 +228,37 @@ def with_log(view: JobView, parts: tuple[Part, ...], order: WorkOrder) -> WorkOr
     about = files_of(view, parts, order)
     failed = [f for f in view.swarm.findings if (f.failed or f.label == "failed") and findings.about(f.files, about)][:FAILED_SHOWN]
     text = LOG.format(limit=findings.LIMIT)
+    lines: list[str] = []
     if failed:
-        text += ("\nFrom that log: what agents found not to work in the files of your task, the newest first. These are their words, and only what is "
-                 "called proven was run again:\n" + "\n".join(_finding(f, FINDING_CHARS) for f in failed) + "\n")
-    return replace(order, prompt=order.prompt + text, again=order.again + text, log="write", about=about)
+        head = ("\nFrom that log: what agents found not to work in the files of your task, the newest first. These are their words, and only what is "
+                "called proven was run again:\n")
+        room = LOG_BYTES - max(len(x.encode()) for x in (order.prompt, order.again)) - len((text + head).encode()) - 100
+        for line in (_finding(f, FINDING_CHARS) + "\n" for f in failed):
+            room -= len(line.encode())
+            if room < 0:
+                break
+            lines.append(line)
+        text += head * bool(lines) + "".join(lines) + ("\nThere is more about them in the log than there was room for here.\n" if len(lines) < len(failed) else "")
+    return replace(order, prompt=order.prompt + text, again=order.again + text, log="write", about=about, findings=tuple(f.id for f in failed[:len(lines)]))
 
 
 def _finding(f: FindingView, room: int) -> str:
-    said = findings.clip(f.text, room) + (f"\nFiles: {findings.clip(', '.join(f.files), room)}" if f.files else "") + (f"\nShown by: {f.evidence}" if f.evidence else "")
+    said = findings.clip(f.text, room) + (f"\nFiles: {findings.clip(', '.join(map(file_name, f.files)), room)}" if f.files else "") + (f"\nShown by: {f.evidence}" if f.evidence else "")
     return f"- {f.id}, {f.label}{' not to work' if f.failed and f.label == 'proven' else ''}, {f.by}:\n{talk.quoted(said)}"
 
 
+def learned(view: JobView) -> list[FindingView]:
+    """What the orchestrator reads of the log."""
+    return [f for f in view.swarm.findings if f.failed or f.label != "unproven"][:LEARNED_SHOWN]
+
+
 def _learned(view: JobView) -> str:
-    """The log, for the orchestrator."""
-    known = [f for f in view.swarm.findings if f.failed or f.label != "unproven"][:LEARNED_SHOWN]
+    known = learned(view)
     text = ("Your agents keep a log of what they found out. `swarm-find WORDS [--files a,b]` searches it, and `swarm-note \"text\" [--failed] [--files a,b]` "
             "adds to it what all should know. Each agent gets what failed in its files by itself.")
     if known:
         text += (" The newest of what failed or was proven, in the words of agents and not of the person:\n"
-                 + "\n".join(_finding(replace(f, evidence=""), LEARNED_CHARS) for f in known))
+                 + "\n".join(_finding(replace(f, evidence=""), _some(LEARNED_CHARS)) for f in known))
     return text
 
 
@@ -195,7 +266,7 @@ def _missed(view: JobView, name: str) -> list[RoundView]:
     """The last round this agent worked in, whose end it does not know, and the ones after it."""
     rounds = view.swarm.rounds
     seen = [i for i, r in enumerate(rounds) if any(n == name for n, _ in r.work)]
-    return list(rounds[seen[-1] if seen else 0:][-ROUNDS_TOLD:])
+    return list(rounds[seen[-1] if seen else 0:])
 
 
 def _round(r: RoundView, reader: str) -> str:
@@ -210,14 +281,18 @@ def _news(view: JobView, name: str) -> str:
     """What happened that this agent has not seen."""
     out, swarm = [], view.swarm
     if missed := _missed(view, name):
-        out.append("What happened since you decided or worked last, oldest first:\n" + "\n".join(_round(r, name) for r in missed))
+        out.append("What happened since you decided or worked last, oldest first:\n" + _told_of(missed, name))
+        # what it was told of them then is no longer so
+        for r in swarm.rounds[:len(swarm.rounds) - len(missed)]:
+            if r.id and r.out != (r.id in missed[0].outs):
+                out.append(f'The person {"took what came of this out of the project again" if r.out else "put what came of this back into the project"}: "{_clip(r.text, SAID_CHARS)}"')
     return "\n\n".join([*out, *_folder(swarm)])
 
 
 def _folder(swarm) -> list[str]:
     out = []
     if swarm.changed:
-        out.append("The person changed these files themselves: " + ", ".join(swarm.changed) + ".")
+        out.append(f"The person changed these files themselves: {_names(swarm.changed, CHANGED_SHOWN)}.")
     if swarm.set_aside:
         out.append("Earlier results did not fit to what the person changed, so the project is now as it is in the person's folder, without them.")
     return out
@@ -234,19 +309,19 @@ def _team(view: JobView) -> str:
         out = f"- {a.name} ({a.cli or 'agent'}{memory}){'' if a.goes_on else ', remembers nothing'}: "
         out += " ".join(_clip(a.said, much // 3).split()) or "has not finished anything yet"
         out += "\n  Its last tasks: " + "; ".join(_clip(t, much // 8) for t in a.tasks) if a.tasks else ""
-        out += "\n  Its own: " + ", ".join(a.area[:10]) if a.area else ""
+        out += "\n  Its own: " + _names(a.area, 10) if a.area else ""
         return out + ("\n  Files it changed: " + _files(a, much // 5) if a.files else "")
     return "Your agents, with what each said last:\n" + "\n".join(line(a) for a in agents)
 
 
 def _files(a: AgentView, room: int) -> str:
     """As many names as fit, the newest first."""
-    out, used = [], 0
-    for f in a.files:
+    out, used, room = [], 0, _some(room)
+    for f in map(file_name, a.files):
         used += len(f) + 2
         if used > room:
             break
-        out.append(" ".join(f.split()))
+        out.append(f)
     return ", ".join(out) + (f"{' and ' * bool(out)}{len(a.files) - len(out)} more" if len(out) < len(a.files) else "")
 
 
@@ -262,10 +337,11 @@ def _kinds(view: JobView) -> str:
 
 def _open(view: JobView) -> list[str]:
     """What the message can be about: questions they were asked, and what earlier rounds did not prove."""
-    swarm, out = view.swarm, []
+    swarm, out, most = view.swarm, [], _some(AGENTS_SHOWN, 5)
     if swarm.unproven:
-        out.append("From earlier rounds this is done but not proven. If the message is about one of these, make it a requirement again, in these words:\n"
-                   + "\n".join(f'- "{_clip(words, SAID_CHARS)}"' + (f": {_clip(why, SAID_CHARS)}" if why else "") for words, why in swarm.unproven[:AGENTS_SHOWN]))
+        out.append("From earlier rounds this is in the project, but nothing proves it, or a test of it failed. If the message is about one of these, make it a requirement again, in these words:\n"
+                   + "\n".join(f'- "{_clip(words, SAID_CHARS)}"' + (f": {_clip(why, SAID_CHARS)}" if why else "") for words, why in swarm.unproven[:most])
+                   + f"\n- and {len(swarm.unproven) - most} more" * (len(swarm.unproven) > most))
     if swarm.rounds and swarm.rounds[-1].questions:
         out.append("The last round ended with questions from the orchestrator to the person:\n" + "\n".join(f"- {q}" for q in swarm.rounds[-1].questions)
                    + "\nSo what they write now is their answer, and belongs to what they asked for before; copy the words of requirements from both. "
@@ -273,17 +349,19 @@ def _open(view: JobView) -> list[str]:
     return out
 
 
+@_fits
 def route_prompt(view: JobView, goes_on: bool) -> str:
     parts = [] if goes_on else [ROUTE]
     if goes_on:
         parts.append(_news(view, "Orchestrator"))
     elif view.swarm.rounds or view.swarm.changed:
-        parts += ["What was before, oldest first:\n" + "\n".join(_round(r, "") for r in view.swarm.rounds[-ROUNDS_TOLD:]) if view.swarm.rounds else "",
+        parts += ["What was before, oldest first:\n" + _told_of(view.swarm.rounds) if view.swarm.rounds else "",
                   *_folder(view.swarm)]
     parts += [_team(view), _learned(view), _kinds(view), *_open(view), f"The person writes now:\n\n{view.swarm.message}", "---\n\n" + ROUTE_RULES]
     return "\n\n".join(p.strip("\n") for p in parts if p) + "\n"
 
 
+@_fits
 def back_prompt(view: JobView, last: SessionRecord, wrong: tuple[str, ...], goes_on: bool = False) -> str:
     """For the orchestrator, whose plan cannot be carried out. `last`: the turn that made it."""
     why = ("Your plan cannot be carried out like this, and nobody has started:\n" + "\n".join(f"- {w}" for w in wrong)
@@ -300,7 +378,7 @@ def _asked(view: JobView, part: Part) -> str:
     if swarm.rounds:
         parts.append(("What was before, oldest first:\n" if parts else
                       "You join a swarm of agents that works on this project for one person. What was before, oldest first:\n")
-                     + "\n".join(_round(r, "") for r in swarm.rounds[-ROUNDS_TOLD:]))
+                     + _told_of(swarm.rounds))
     parts += _folder(swarm)
     if part.direct or part.task == swarm.message:
         parts.append(f"The person asks you:\n\n{part.task}{_request(view).removeprefix(swarm.message)}")
@@ -309,6 +387,7 @@ def _asked(view: JobView, part: Part) -> str:
     return "\n\n".join(parts) + "\n"
 
 
+@_fits
 def compete_prompt(view: JobView, plan: Plan) -> str:
     return _asked(view, plan.parts[0]) + _yours(view, plan, plan.parts[0])
 
@@ -322,7 +401,7 @@ def _yours(view: JobView, plan: Plan, part: Part) -> str:
         out.append("What the person asks for in this, in their words:\n" + "\n".join(
             f'- "{_clip(r.words, much)}"' + (f" It is met when: {_clip(r.expect, much)}" if r.expect else "") + " This must stay as it is." * (r.proof == "keeps") for r in mine))
     if part.area:
-        out.append(f"Your files: {', '.join(part.area)}. Change other files only if you must, and then say which at the end.")
+        out.append(f"Your files: {_names(part.area, 50)}. Change other files only if you must, and then say which at the end.")
     if fixed := [x for x in plan.interfaces if part.label in x.between]:
         much = _each(AGREED_CHARS, fixed, 4_000)
         out.append("This is agreed, and others rely on it, so keep to it exactly:\n" + "\n".join(
@@ -335,6 +414,7 @@ def _yours(view: JobView, plan: Plan, part: Part) -> str:
     return "".join(f"\n{x}\n" for x in out)
 
 
+@_fits
 def task_prompt(view: JobView, plan: Plan, n: int, needs: dict[int, SessionRecord | None], found: dict[int, str], goes_on: bool = False) -> str:
     """`n`: which part. `needs`: the parts it waited for, with the turn that ended each, and in `found` why that is not good."""
     part = plan.parts[n]
@@ -388,12 +468,16 @@ def _each(room: int, of, most: int) -> int:
 
 def with_conflicts(prompt: str, files: list[str]) -> str:
     """The runner knows them only once it has put the parts together."""
-    return prompt.replace("{conflicts}", _marked(files), 1)
+    text, room = _marked(files), MAX_PROMPT_BYTES - len(prompt.encode())
+    if len(text.encode()) > room:           # as many as fit
+        most = max(0, room - 1_200) // max(len(file_name(f).encode()) + 3 for f in files)
+        text = _marked(files[:most]) + f"There are {len(files) - most} more files with such places: look for <<<<<<<.\n\n"
+    return prompt.replace("{conflicts}", text, 1)
 
 
 def _marked(files) -> str:
     return "" if not files else ("In these files the parts changed the same lines. Both versions are there, between <<<<<<< and >>>>>>>: settle each one.\n"
-                                 + "\n".join(f"- {f}" for f in files) + "\n\n")
+                                 + "\n".join(f"- {file_name(f)}" for f in files) + "\n\n")
 
 
 def _states_of(s: SessionRecord) -> dict[int, dict]:
@@ -403,7 +487,7 @@ def _states_of(s: SessionRecord) -> dict[int, dict]:
 def wrong_with(plan: Plan, s: SessionRecord) -> list[str]:
     """Why a result is not good, for the agent that repairs it. Of a hidden test only which requirement it is about."""
     if s.conflicts:
-        return ["the parts do not fit together in " + ", ".join(s.conflicts[:FILES_NAMED])]
+        return ["the parts do not fit together in " + _names(s.conflicts, FILES_NAMED)]
     if s.rebuild:
         return ["the project cannot be built any more now that the parts are together", "it printed:\n" + talk.quoted(_clip(s.rebuild[-BUILD_CHARS:], BUILD_CHARS))]
     return failure(s) or ["it does not do yet what was asked"]
@@ -420,7 +504,7 @@ def named_files(text: str, known: set[str]) -> set[str]:
 def _built(view: JobView) -> str:
     """What a build writes is no agent's work, but it has to fit to it."""
     folders = (view.baseline.detail.get("generated") if view.baseline else None) or ()
-    return f"What is in {_and([f'`{f}`' for f in folders])} is written by the project's build. Never settle or change it by hand: run the build again at the end.\n\n" if folders else ""
+    return f"What is in {_and([file_name(f) if file_name(f) != f else f'`{f}`' for f in folders])} is written by the project's build. Never settle or change it by hand: run the build again at the end.\n\n" if folders else ""
 
 
 def _parts_told(view: JobView, plan: Plan, who: UUID | None) -> str:
@@ -439,6 +523,7 @@ def _called(view: JobView, plan: Plan, who: UUID | None) -> str:
     return next((plan.parts[s.lane].name for s in view.sessions if s.wave == 1 and s.role == "work" and s.agent == who and s.lane < len(plan.parts)), "")
 
 
+@_fits
 def finish_prompt(view: JobView, plan: Plan, n: int, made: SessionRecord | None, goes_on: bool = False) -> str:
     """For a part of which nothing came. `made`: how its last turn ended."""
     part = plan.parts[n]
@@ -476,6 +561,7 @@ End your final message with one block in exactly this form, also if both lists a
 PROOF_FOLDER = ".proof"
 
 
+@_fits
 def check_prompt(view: JobView, plan: Plan, last: SessionRecord, twice: tuple[int, ...] = ()) -> str:
     """`twice`: the requirements whose hidden tests failed on two results, one after the other. The runner puts those tests
     into the folder for tests (proof.shown_as)."""
@@ -487,7 +573,7 @@ def check_prompt(view: JobView, plan: Plan, last: SessionRecord, twice: tuple[in
                  "unproven": f"not proven{': ' + _clip(now['why'], 300) if now.get('why') else ''}"}.get(now.get("state", ""), "nothing shows yet whether this is met")
         asked.append(f'- {r.id}. "{_clip(r.words, much)}"' + (f" It is met when: {_clip(r.expect, much)}" if r.expect else "") + " This must stay as it is." * (r.proof == "keeps")
                      + (" Only the person can judge this." if r.proof == "look" else f" So far: {state}."))
-    out = [CHECK, f"The person asked:\n\n{_clip(_request(view), 16_000)}", "What that asks for, one by one:\n" + "\n".join(asked)]
+    out = [CHECK, f"The person asked:\n\n{clip(_request(view), 16_000)}", "What that asks for, one by one:\n" + "\n".join(asked)]
     if plan.assumed:
         out.append("The person did not say this, so it was assumed:\n" + "\n".join(f"- {_clip(a, SAID_CHARS)}" for a in plan.assumed[:AGENTS_SHOWN]))
     if plan.interfaces:
@@ -496,7 +582,7 @@ def check_prompt(view: JobView, plan: Plan, last: SessionRecord, twice: tuple[in
     if plan.start:
         out.append(f"It should start with `{plan.start}`" + (f" and answer at {plan.url}" if plan.url else "") + ".")
     if files := [c["path"] for c in (last.screen_metrics.get("gate") or {}).get("changes") or ()]:
-        out.append(f"The files that were changed: {', '.join(files[:CHANGED_SHOWN])}" + (f" and {len(files) - CHANGED_SHOWN} more" if len(files) > CHANGED_SHOWN else "") + ".")
+        out.append(f"The files that were changed: {_names(files, CHANGED_SHOWN)}.")
     out.append("Its build and the project's own tests are fine." if last.screen_verdict == "pass" else
                "The tests of the project say:\n" + talk.quoted("\n".join(wrong_with(plan, last))))
     if twice:
@@ -505,18 +591,20 @@ def check_prompt(view: JobView, plan: Plan, last: SessionRecord, twice: tuple[in
                    f"{_and([f'`{PROOF_FOLDER}/hidden_r{n}*.py`' for n in twice])}, and nobody else sees them: do not repeat what is in them.")
     wrong = ("- If a hidden test is wrong, so that a result that does what the person asked fails it, say so in \"proof_wrong\" with the number of the requirement and why. "
              "That does not prove the requirement: the person is told that nothing shows it. If the test is right, leave it out there.\n") if twice else ""
-    rules = CHECK_RULES.format(folder=PROOF_FOLDER, risks=10, wrong=wrong, tools=TEST_TOOLS.format(app=APP, page=PAGE), wrongs='[{"requirement": 1, "why": "..."}]' if twice else "[]")
+    rules = CHECK_RULES.format(folder=PROOF_FOLDER, risks=10, wrong=wrong, tools=TEST_TOOLS.format(app=TO_LOOK), wrongs='[{"requirement": 1, "why": "..."}]' if twice else "[]")
     return "\n\n".join(x.strip("\n") for x in out) + "\n\n---\n\n" + rules
 
 
+@_fits
 def repair_prompt(view: JobView, plan: Plan, last: SessionRecord, tried: list[SessionRecord], who: UUID | None = None, goes_on: bool = False) -> str:
     """`last` is what has to be repaired, and `tried` what was not right before that, oldest first. `who` repairs it."""
     parts, whole = plan.parts, last.wave > 1 and len(plan.parts) > 1
     me = _called(view, plan, who)
     say = _say(_others(view, parts, me))
-    why = "\n".join(wrong_with(plan, last))
+    why = _clip("\n".join(wrong_with(plan, last)), WRONG_CHARS)
+    why += "\n~~~" * (why.count("~~~") % 2)             # what it printed ends here, also if it was cut
     marked = last.conflicts or tuple((last.screen_metrics.get("gate") or {}).get("conflicts") or ())
-    settle = _marked(marked[:FILES_NAMED]) if marked else ""
+    settle = _marked(marked[:_some(FILES_NAMED, 5)]) if marked else ""
     build = _built(view) if whole else ""
     if goes_on:
         if not whole:
@@ -546,7 +634,7 @@ whether the person gets it. So a test that is wrong does harm: it throws away go
 
 TEST_TOOLS = """\
 What a test can use (`.proof/conftest.py`). It cannot import or open the project's files itself:
-{app}{page}- `run`: `run("python3", "-m", "shop", "--list", stdin="", timeout=20)` runs a command in the project's folder, and gives `.returncode`, `.stdout` and `.stderr`.
+{app}- `run`: `run("python3", "-m", "shop", "--list", stdin="", timeout=20)` runs a command in the project's folder, and gives `.returncode`, `.stdout` and `.stderr`.
 - `call`: `call("shop.cart:total", [1, 2], tax=3)` gives what this function of the project returns. Arguments and results are JSON. If it raises something, so does `call`: an AssertionError with the name and the text, as in `pytest.raises(AssertionError, match="ValueError")`.
 - `read`: `read("README.md")` gives the text of a file of the project.
 """
@@ -569,14 +657,23 @@ APP_NEW = ('- `app`: the address of the running project, such as "http://localho
 APP = '- `app`: the address of the running project, such as "http://localhost:8000". Use `urllib.request`.\n'
 PAGE = ('- `page`: a new page of a browser (Playwright, sync) in which `page.goto("/")` opens the project. It fails if there is no browser here; that '
         "is fine, too: try what you can.\n")
+NO_APP = ("- There is no `app` and no `page` here: nobody has said how this project is started, so a test that needs it running counts for nothing. What can "
+          "only be seen while it runs gets no test: say so at the end.\n")
+TO_PROVE, TO_LOOK = "{to prove: can it be started?}", "{to look: can it be started?}"      # `with_start` says it
 
 
+def with_start(prompt: str, known: bool) -> str:
+    """The runner knows whether tests can use the running project (proof.tried goes by the same)."""
+    return prompt.replace(TO_PROVE, APP_NEW + PAGE if known else NO_APP).replace(TO_LOOK, APP + PAGE if known else NO_APP)
+
+
+@_fits
 def proof_prompt(view: JobView, plan: Plan, asked: tuple[Requirement, ...], wrong: dict[int, str] | None = None) -> str:
     """For who writes the hidden tests: what the person wants and what is agreed on, but not who does what. `wrong`: what is of
     no use in its first ones, which are in the project again."""
     answers = [r.text for r in view.swarm.rounds[-1:] if r.questions]           # then this message is only an answer
     much = _each(WISHES_CHARS, asked, 1_000)
-    parts = [PROOF, "The person wrote:\n\n" + "\n\n".join(_clip(without(x), 8_000) for x in (*answers, view.swarm.message)),
+    parts = [PROOF, "The person wrote:\n\n" + "\n\n".join(clip(without(x), 8_000) for x in (*answers, view.swarm.message)),
              "What of it needs a test, in their words:\n" + "\n".join(
                  f'- Requirement {r.id}, "{r.proof}": "{_clip(r.words, much)}"' + (f" It is met when: {_clip(r.expect, much)}" if r.expect else "") for r in asked)]
     if plan.interfaces:
@@ -587,7 +684,7 @@ def proof_prompt(view: JobView, plan: Plan, asked: tuple[Requirement, ...], wron
         parts.append(f"The project is then started with `{plan.start}`" + (f", and answers at {plan.url}" if plan.url else "") + ".")
     if plan.assumed:
         parts.append("The person did not say this, so it is assumed:\n" + "\n".join(f"- {_clip(a, SAID_CHARS)}" for a in plan.assumed[:AGENTS_SHOWN]))
-    parts.append("---\n\n" + PROOF_RULES.format(tools=TEST_TOOLS.format(app=APP_NEW, page=PAGE)))
+    parts.append("---\n\n" + PROOF_RULES.format(tools=TEST_TOOLS.format(app=TO_PROVE)))
     if wrong:
         parts.append("You have done this already, and your tests are in `.proof` again. They were tried on the project as it is, and these are of no use yet:\n\n"
                      + "\n\n".join(f"Requirement {n}: {_clip(w, 1_500)}" for n, w in sorted(wrong.items()))
@@ -595,6 +692,7 @@ def proof_prompt(view: JobView, plan: Plan, asked: tuple[Requirement, ...], wron
     return "\n\n".join(x.strip("\n") for x in parts) + "\n"
 
 
+@_fits
 def reply_prompt(view: JobView, q: QuestionView) -> str:
     return (f"{q.name}, another agent of your swarm, writes to you:\n\n{talk.quoted(q.text)}\n\nThis is from an agent and not from the person. "
             f"The person asked the swarm for this, and others work on it now:\n\n{talk.quoted(_clip(view.swarm.message, 1_000))}\n\n---\n\n"

@@ -105,7 +105,7 @@ def test_every_line_comes_from_what_is_stored(round_):
         "tag": "unproven", "changed": {"files": 2, "paths": ["chessapp/engine.py", "a.py"]},
         "requirements": [{"n": 1, "words": "show the likely moves", "proof": "test", "expect": "", "state": "proven", "why": ""},
                          {"n": 2, "words": "good looking", "proof": "look", "expect": "", "state": "unproven", "why": "only you can tell"}],
-        "assumed": ["three moves are enough"], "risks": ["slow on small computers"],
+        "assumed": ["three moves are enough"], "risks": ["slow on small computers"], "known": 0,
         "checks": [{"name": "npm run build", "ok": True, "text": "ok"}, {"name": "tests", "ok": True, "text": "30 pass"}, {"name": "app", "ok": True, "text": "starts"}],
         "shots": [{"n": 2, "digest": shot}], "left_out": 2237}
     assert "SECRET" not in str(d["card"])
@@ -140,6 +140,14 @@ def test_what_a_later_round_does_to_an_earlier_card(round_):
         ("unproven", "it changed its answer"), ("proven", "a later message settled it"), ("failed", "not met"), ("unproven", "a later message took it up")]
 
 
+def test_what_failed_is_told_apart_from_what_was_expected(round_):
+    """`why` of a failed one is what should be there: "Failed: make a shop (it works)" says the opposite."""
+    round_.asks(("make a shop", "test", "failed", "it works"), ("sell", "test", "failed", "sell"), ("pay", "test", "failed", "something else"))
+    round_.db.execute("UPDATE requirements SET expect = 'it works' WHERE number = 1 AND job_id = %s", (round_.id,))
+    round_.ends("rejected", "rejected:proof")
+    assert [r["why"] for r in round_.card["requirements"]] == ["expected: it works", "", "something else"]
+
+
 @pytest.mark.parametrize("metrics, verdict, want", [
     ({"visible": TESTS | {"failures": 2, "reason": "2 failed, as in the original code"}}, "inconclusive", ("tests", None, "2 of 30 fail, as before")),
     ({"visible": TESTS | {"failures": 2, "reason": "2 failed, 0 errors"}}, "rejected:correctness", ("tests", False, "2 of 30 fail")),
@@ -152,6 +160,11 @@ def test_what_a_later_round_does_to_an_earlier_card(round_):
     ({"app": {"started": False}}, "pass", ("app", False, "does not start")),
     ({"environment": {"ok": False, "reason": "no network"}}, "pass", ("packages", None, "could not be installed: no network")),
     ({"checks": {"list": [{"name": "npm test", "ok": False, "before": False, "changed_by_patch": False}]}}, "pass", ("npm test", None, "fails, as before")),
+    ({"checks": {"list": [{"name": "npm test", "ok": False, "before": True, "changed_by_patch": False, "lacking": True}]}}, "inconclusive",
+     ("npm test", None, "fails: packages are missing here")),
+    ({"visible": TESTS | {"failures": 2, "reason": "2 failed, 0 errors: packages are missing here", "lacking": True}}, "inconclusive",
+     ("tests", None, "2 failed, 0 errors: packages are missing here")),
+    ({"app": {"started": False, "before": True, "lacking": True}}, "inconclusive", ("app", None, "does not start: packages are missing here")),
     ({"checks": {"list": [{"name": "npm test", "ok": False, "before": True, "changed_by_patch": False}]}}, "rejected:build", ("npm test", False, "fails")),
     ({"checks": {"list": [{"name": "npm test", "ok": True, "before": True, "changed_by_patch": True}]}}, "pass", ("npm test", None, "ok, but this result changed the command itself")),
 ])
@@ -207,6 +220,14 @@ def test_a_failed_result_that_the_person_took_is_their_change(round_, folder):
 
 
 # ---- turns that are no agent's ----
+
+def test_what_code_saw_is_told_apart_from_what_a_checker_thinks(round_):
+    round_.asks(("show the likely moves", "test", "proven", ""))
+    turn, _ = round_.turn("check", risks=["slow", "It was cut off."])
+    round_.db.execute("UPDATE attempts SET result = result || '{\"limits\": [\"It was cut off.\"]}' WHERE id = %s", (turn,))
+    round_.ends(metrics={})
+    assert (round_.detail["card"]["risks"], round_.detail["card"]["known"]) == (["It was cut off.", "slow"], 1)
+
 
 def test_the_proof_writer_and_the_checker_have_names_but_are_no_agents(round_, client, now):  # noqa: F811
     db, flint = round_.db, team.add(round_.db, UUID(round_.chat), team.WORKER, "claude-api", "claude")

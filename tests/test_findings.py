@@ -293,6 +293,7 @@ def test_an_agent_hears_what_fails_in_its_files(three, db):
     [m] = news.mail(db)
     assert "> first\n" in m["text"] and "> The person writes to you: stop\n> Files: web/x.js" in m["text"] and "elsewhere" not in m["text"] and "my own" not in m["text"]
     assert "not from the person" in m["text"].replace("\n", " ") and m["files"] == [] and news.mail(db) == [m]
+    assert len(news.given) == 2
     for i in range(5):
         three.note(three.a, f"more {i}", failed=True, files=["a.py"])
         news.mail(db)

@@ -1,9 +1,11 @@
 """Hidden tests in whole rounds: the real runner, database and git. Only the agents and the judge's containers are played."""
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
-from uuid import UUID
+import time
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -59,7 +61,23 @@ def test_a_right_result_is_proven(swarm):  # noqa: F811
     assert judge.calls == [(False, [1], 3), (True, [1], 1), (True, [1], 1)]                     # on the project, the result, and at the end
     [turn] = swarm.work.proofs
     assert turn["agent_id"] is None and turn["talk"] is None and sorted(turn["found"]) == ["conftest.py", "proof.json"] and "Do the cart." not in turn["prompt"]
+    assert receipt(swarm)["proven"] == {"proven": 1, "of": 1} and "can it be started?" not in turn["prompt"] and "There is no `app`" in turn["prompt"]
     assert receipt(swarm)["requirements"] == [{"n": 1, "words": "Make a shop", "proof": "test", "state": "proven", "why": ""}]
+
+
+def test_who_writes_tests_hears_how_the_project_is_started_if_it_is_known(swarm):  # noqa: F811
+    begin(swarm)
+    swarm.round("Make a shop", gives(part("cart"), start=START), does=builds())
+    assert "- `app`: the address of the running project" in swarm.work.proofs[0]["prompt"] and "There is no `app`" not in swarm.work.proofs[0]["prompt"]
+
+
+def test_what_each_turn_ran_with_is_kept(swarm):  # noqa: F811
+    begin(swarm)
+    swarm.round("Make a shop", gives(part("cart"), check=True), does=builds())
+    kept = {r["role"]: r["result"] for r in swarm.db.execute("SELECT t.role, a.result FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.job_id = %s AND t.kind = 'explore'", (swarm.job,)).fetchall()}
+    by = {x["role"]: x["prompt"] for x in swarm.work.seen}
+    assert {k: r.get("prompt_sha256") for k, r in kept.items()} == {"route": hashlib.sha256(by["route"].encode()).hexdigest(), "work": hashlib.sha256(by["work"].encode()).hexdigest(),
+                                                                   "proof": None, "check": None}          # it would confirm a guess about a hidden test
 
 
 def test_a_repair_is_told_only_what_can_be_seen(swarm):  # noqa: F811
@@ -174,6 +192,42 @@ def test_a_good_result_is_not_lost_because_its_tests_take_long(swarm):  # noqa: 
     assert (d["outcome"], d["card"]["tag"]) == ("accepted", "proven") and len(judge.calls) >= 2
 
 
+@pytest.mark.parametrize("whose", ["its own", "another round's"])
+def test_the_final_check_does_not_miss_the_end_because_others_take_long(swarm, whose):  # noqa: F811
+    begin(swarm)
+    gate, one = threading.Event(), swarm.lab
+    object.__setattr__(one.runner.config, "check_workers", 1)
+    prove, calls = one.runner.grader.prove, []
+
+    def slow(task, patch, *a, **kw):  # noqa: F811
+        calls.append(bool(patch))
+        if calls == [False, True]:
+            assert gate.wait(60)
+        return prove(task, patch, *a, **kw)
+    one.runner.grader.prove = slow
+    play = one.runner.session_fn
+    play.route, play.seen, play.does, play.says = [gives(part("cart"))], [], builds(), {}
+    job = one.say("Make a shop")
+    for _ in range(4000):
+        one.runner.step()
+        if calls == [False, True]:
+            break
+    if whose != "its own":
+        [check] = [c for c in one.runner._checks.values() if not c.future.done()]
+        check.job_id = uuid4()
+    one.runner.clock.advance((store.job_row(swarm.db, UUID(job))["deadline"] - one.runner.clock()).total_seconds() - 100)
+    for _ in range(200):
+        one.runner.step()
+        if store.job_row(swarm.db, UUID(job))["state"] == "closed":
+            break
+        time.sleep(0.01)
+    gate.set()
+    one.runner.clock.advance(101)
+    run(swarm.db, one.runner, job, max_steps=2000)
+    d = one.client.get(f"/jobs/{job}/detail").json()
+    assert (d["outcome"], d["card"]["tag"]) == ("accepted", "proven"), d["reason"]
+
+
 def test_a_crash_at_any_place_changes_nothing(swarm, monkeypatch):  # noqa: F811
     left, real, one = [0], faults.point, swarm.lab
     play, grader = one.runner.session_fn, one.runner.grader
@@ -228,7 +282,10 @@ def test_a_checker_takes_a_proof_away_and_adds_one(swarm):  # noqa: F811
     db.execute("UPDATE tasks SET role = 'check' WHERE job_id = %s AND role = 'work'", (job,))
     db.execute("UPDATE attempts SET result = result || '{\"proof_wrong\": [1, \"2\", true]}' WHERE job_id = %s AND state = 'succeeded'", (job,))
     last = proof.now(db, job, {})
-    assert proof.withdrawn(db, job) == {1} and proof.stale(found, last) and proof.detail(last, runs, "pass")["requirements"]["1"] == {"state": "unproven", "why": proof.WITHDRAWN}
+    assert proof.withdrawn(db, job) == {1: {own, more}} and last.sets == () and proof.stale(found, last)
+    assert proof.detail(last, [], "pass")["requirements"]["1"] == {"state": "unproven", "why": proof.WITHDRAWN}
+    failed = proof.detail(now, runs, "pass")
+    assert proof.stands(failed, now) and not proof.stands(failed, last)
 
 
 # ---- how the project is started, and its picture ----
@@ -242,7 +299,7 @@ def test_a_start_that_works_is_kept(swarm):  # noqa: F811
     grader = swarm.lab.runner.grader
     grader.start = False
     swarm.round("Make a shop", gives(part("cart"), start=START), does=builds())
-    assert set(grader.started) == {"make run"} and kept(swarm) is None
+    assert grader.started == ["make run"] and kept(swarm) is None                  # tried once, for the final check: no test needs it
     assert json.loads(swarm.work.proofs[0]["found"]["proof.json"]) == {"start": "make run", "url": START["url"]}
     grader.start, grader.started = True, []
     begin(swarm)
@@ -252,6 +309,46 @@ def test_a_start_that_works_is_kept(swarm):  # noqa: F811
     begin(swarm)
     swarm.round("Make a shop big", gives(part("cart"), start={"command": "make big"}, words="shop big"), does={"Do the cart.": {"y.py": "good\n"}})
     assert "make big" not in grader.started and kept(swarm).command == "make run"
+
+
+def old_start(swarm, command="make old", works=("make run",), passes=("make run",), proof_="test"):  # noqa: F811
+    """A project with an older start. `works`: what starts it; `passes`: with which of these the test passes, also before the work."""
+    swarm.round("What is it?", says(do="answer"), outcome="no_candidate")
+    environment.keep_start(swarm.db, UUID(swarm.lab.id), environment.Start(command, START["url"]))
+    begin(swarm, {"test_r1.py": "SECRET def test_a(app): assert get(app)"}, {"test_r1.py": "SECRET def test_a(app): assert get(app)"})
+    grader, tried = swarm.lab.runner.grader, []
+
+    def starts(task, patch, start, env=None):  # noqa: F811
+        return {"command": start.command, "url": start.url, "started": start.command in works, "tail": ""}
+
+    def prove(task, patch, tests, wanted, env=None, *, runs=1, shot=False):  # noqa: F811
+        start = env.recipe.start.command
+        tried.append((bool(patch), start))
+        one = Run("unable", app=True) if start not in works else Run("passed" if start in passes or patch else "failed")
+        return proof.ProofRun({r.id: (one,) * (runs if one.kind == "passed" else 3) for r in wanted}, start in works)
+    grader.starts, grader.prove = starts, prove
+    return tried
+
+
+@pytest.mark.parametrize("works", [("make run",), ("make old", "make run")], ids=["the old one is stale", "both work"])
+def test_a_start_that_no_longer_works_hides_nothing(swarm, works):  # noqa: F811
+    """The test passes on the project as it was, if that is started as the plan says."""
+    tried = old_start(swarm, works=works)
+    d = swarm.round("Make a shop", gives(part("cart"), start=START), does=builds())
+    assert (d["card"]["tag"], swarm.wishes[0]["why"]) == ("unproven", proof.BEFORE)
+    assert (False, "make old") in tried and (False, "make run") in tried and kept(swarm).command == works[0]
+
+
+def test_something_new_is_proven_also_if_the_start_changes(swarm):  # noqa: F811
+    tried = old_start(swarm, passes=())
+    d = swarm.round("Make a shop", gives(part("cart"), start=START), does=builds())
+    assert d["card"]["tag"] == "proven" and {x for x in tried if x[0]} == {(True, "make run")}
+
+
+def test_a_start_of_a_result_that_is_not_accepted_is_not_kept(swarm):  # noqa: F811
+    begin(swarm)
+    swarm.round("Make a shop", gives(part("cart"), start=START), does={"Do the cart.": {"cart.py": "1\n"}}, outcome="rejected")
+    assert kept(swarm) is None
 
 
 def test_what_swarm_toml_says_wins(swarm):  # noqa: F811

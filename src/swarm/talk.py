@@ -15,6 +15,7 @@ before it answered, its question waits again.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -26,8 +27,10 @@ from swarm.activity import _SECRET
 
 LIMIT = 10                       # messages of one agent in one turn
 MAX_CHARS = 4_000
+NAME_CHARS = 200                 # of a file's name in a prompt
 MAX_FILE = 20_000                # bytes of one in the outbox: MAX_CHARS and the name
 # the agent of an attempt: a message says from which attempt it is
+_PLAIN = re.compile(rf"[\w./@+*?{{}}\[\]()#%=~$-]{{1,{NAME_CHARS}}}", re.ASCII)
 _FROM = "JOIN attempts fa ON fa.id = m.from_attempt JOIN tasks ft ON ft.id = fa.task_id JOIN agents f ON f.id = ft.agent_id"
 
 
@@ -104,6 +107,14 @@ def quoted(text: str) -> str:
 def by_agent(text: str) -> str:
     """The same in the middle of a prompt that says whose words follow: one line cannot look like anything else there."""
     return "\n" + quoted(text) if len(text.strip().splitlines()) > 1 else text
+
+
+def file_name(path: str) -> str:
+    """A file's name in a prompt. Whoever makes a file chooses its name, so one that could be read as words is in quotes and on one line."""
+    if _PLAIN.fullmatch(path):
+        return path
+    said = path if len(path) <= NAME_CHARS else path[:NAME_CHARS] + "…"
+    return '"' + "".join("\\" + c if c in '"\\' else c if c.isprintable() else f"\\u{ord(c):04x}" for c in said) + '"'
 
 
 def _words(name: str, text: str, asked: str | None) -> str:

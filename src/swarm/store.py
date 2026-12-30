@@ -86,6 +86,12 @@ def record_baseline(conn: psycopg.Connection, job_id: UUID, rec: BaselineRecord)
             outbox.emit(conn, "job.baseline", {"job_id": str(job_id), "ok": rec.ok})
 
 
+def renew_baseline(conn: psycopg.Connection, job_id: UUID, rec: BaselineRecord) -> None:
+    """Replace it: the packages it was made with are not those that the judge has now."""
+    conn.execute("UPDATE job_baselines SET ok = %s, check_seconds = %s, visible_tests = %s, detail = %s WHERE job_id = %s",
+                 (rec.ok, rec.check_seconds, rec.visible_tests, Jsonb(dict(rec.detail)), job_id))
+
+
 def baseline(conn: psycopg.Connection, job_id: UUID) -> BaselineRecord | None:
     row = conn.execute("SELECT * FROM job_baselines WHERE job_id = %s", (job_id,)).fetchone()
     return _baseline(row)
@@ -279,7 +285,8 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
     old = {r["agent_id"] for r in conn.execute("SELECT DISTINCT agent_id FROM tasks WHERE agent_id = ANY(%s) AND job_id <> %s",
                                                (list(mine), job_id)).fetchall()}
     rounds = []
-    for r in chats.rounds(conn, now["chat_id"], now["fresh_from"]):
+    before = now["known"] or {}
+    for r in chats.rounds(conn, now["chat_id"], now["fresh_from"], before.get("folder")):
         if r["position"] >= now["position"]:
             break
         work = conn.execute(
@@ -290,7 +297,8 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
         asked = orchestrator.questions(last["said"] or "") if r["outcome_reason"] == "answered" and work and last is work[-1] else ()
         rounds.append(RoundView(r["text"], called.get(r["to_agent"], ""),
                                 tuple((called[w["agent_id"]], orchestrator.without_plan(w["said"] or "")) for w in work if w["role"] != "route" or w is last),
-                                _told(conn, r["job_id"], called), "It ended with these questions to the person." if asked else r["ended"], asked))
+                                _told(conn, r["job_id"], called), "It ended with these questions to the person." if asked else r["ended"], asked,
+                                str(r["job_id"]), r["ended"] == chats.TAKEN_OUT, frozenset(j for j, there in ((r["known"] or {}).get("folder") or {}).items() if not there)))
     facts = now["facts"]
     return SwarmView(attached.noted(now["text"], now["files"], now["position"]), known.get(now["to_agent"]), next((known[m.id] for m in seen if m.kind == team.ORCHESTRATOR), None),
                      tuple(known[m.id] for m in seen if m.kind == team.WORKER and m.id not in mine - old), tuple(rounds[-ROUNDS_KNOWN:]),
@@ -298,7 +306,8 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
                      sources.kinds(conn, mine_are, job["rate_card_version"], at or datetime.now(timezone.utc)), now["picks"],
                      first_new=max((m.nth + 1 for m in members if m.kind == team.WORKER and m.id not in mine - old), default=0),
                      owners=tuple((who and UUID(who), why, fresh) for who, why, fresh in job["plan"]["owners"]) if job["plan"] else None,
-                     unproven=requirements.open_of(conn, now["chat_id"], now["position"]), findings=findings.before(conn, now["chat_id"], now["position"]))
+                     unproven=tuple(map(tuple, before["open"])) if "open" in before else requirements.open_of(conn, now["chat_id"], now["position"]),
+                     findings=findings.before(conn, now["chat_id"], now["position"]))
 
 
 def _did(conn: psycopg.Connection, agents: list[UUID], before: int, objects: Objects | None) -> dict[UUID, dict[str, Any]]:

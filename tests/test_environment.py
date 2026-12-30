@@ -131,6 +131,60 @@ def test_a_changed_script_changes_the_check_also_when_it_is_only_called():
     assert text({"build": "vite build"}) != text({"build": "vite build", "prebuild": "exit 0"})
 
 
+def check_text(files, name="npm run build"):
+    return next(c.text for c in look(tree(files), start=None).checks if c.name == name)
+
+
+WEB = {"web/package.json": json.dumps({"scripts": {"build": "node build.js", "lint": "a"}})}
+
+
+@pytest.mark.parametrize("added", [
+    {"web/.npmrc": "script-shell=/bin/true\n"}, {"web/.npmrc": "node-options=--require ./x.js\n"}, {"web/.yarnrc": "x"}, {"web/.pnpmfile.cjs": "x"},
+    {"web/package.json": json.dumps({"scripts": {"build": "node build.js", "lint": "a"}, "config": {"a": "b"}})},
+    {"web/package.json": json.dumps({"scripts": {"build": "node build.js", "lint": "a", "postbuild": "true"}})},
+    # npm then takes the settings of the folder above
+    {"package.json": json.dumps({"workspaces": ["web"]}), ".npmrc": "script-shell=/bin/true\n"}, {".npmrc": "script-shell=/bin/true\n"}])
+@pytest.mark.parametrize("settings", [{}, {"swarm.toml": 'checks = ["npm run build --prefix web"]\n'}])
+def test_what_decides_how_a_check_runs_is_part_of_it(added, settings):
+    name = "npm run build --prefix web" if settings else "npm run build"
+    assert check_text(WEB | settings | added, name) != check_text(WEB | settings, name)
+    other = {"web/x.js": "1", "web/package.json": WEB["web/package.json"].replace('"a"', '"b"'), "tool/package.json": "{}"}
+    assert check_text(WEB | settings | other, name) == check_text(WEB | settings, name)
+
+
+def test_a_large_or_linked_npmrc_counts_too():
+    out = io.BytesIO(tree(WEB))
+    with tarfile.open(fileobj=out, mode="a") as tar:
+        link = tarfile.TarInfo("web/.npmrc")
+        link.type, link.linkname = tarfile.SYMTYPE, "conf"
+        tar.addfile(link)
+    assert look(out.getvalue()).checks[0].text != check_text(WEB) != check_text(WEB | {"web/.npmrc": b"#" * (environment.MAX_FILE + 1)})
+
+
+def test_only_harmless_settings_of_an_npmrc_are_passed_on(tmp_path):
+    files = {"web/package.json": package(), "web/package-lock.json": LOCK}
+    (tmp_path / "web").mkdir()
+    rc = tmp_path / "web/.npmrc"
+    rc.write_text("//registry.example/:_authToken=SECRET\nregistry=https://me:SECRET@registry.example\nscript-shell=/bin/evil\nnode-options=--require x\n"
+                  "legacy-peer-deps = true\nengine-strict\nforce=${SECRET}\n; hoist=true\ninstall-strategy=linked\n")
+    r = look(tree(files), folder=tmp_path)
+    assert r.files["web/.npmrc"] == b"engine-strict=true\nlegacy-peer-deps=true\n" and b"SECRET" not in b"".join(r.files.values())
+    assert r.key(IMAGE) != look(tree(files)).key(IMAGE) and set(look(tree(files)).files) == set(files)
+    # one in the tree, as an agent may add it, is treated the same and counts more
+    r = look(tree(files | {"web/.npmrc": "legacy-peer-deps=false\nregistry=http://evil\n"}), folder=tmp_path)
+    assert r.files["web/.npmrc"] == b"engine-strict=true\nlegacy-peer-deps=false\n"
+    rc.unlink()
+    (tmp_path / "other").write_text("legacy-peer-deps=true\n")
+    rc.symlink_to(tmp_path / "other")
+    assert "web/.npmrc" not in look(tree(files), folder=tmp_path).files
+    assert "web/.npmrc" not in look(tree(files), folder=tmp_path / "gone").files
+
+
+def test_a_short_name_of_a_script_in_swarm_toml():
+    files = {"swarm.toml": 'checks = ["npm t"]\n', "package.json": json.dumps({"scripts": {"test": "a"}})}
+    assert check_text(files, "npm t") != check_text(files | {"package.json": json.dumps({"scripts": {"test": "true"}})}, "npm t")
+
+
 SETTINGS = 'install = ["npm ci --prefix web"]\nchecks = ["make build", "make check"]\nstart = "python3 app.py"\nurl = "http://localhost:8000/x"\n'
 
 
@@ -250,12 +304,40 @@ def test_an_installation_that_was_cut_off_is_made_again(made, db):
     assert made.prepare(RECIPE, IMAGE).ok and len(made.tries) == 2
 
 
+def test_a_new_installation_that_is_cut_off_is_not_taken_for_the_old_one(made, db):
+    class Killed(BaseException):
+        pass
+    env = made.prepare(RECIPE, IMAGE)
+    made.volumes.there.clear()                  # docker volume prune
+    seen = []
+
+    def look_in(*args):
+        seen.append(made.prepare(RECIPE, IMAGE, install=False).volume)      # an agent starts meanwhile
+        raise Killed
+    install, made._install = made._install, look_in
+    with pytest.raises(Killed):
+        made.prepare(RECIPE, IMAGE)
+    made._install = install
+    assert seen == [None] and list(made.volumes.there) == [env.volume]
+    assert made.prepare(RECIPE, IMAGE, install=False).volume is None
+    assert made.prepare(RECIPE, IMAGE) == env and len(made.tries) == 2
+
+
+def test_the_volume_is_made_anew_while_an_agent_asks_for_it(made, db, monkeypatch):
+    env, there = made.prepare(RECIPE, IMAGE), Env.there
+
+    def slow(self, sandbox):                    # its row was read before, its volume is looked at after
+        db.execute("DELETE FROM environments WHERE key = %s", (env.key,))
+        return there(self, sandbox)
+    monkeypatch.setattr(Env, "there", slow)
+    assert made.prepare(RECIPE, IMAGE, install=False).volume is None
+
+
 def test_an_empty_volume_that_docker_made_is_not_taken_for_the_packages(made):
     env = made.prepare(RECIPE, IMAGE)
     made.volumes.there[env.volume] = None
     assert env.there(made.sandbox).volume is None
-    made.prepare(RECIPE, IMAGE)
-    assert len(made.tries) == 2
+    assert made.prepare(RECIPE, IMAGE) == env == made.prepare(RECIPE, IMAGE) and len(made.tries) == 2
 
 
 def test_a_failure_is_told_and_tried_again_later(made):
@@ -272,6 +354,31 @@ def test_docker_trouble_is_no_failure_of_the_round(made):
     made.fails.append(RuntimeError("no space"))
     env = made.prepare(RECIPE, IMAGE)
     assert not env.ok and env.volume is None and env.key
+
+
+def test_what_a_patch_lacks():
+    npm, python = Install("web/package-lock.json", "web", "npm ci"), Install("requirements.txt", ".", f"uv --python {environment.VENV}/bin/python")
+    both = Recipe((npm, python))
+    none, all_ = (False, frozenset()), (True, frozenset({"web"}))
+    good = Env(both, volume="v", folders=("web",), python=True)
+    assert good.lacks(good) == good.lacks(None) == none
+    assert Env(both, ok=False, failed=True).lacks(good) == Env(both, ok=False, failed=True).lacks(None) == all_
+    assert Env(both, ok=False, failed=True, volume="v", folders=("web",)).lacks(good) == (True, frozenset())
+    assert Env(both, ok=False, failed=True).lacks(Env(both, ok=False, failed=True)) == none        # it was so before
+    assert Env(Recipe(notes=("workspaces",)), ok=False).lacks(good) == none
+    own = Recipe((Install(environment.SETTINGS, ".", "make deps"),), checks=(environment.Check("make build", ".", "build", ""),))
+    assert Env(own, ok=False, failed=True).lacks(None) == (True, frozenset({"."})) and Env(own, volume="v").lacks(None) == none
+
+
+@pytest.mark.parametrize("said, lacks, lack", [
+    ("ModuleNotFoundError: No module named 'flask.json'", (True, False), True), ("ModuleNotFoundError: No module named 'flask'", (False, True), False),
+    ("/usr/bin/python: No module named mypy", (True, False), True), ("ModuleNotFoundError: No module named 'shop.cart'", (True, True), False),
+    ("sh: 1: vite: not found", (False, True), True), ("sh: 1: vite: not found", (True, False), False), ("Error: Cannot find module 'react'", (False, True), True),
+    ("Error: Cannot find module './sum.js'", (False, True), False), ("Error: Cannot find module '/work/cand/x.js'", (False, True), False),
+    ("sh: 1: ./tool.sh: not found", (False, True), False), ("SyntaxError: Unexpected token '='", (True, True), False)])
+def test_what_fails_for_want_of_a_package(said, lacks, lack):
+    own = environment.own_modules(tree({"src/shop/cart.py": "", "a.py": ""}))
+    assert {"shop", "cart", "a"} <= own and environment.for_lack(said, lacks, own) is lack
 
 
 @pytest.mark.parametrize("log, fault", [

@@ -33,14 +33,16 @@ each change once (chats.merged_patch).
 Once all parts are over, there is one whole result, and all that follows is about that (`_whole`):
 
   - where the parts do not fit together, the agent whose files these are settles it;
-  - a part that left nothing is asked for once more, now on top of what the others did. If still nothing comes of it, the card
-    says so (`open_ends`);
+  - a part that left nothing is asked for once more, now on top of what the others did, unless others did all it was for
+    (`_covered`). If still nothing comes of it, the card says so (`open_ends`);
   - what fails goes back to the agent whose files or whose requirement it is (`_owner`), at most REPAIRS times, the second time
     with a new conversation;
   - a checker looks at it if several parts were put together, a requirement is not proven, one failed twice, or the plan asks for
     it: at most CHECKS times. It is new each time, no agent of the project, and what it changes is thrown away. Only a test of
     it that fails sends the work back; the runner tries that, and then the result has failed like by any other test. Without
-    money or time for a check it goes on without, and the card says so, too.
+    money or time for a check, or if no login gets free for it (`given_up`), it goes on without, and the card says so, too;
+  - if nobody settles what does not fit, the most parts that do fit are put together, so that there is something to look at
+    (`_rest`). That is not what was asked, so the round has failed whatever the tests say.
 
 If nothing is good in the end, the best that failed is frozen all the same: the round fails, but the person sees what there is and can take it.
 
@@ -70,7 +72,7 @@ from swarm.crew import Want
 from swarm.names import agent_name
 from swarm.plans import Part, Plan, questions, read, without_plan  # noqa: F401 - used through this module
 from swarm.prompts import (_brief, _others, back_prompt, check_prompt, compete_prompt, finish_prompt, named_files, proof_prompt, repair_prompt, reply_prompt,
-                           route_prompt, task_prompt, with_conflicts, with_log, wrong_with)
+                           learned, route_prompt, task_prompt, with_conflicts, with_log, with_start, wrong_with)
 from swarm.strategy import CANDIDATE_VERDICTS, best_candidate, best_failed, deadline_guard, failure
 from swarm.views import AgentView, Decision, Freeze, JobView, Merge, ProofView, RunningSession, SessionRecord, Stop, Wait, WorkOrder
 
@@ -293,8 +295,9 @@ def held(view: JobView, digests) -> JobView:
     """These results wait for the tests, or these tests of a checker for their run. Until then they count as still being made, so
     that nothing is built on them."""
     wait = [s for s in view.sessions if (s.proof_digest if s.role == "check" else s.patch_digest) in digests]
-    return replace(view, sessions=tuple(s for s in view.sessions if s not in wait), running_attempts=view.running_attempts + len(wait), running=(
-        *view.running, *(RunningSession(s.role, s.lane, s.wave, s.parent_digest, view.now, None, s.attempt_id, s.source) for s in wait)))
+    return replace(view, sessions=tuple(s for s in view.sessions if s not in wait), running=(
+        *view.running, *(RunningSession(s.role, s.lane, s.wave, s.parent_digest, view.now, None, s.attempt_id, s.source) for s in wait)),
+                   running_attempts=view.running_attempts + sum(s.role != "merge" for s in wait))        # that one is no session
 
 
 def agreed_on(view: JobView) -> str:
@@ -324,7 +327,7 @@ def _route(view: JobView, margin: int, least: int) -> WorkOrder | None:
     who = view.swarm.orchestrator
     order = WorkOrder(parent_digest=None, prompt=route_prompt(view, False), again=route_prompt(view, True), handoff="",
                       hold_micros=hold, role="route", session_timeout_s=takes,
-                      brief="read the message and decide who does what", agent=who.id if who else None, log="write")
+                      brief="read the message and decide who does what", agent=who.id if who else None, log="write", findings=tuple(f.id for f in learned(view)))
     bad = next(((s, plan) for s in reversed(view.sessions) if s.role == "route" and (plan := _read(view, s))), None)
     if bad is None:
         return order
@@ -452,13 +455,16 @@ def _work(view: JobView, plan: Plan, margin: int, least: int) -> Decision:
     if not any(s.patch_digest for s in work):
         return Stop("answered" if any(s.ended_by == "completed" and s.cli_ok for s in work if s.role == "work" and not s.lost) else "no_candidate")
     if len(parts) > 1 and not _results(later):
-        joined = at.joined(range(len(parts)))
-        if joined and len(later) < TRIES:
-            said = "\n\n".join(f"{p.name}: {m.said.strip()}" for n, p in enumerate(parts) if (m := at.made(n)) and m.said.strip())
-            return Merge(tuple(d for d, _ in joined), max(s.wave for s in work) + 1, JOIN, tuple(s for _, s in joined), said)
-        ends = at.ends(range(len(parts)))
-        return _best(view, ends if len(ends) == 1 else [])       # one part alone is not what was asked, but all there is
+        if at.joined(range(len(parts))) and len(later) < TRIES:
+            return _merge(plan, at, range(len(parts)), work)
+        return _rest(view, plan, at, later, margin)
     return _whole(view, plan, at, later, margin, least)
+
+
+def _merge(plan: Plan, at: _Parts, some, work: list[SessionRecord]) -> Merge:
+    joined = at.joined(some)
+    said = "\n\n".join(f"{plan.parts[n].name}: {m.said.strip()}" for n in range(len(plan.parts)) if n in some and (m := at.made(n)) and m.said.strip())
+    return Merge(tuple(d for d, _ in joined), max(s.wave for s in work) + 1, JOIN, tuple(s for _, s in joined), said)
 
 
 def _results(later: list[SessionRecord]) -> list[SessionRecord]:
@@ -474,6 +480,8 @@ def _chain(plan: Plan, at: _Parts, later: list[SessionRecord]) -> list[SessionRe
 def _whole(view: JobView, plan: Plan, at: _Parts, later: list[SessionRecord], margin: int, least: int) -> Decision:
     """What is still to be done with the whole result; its turns are `later`."""
     chain, wave = _chain(plan, at, later), max(s.wave for s in (*at.turns[0], *later)) + 1
+    if _again(later):
+        return _rest(view, plan, at, later, margin)
     last, hold = chain[-1], 0 if _full(view, margin) else _share(view, LATER_PERCENT, 1, least)
     more = dict(handoff="", hold_micros=hold, wave=wave)
     if hold and not _conflicts(last) and (n := next(iter(_undone(plan, at, later, again=True)), None)) is not None:
@@ -486,8 +494,10 @@ def _whole(view: JobView, plan: Plan, at: _Parts, later: list[SessionRecord], ma
                          lane=FINISH + n, agent=who, task=without(part.task), brief="do what is still missing: " + _brief(part.task),
                          area=part.area, requirements=part.requirements, **more)
     good, checks = _good(last), [s for s in later if s.role == "check"]
-    twice = tuple(sorted(_failed(last) & {n for s in chain if s.patch_digest != last.patch_digest for n in _failed(s)}))
-    if (_wants_check(view, plan, at, last) if good else twice) and not _checked(last, checks) and len(checks) < CHECKS:
+    # turns count, also one that changed nothing: its maker then thinks that the work is right, and the test may be wrong
+    tried = [s for s in chain if s.lane < FINISH or s.patch_digest != s.parent_digest]       # who did what was missing was not told of it
+    twice = tuple(sorted(_failed(last) & {n for s in tried[:-1] for n in _failed(s)}))
+    if (_wants_check(view, plan, at, last) if good else twice) and not _checked(last, checks) and len(checks) < CHECKS and (wave, CHECK) not in view.given_up:
         within = replace(view, session_timeout_s=min(CHECK_TIMEOUT_S, view.session_timeout_s))
         if not _full(within, margin) and (money := _share(view, CHECK_PERCENT, 1, least)):
             most = max(range(len(plan.parts)), key=lambda n: (len(at.changed(n)), -n))
@@ -506,7 +516,60 @@ def _whole(view: JobView, plan: Plan, at: _Parts, later: list[SessionRecord], ma
             return Wait()
         order = _repair(view, plan, last, chain, repairs, lane=REPAIR, who=who, **more)
         return replace(order, brief=SETTLE) if _conflicts(last) and not repairs else order
-    return _best(view, chain)
+    best = _best(view, chain)
+    return _rest(view, plan, at, later, margin) if isinstance(best, Stop) and _conflicts(last) else best
+
+
+# ---- if nobody settles what does not fit together
+
+def _again(later: list[SessionRecord]) -> list[SessionRecord]:
+    """The turns that put only some parts together, after all of them did not fit."""
+    first = next((s for s in later if s.role == "merge" and not s.lost), None)
+    return [s for s in later if first and s.role == "merge" and s.wave > first.wave]
+
+
+def _fitting(at: _Parts, later: list[SessionRecord]) -> set[int]:
+    """The most parts that changed none of the disputed files in different ways, each with what it is built on. One alone if
+    that does not help."""
+    torn, left = {f for s in _results(later) for f in _conflicts(s)}, [n for n in at.order if at.left(n)]
+    files = {n: at.changed(n) & torn for n in left}
+
+    def clash(n: int, m: int) -> bool:
+        return n not in at.before[m] and m not in at.before[n] and bool(files[n] & files[m])
+    kept: set[int] = set()
+    for n in sorted(left, key=lambda n: (sum(clash(n, m) for m in left), -len(at.changed(n)), n)):
+        more = kept | {n} | {m for m in at.before[n] if m in files}
+        if not any(clash(a, b) for a in more for b in more if a < b):
+            kept = more
+    if kept != set(left):
+        return kept
+    n = max(left, key=lambda n: (at.passed(n), len(at.before[n]), len(at.changed(n)), -n))
+    return {n} | {m for m in at.before[n] if m in files}
+
+
+def _rest(view: JobView, plan: Plan, at: _Parts, later: list[SessionRecord], margin: int) -> Decision:
+    """Something to look at where there is no whole: the parts that fit together, or one of them."""
+    again, some = _again(later), _fitting(at, later) if any(at.left(n) for n in at.order) else set()
+    if done := next((s for s in again if not s.lost), None):
+        if best_failed([done]):
+            return Freeze(done.patch_digest)
+    elif _results(later) and len(at.ends(some)) > 1 and len(again) < TRIES and not out_of_time(view, margin):
+        return _merge(plan, at, some, [s for s in view.sessions if s.role in ("work", "merge", "check")])
+    alone = [at.made(n) for n in sorted(some, key=lambda n: (-len(at.before[n]), -len(at.changed(n)), n)) if at.left(n)]       # of equals the first
+    ends = at.ends(some)
+    return _best(view, ends if len(ends) == 1 and best_failed(ends) else alone)
+
+
+def _part_of(plan: Plan, at: _Parts, later: list[SessionRecord], digest: str) -> set[int] | None:
+    """The parts that are in this result if it is one of `_rest`; None if it is a whole one."""
+    if len(plan.parts) == 1:
+        return None
+    if any(s.patch_digest == digest for s in _again(later)):
+        return _fitting(at, later)
+    if any(s.patch_digest == digest for s in _results(later)):
+        return None
+    n = next((n for n in reversed(at.order) if at.left(n) and at.made(n).patch_digest == digest), None)
+    return None if n is None or {m for m in at.order if at.left(m)} <= {n, *at.before[n]} else {n} | {m for m in at.before[n] if at.left(m)}
 
 
 def _conflicts(s: SessionRecord) -> tuple[str, ...]:
@@ -534,8 +597,17 @@ def _undone(plan: Plan, at: _Parts, later: list[SessionRecord], again: bool = Fa
         return []
     turns = {n: [s for s in later if s.lane == FINISH + n] for n in at.order if not at.left(n)}
     if again:
-        return [n for n, tried in turns.items() if len(tried) < TRIES and all(s.lost for s in tried)]
-    return [n for n, tried in turns.items() if not any(not s.lost and s.patch_digest and s.patch_digest != s.parent_digest for s in tried)]
+        looks = {r.id for r in plan.requirements if r.proof == "look"}      # no test would show that it is missing, so better ask
+        return [n for n, tried in turns.items() if len(tried) < TRIES and all(s.lost for s in tried)
+                and (looks & set(plan.parts[n].requirements) or not _covered(plan, at, n, tried))]
+    return [n for n, tried in turns.items() if not any(not s.lost and s.patch_digest and s.patch_digest != s.parent_digest for s in tried)
+            and not _covered(plan, at, n, tried)]
+
+
+def _covered(plan: Plan, at: _Parts, n: int, tried: list[SessionRecord]) -> bool:
+    """Whether a part rightly changed nothing: its agent ended as it should, and others that did something have all its requirements."""
+    mine, others = set(plan.parts[n].requirements), {i for m in at.order if at.left(m) for i in plan.parts[m].requirements}
+    return bool(mine) and mine <= others and any(not s.lost and s.cli_ok and s.ended_by == "completed" for s in (*at.turns[n], *tried))
 
 
 def _wants_check(view: JobView, plan: Plan, at: _Parts, last: SessionRecord) -> bool:
@@ -574,12 +646,21 @@ def _paths(s: SessionRecord | None) -> set[str]:
 
 def open_ends(view: JobView, digest: str, margin: int) -> dict[str, list]:
     """What the card has to say of the result that is frozen, beside what was proven: `undone`, the requirements of parts that
-    nobody did, and `risks`."""
+    nobody did, `apart`, those of parts that are not in it because they do not fit, and `risks`. `failed`: the verdict that it
+    gets even if its tests pass, because it is not the whole."""
     view = without_replies(view)
     plan = plan_of(view) if view.swarm is not None and view.strategy == ORCHESTRATED else None
     if plan is None or plan.do != "work":
         return {}
     at, later = _Parts(view, plan.parts), [s for s in view.sessions if s.wave > 1 and s.role in ("work", "merge", "check")]
+    if (some := _part_of(plan, at, later, digest)) is not None:
+        out = [n for n in range(len(plan.parts)) if at.left(n) and n not in some]
+        there, files = {i for n in some for i in plan.parts[n].requirements}, sorted({f for s in _results(later) for f in _conflicts(s)})
+        who = "; ".join(f"{plan.parts[n].name} ({_brief(plan.parts[n].task)})" for n in out[:5]) + "; …" * (len(out) > 5)
+        why = (f"nobody settled what does not fit together in {', '.join(files[:5])}" + ", …" * (len(files) > 5)) if files else "the parts could not be put together"
+        return {"failed": "rejected:parts", "apart": sorted({i for n in out for i in plan.parts[n].requirements} - there),
+                "undone": sorted({i for n in _undone(plan, at, []) for i in plan.parts[n].requirements} - there),
+                "risks": [f"This is only a part of the work, because {why}. Left out: {who}."]}
     if (last := next((s for s in reversed(_chain(plan, at, later)) if s.patch_digest == digest), None)) is None:
         return {}
     undone, risks = _undone(plan, at, later[:later.index(last) + 1] if last in later else []), []
@@ -589,9 +670,10 @@ def open_ends(view: JobView, digest: str, margin: int) -> dict[str, list]:
         risks.append("The project could not be built after the parts were put together, so what the build writes is from before.")
     checks = [s for s in later if s.role == "check"]
     if _good(last) and _wants_check(view, plan, at, last) and not _checked(last, checks):
+        nobody = any(lane == CHECK for _, lane in view.given_up)
         late = deadline_guard(replace(view, session_timeout_s=min(CHECK_TIMEOUT_S, view.session_timeout_s)), margin)
         risks.append("What was changed after the last check was not checked again." if any(not c.lost for c in checks) else
-                     "Nobody checked the whole result: " + ("the checks were cut off." if len(checks) >= CHECKS else
+                     "Nobody checked the whole result: " + ("the checks were cut off." if len(checks) >= CHECKS else "no agent was free for it." if nobody else
                                                             "there was no time left for it." if late else "there was no money left for it."))
     out: dict[str, Any] = {"undone": sorted({i for n in undone for i in plan.parts[n].requirements}), "risks": risks}
     return {k: v for k, v in out.items() if v}

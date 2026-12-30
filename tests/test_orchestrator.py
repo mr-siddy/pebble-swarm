@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 from dataclasses import replace
 from datetime import timedelta
@@ -201,7 +202,9 @@ def test_the_whole_is_the_result_and_never_a_part():
     again = decide(v(THREE, *PARTS, merged(5, None, patch=False, lost=True)))
     assert isinstance(again, Merge) and (again.patches, again.wave) == (("p2", "p3", "p4"), 3)
     lost = [merged(n, None, patch=False, lost=True, wave=w) for n, w in ((5, 2), (6, 3))]
-    assert decide(v(THREE, *PARTS, *lost)) == Stop("no_candidate")
+    broken = v(THREE, *PARTS, *lost)
+    assert decide(broken) == Freeze("p2")                               # one part to look at, and it counts as failed
+    assert open_ends(broken, "p2", 120)["failed"] == "rejected:parts"
     # a merge is no session, so it needs none of them, and no money
     assert isinstance(decide(v(THREE, *PARTS, max_sessions=1, committed_micros=5 * USD)), Merge)
     # rounds from before had an agent for it, and one that checked and changed
@@ -249,6 +252,31 @@ def test_a_requirement_that_failed_goes_to_who_has_it_and_says_only_what_is_want
     assert (d.lane, d.agent, d.fresh, d.parent_digest) == (REPAIR, uid(80), True, "p5") and "{proofs}" not in d.prompt
 
 
+def test_one_that_changes_nothing_after_a_failed_proof_also_counts():
+    """It thinks that its work is right: then the test may be wrong."""
+    failed = [changed(s(2, "rejected:proof", agent=FLINT.id), r1="failed"), changed(replace(s(3, "rejected:proof", wave=2, agent=FLINT.id), patch_digest="p2", parent_digest="p2"), r1="failed")]
+    d = decide(v(ONE, *failed))
+    assert (d.role, d.parent_digest, d.proofs) == ("check", "p2", (1,))
+    assert decide(v(ONE, *failed, check(4, "p2"))).role == "work"
+    # who did what a part left out was not told that anything failed
+    whole = changed(merged(5, "rejected:proof"), r1="failed")
+    same = replace(whole, attempt_id=uid(6), role="work", lane=FINISH + 1, wave=3, parent_digest="p5")
+    assert decide(v(THREE, PARTS[0], s(3, None, patch=False, lane=1), PARTS[2], whole, same)).lane == REPAIR
+
+
+def test_a_whole_that_waits_for_its_tests_takes_no_place_from_who_writes_them():
+    plan = route(parts(BACK, FRONT, requirements=WISH))
+    x = v(plan, s(2, lane=0), s(3, lane=1), merged(4), writer="", max_sessions=4)
+    assert proofs(x, 120, 1) is None and decide(held(x, {"p4"})).role == "proof"          # nobody else would ever end the waiting
+
+
+def test_a_checker_that_never_gets_a_login_is_not_waited_for():
+    x = v(THREE, *PARTS, merged(5), waiting=frozenset({(3, CHECK)}))
+    assert decide(x).role == "check"
+    x = replace(x, given_up=x.waiting)
+    assert decide(x) == Freeze("p5") and open_ends(x, "p5", 120)["risks"] == ["Nobody checked the whole result: no agent was free for it."]
+
+
 def test_what_is_not_proven_is_checked_but_not_what_only_the_person_can_tell():
     for proof, state, role in (("test", "unproven", "check"), ("look", "unproven", None), ("test", "proven", None)):
         plan = json.loads(parts(BACK).split("```swarm\n")[1].split("\n```")[0])
@@ -275,6 +303,40 @@ def test_a_part_that_left_nothing_is_asked_for_once_more_on_top_of_the_rest():
     assert decide(v(THREE, *done, merged(5, RCOR))).lane == FINISH + 1
     # one alone: put together as well, so that what is missing can come
     assert decide(v(THREE, PARTS[0], *[s(n, None, patch=False, lane=n - 2) for n in (3, 4)])) == Merge(("p2",), 2, JOIN, (None,), "Flint: A")
+
+
+def test_who_rightly_changed_nothing_is_not_asked_again_and_not_blamed():
+    both = [{"id": 1, "words": "Make a shop", "proof": "test", "expect": "it sells"}, {"id": 2, "words": "shop", "proof": "look"}]
+    back, front, none = s(2, agent=FLINT.id), s(3, None, patch=False, lane=1), s(5, None, patch=False, wave=3, lane=FINISH + 1, parent="p4")
+
+    def plan(*mine):
+        return route(parts({**BACK, "requirements": [1, 2]}, {**FRONT, "requirements": list(mine)}, requirements=both))
+    x = v(plan(1), back, front, merged(4), check(6, "p4"))
+    assert decide(x) == Freeze("p4") and open_ends(x, "p4", 120) == {}
+    # nothing would show that it is missing, or its turn broke down, or only it was to do this
+    for asked, turn in ((plan(2), front), (plan(1), replace(front, cli_ok=False)), (route(parts({**BACK, "requirements": []}, FRONT)), front)):
+        assert decide(v(asked, back, turn, merged(4))).lane == FINISH + 1
+    assert open_ends(v(plan(2), back, front, merged(4), none, check(6, "p4", wave=4)), "p4", 120) == {}
+
+
+def test_what_nobody_settles_leaves_the_parts_that_fit():
+    plan = route(parts({"part": "a", "area": ["a/**"], "requirements": [1]}, {"part": "b", "area": ["b/**"], "requirements": [1]}, {"part": "c", "area": ["c/**"], "requirements": [2]},
+                      requirements=[{"id": 1, "words": "Make a shop", "proof": "test", "expect": "x"}, {"id": 2, "words": "shop", "proof": "test", "expect": "y"}]))
+    own = [changed(s(2, lane=0), "a/x", "same"), changed(s(3, lane=1), "b/x"), changed(s(4, lane=2), "c/x", "c/y", "same")]
+    never = [s(n, RGATE, wave=n - 3) for n in (6, 7, 8)]
+    never = [replace(t, screen_metrics={"gate": {"conflicts": ["same"]}}) for t in never]
+    work = [plan, *own, merged(5, RGATE, conflicts=["same"]), *never]
+    d = decide(v(*work))
+    assert d == Merge(("p4", "p3"), 6, JOIN, (None, None), "") or d == Merge(("p3", "p4"), 6, JOIN, (None, None), "")
+    assert decide(v(*work, merged(9, None, wave=6, lost=True, patch=False))) == replace(d, wave=7)
+    x = v(*work, merged(9, wave=6))
+    assert decide(x) == Freeze("p9")
+    ends = open_ends(x, "p9", 120)
+    assert (ends["failed"], ends["apart"], ends["undone"]) == ("rejected:parts", [], []) and "only a part of the work" in ends["risks"][0] and "same" in ends["risks"][0]
+    # it could not be put together, or time is short: the best part alone
+    for some in (v(*work, *[merged(n, None, wave=n - 3, lost=True, patch=False) for n in (9, 10)]), v(*work, deadline=NOW + timedelta(seconds=60))):
+        d = decide(some)
+        assert d == Freeze("p4") and open_ends(some, "p4", 120)["apart"] == [1]
 
 
 def test_what_is_left_open_is_said():
@@ -637,10 +699,11 @@ WISH = [{"id": 1, "words": "Make a shop", "proof": "test", "expect": "it sells"}
 
 def test_every_round_comes_to_an_end():
     """Plans of up to five parts that wait for each other, with turns that end in any way and in any order: also what follows
-    once they are put together."""
+    once they are put together. At any step the round can be cancelled, or money, time or all free logins can end. With the
+    real runner: tests/test_random_rounds.py."""
     from swarm import plans
     kinds_of_end = set()
-    for seed in range(400):
+    for seed in range(int(os.environ.get("SWARM_RULE_ROUNDS", 600))):
         x = random.Random(seed)
         some = [{"part": f"p{n}", "name": x.choice(["new", "Flint", "Opal"]), "area": [f"d{n}/**"], "after": [f"p{m}" for m in range(n) if x.random() < 0.4]}
                 for n in range(x.randint(1, 5))]
@@ -649,11 +712,25 @@ def test_every_round_comes_to_an_end():
         assert plans.problems(plan, "Make a shop", (FLINT, OPAL)) == ()
         limit = {"committed_micros": x.choice([0, 0, 4 * USD]), "max_sessions": x.choice([4, 12, 40])}
         done, running, n, tried = [route(parts(*some, requirements=WISH))], [], 1, None
-        for _ in range(200):
+        event, when, waited = x.choice(["", "", "cancel", "money", "time", "logins"]), x.randrange(30), {}
+        for step in range(300):
+            if step == when:
+                limit |= {"cancel": {"cancel_requested": True}, "money": {"committed_micros": 5 * USD}, "time": {"deadline": NOW + timedelta(seconds=x.randrange(400))}}.get(event, {})
             now = v(*done, running=[RunningSession(o.role, o.lane, o.wave, agent=getattr(o, "agent", None)) for _, o in running], swarm=TWO, writer="", proof=tried, **limit)
             if proofs(now, 120, 1) is None:
                 now = held(now, {t.patch_digest for t in done if whole(now, t) and t.screen_verdict == PASS})
+            now = replace(now, given_up=frozenset(place for place, times in waited.items() if times > 3))
             d = decide(now)
+            while event == "logins" and step >= when and isinstance(d, WorkOrder) and d.role in ("work", "check") and x.random() < 0.7:       # no login is free for it
+                place = (d.wave, d.lane)
+                waited[place] = waited.get(place, 0) + (d.role == "check" and place not in now.waiting)
+                now = replace(now, waiting=now.waiting | {place})
+                d = decide(now)
+                if isinstance(d, WorkOrder) and (d.wave, d.lane) == place:
+                    d = Wait()
+            if now.waiting and not running and not isinstance(d, (WorkOrder, Merge)):       # as the runner: nothing ends while something only waits
+                if any(lane != CHECK for _, lane in now.waiting) or not now.waiting <= now.given_up:
+                    continue
             if isinstance(d, Merge):
                 assert all(o.role == "proof" for _, o in running) and len(d.patches) == len(d.starts) and d.patches
                 d = replace(WorkOrder(None, "", "", 0, join=d.patches, starts=d.starts), role="merge", lane=d.lane, wave=d.wave)
@@ -669,7 +746,7 @@ def test_every_round_comes_to_an_end():
                     assert start is None or start in d.join[:i] or start.startswith("joined")
                 running.append((n, d))
             elif isinstance(d, Wait):
-                assert running, (seed, some)
+                assert running, (seed, some, now.waiting)
                 k, o = running.pop(x.randrange(len(running)))
                 if o.role == "proof":
                     left = x.choice(["d", "d", None])
@@ -684,19 +761,35 @@ def test_every_round_comes_to_an_end():
                 made = s(k, None if not keeps else PASS if how == "pass" else x.choice([RCOR, "rejected:proof"]), lane=o.lane, wave=o.wave,
                          agent=o.agent if o.role in ("merge", "check") else o.agent or uid(1000 + k), patch=keeps, lost=how == "lost",
                          parent=o.parent_digest or (f"joined{k}" if o.join and o.role == "work" else None))
-                made = replace(made, role=o.role, conflicts=("d1/a",) if o.role == "merge" and how == "wrong" and x.random() < 0.5 else ())
+                made = replace(made, role=o.role)
                 if keeps and x.random() < 0.8:
                     made = changed(made, f"d{o.lane % 5}/a", r1="failed" if made.screen_verdict == "rejected:proof" else x.choice(["proven", "unproven"]))
+                torn = next((t for t in done if t.patch_digest == o.parent_digest and _torn(t)), None) if o.role == "work" else None
+                if keeps and how == "wrong" and x.random() < 0.6 and (torn or o.role == "merge"):       # two versions of a file, and somebody who leaves them
+                    made = replace(made, screen_verdict=RGATE, conflicts=("d1/a",) * (o.role == "merge"), screen_metrics={"gate": {"reason": "two versions", "conflicts": ["d1/a"]}})
                 done.append(made)
             else:
                 break
-        assert isinstance(d, (Freeze, Stop)) and all(o.role == "proof" for _, o in running), (seed, d)       # who writes tests is then stopped
+        assert isinstance(d, (Freeze, Stop)), (seed, d)
+        if limit.get("cancel_requested"):
+            assert d == Stop("cancelled")
+            continue
+        assert all(o.role == "proof" for _, o in running), (seed, d)       # who writes tests is then stopped
         after = [t for t in done if t.wave > 1]
-        assert sum(t.role == "check" for t in after) <= 2 and sum(t.role == "merge" for t in after) <= 2 and sum(t.lane == REPAIR for t in after) <= 4
+        assert sum(t.role == "check" for t in after) <= 2 and sum(t.role == "merge" for t in after) <= 4 and sum(t.lane == REPAIR for t in after) <= 4, seed
         assert max([0, *(sum(t.lane == FINISH + m for t in after) for m in range(5))]) <= 2
         if isinstance(d, Freeze):
-            open_ends(now, d.digest, 120)
-            last = next(t for t in reversed(done) if t.patch_digest == d.digest)
-            assert last.wave > 1 or len(some) == 1 or sum(t.role == "merge" for t in after) == 2, seed
+            ends, last = open_ends(now, d.digest, 120), next(t for t in reversed(done) if t.patch_digest == d.digest)
+            assert not _torn(last), seed
+            of = {t.lane for t in done if t.wave == 1 and t.role == "work" and t.patch_digest} - {last.lane, *plans.before(plan.parts)[last.lane % 100 if last.wave == 1 else 0]}
+            again = [t for t in after if t.role == "merge" and t.wave > min(m.wave for m in after if m.role == "merge" and not m.lost)] if any(t.role == "merge" and not t.lost for t in after) else []
+            part = last in again or last.wave == 1 and len(some) > 1 and bool(of)
+            assert (ends.get("failed") == "rejected:parts") == part, (seed, ends)             # a part never passes for the whole
+            assert not part or "only a part" in ends["risks"][0]
+            kinds_of_end.add("part of it" if part else "whole")
         kinds_of_end.add((type(d).__name__, max((t.wave for t in after), default=1) > 3))
-    assert {("Freeze", True), ("Freeze", False)} <= kinds_of_end
+    assert {("Freeze", True), ("Freeze", False), "part of it", "whole"} <= kinds_of_end
+
+
+def _torn(t) -> bool:
+    return bool(t.conflicts or (t.screen_metrics.get("gate") or {}).get("conflicts"))

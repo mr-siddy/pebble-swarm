@@ -9,6 +9,7 @@ from dataclasses import replace
 
 import pytest
 
+from swarm import db as dbmod
 from swarm import environment, grader as grader_mod, proof
 from swarm.environment import Env, Recipe, Start
 from swarm.grader import Grader
@@ -17,7 +18,7 @@ from swarm.proof import READY
 from tests.swarmd_stack import e2e_db, fake_stack, swarmd  # noqa: F401 - fixtures
 from tests.task_factory import diff_for, project
 from tests.test_agents import agent_image  # noqa: F401 - fixture
-from tests.test_e2e_swarm import FIRST, Swarm, team
+from tests.test_e2e_swarm import CHECKS, FIRST, WHOLE, Swarm, checked, team
 
 pytestmark = pytest.mark.docker
 
@@ -103,8 +104,16 @@ def test_a_project_that_does_not_start_and_a_test_that_does_not_end(judge, shop,
     # nobody knows how it is started
     assert judge.prove(task, b"", pack(), ASKED[:1]).runs[1][0].app and judge.prove(task, b"", pack(), ASKED[:1]).started is None
     monkeypatch.setattr(grader_mod, "PROVE_S", 0)
-    assert judge.prove(task, b"", pack(), ASKED, ENV, runs=3).runs[2][0].kind == "slow"
+    assert {r.kind for runs in judge.prove(task, b"", pack(), ASKED, ENV, runs=3).runs.values() for r in runs} == {"unable"}
     assert not [c for c in judge.sandbox.client.containers.list(all=True, filters={"label": "swarm.role=grade-proof"}) if c.image.tags == [task.image]]
+
+
+def test_what_the_shared_limit_cuts_off_is_not_held_against_a_result(judge, shop, monkeypatch):
+    task, repo = shop
+    monkeypatch.setattr(grader_mod, "PROVE_S", 9)
+    slow = {f"test_r{n}.py": "import time\ndef test_a():\n    time.sleep(6)\n" for n in (1, 2, 3)}
+    states, found = held(judge, task, diff_for(repo, {"chess.py": RIGHT}), slow)
+    assert "failed" not in states.values() and states[1] == "proven" and "unproven" in states.values(), found
 
 
 SPY = '''
@@ -272,3 +281,60 @@ def test_nonsense_proves_nothing(round_of):
     [r] = d["card"]["requirements"]
     assert (d["card"]["tag"], r["state"], r["why"]) == ("unproven", "unproven", proof.USELESS) and s.file(d, "cart.py") == "def total(items): return sum(items)\n"
     assert [a["role"] for a in team(d)].count("proof") == 2 and time.monotonic() - t < 150
+
+
+TOGETHER = {**PLAN, "requirements": [{"id": 1, "words": "with a total", "proof": "test", "expect": "total([1, 2]) is 3"}, {"id": 2, "words": "a cart", "proof": "look"}],
+            "agents": [{"part": "cart", "name": "new", "area": ["cart.py"], "requirements": [1], "task": "Write the cart"},
+                       {"part": "page", "name": "new", "area": ["page.py"], "requirements": [2], "task": "Write the page"}]}
+EMPTY = "HIDDEN_BY_THE_CHECKER = 1\\ndef test_nothing(call):\\n    assert call('cart:total', []) == 0\\n"
+
+
+def two_parts(s, cart):
+    s.routes("Make a cart", "Two do it.", **TOGETHER)
+    s.does(WRITES, f"printf \"{TEST}\" > .proof/test_r1.py", says="One test.")
+    s.does(FIRST + "Write the cart", f"echo '{cart}' > cart.py", says="The cart is done.")
+    s.does(FIRST + "Write the page", "echo 'title = 1' > page.py", says="The page is done.")
+
+
+def result_of(swarmd, job) -> list[dict]:  # noqa: F811
+    with dbmod.connect(swarmd.database_url) as conn:
+        return [r["result"] for r in conn.execute("SELECT a.result FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.job_id = %s AND t.role = 'check' "
+                                                  "AND a.state = 'succeeded' ORDER BY a.created_at", (job,)).fetchall()]
+
+
+def test_a_checker_shows_what_is_wrong_and_the_repaired_whole_passes(round_of, swarmd, fake_stack):  # noqa: F811
+    """Two parts, put together by code. Their proof passes, but the checker finds a case that nobody thought of, and shows it."""
+    s = round_of
+    two_parts(s, "def total(items): return items[0] + items[1]")
+    s.does(CHECKS, f"printf \"{EMPTY}\" > .proof/test_r1.py; python3 -m pytest -q .proof 2>&1 | tail -3; echo broken > page.py",
+           says=checked("It has no currency.", says="An empty cart breaks."))
+    s.does(WHOLE, "echo 'def total(items): return sum(items)' > cart.py", says="A cart that adds.")
+    d = s.end(s.say("Make a cart with a total")["job_id"])
+    names = [a["name"] for a in team(d) if a["role"] != "proof"]
+    assert names[0] == "Orchestrator" and names[3:] == ["Checker", next(a["name"] for a in team(d) if a["summary"] == "The cart is done."), "Checker"]
+    assert (s.file(d, "cart.py"), s.file(d, "page.py")) == ("def total(items): return sum(items)\n", "title = 1\n")
+    one, look = d["card"]["requirements"]
+    assert one["state"] == "proven" and look["state"] == "unproven" and d["card"]["risks"] == ["It has no currency."]
+    first, second = result_of(swarmd, d["job_id"])
+    assert (first["shown"], second["shown"]) == ([1], []) and "1 failed" in json.dumps(next(a for a in team(d) if a["role"] == "check")["steps"])
+    asked = [q["body"] for q in fake_stack.requests()]
+    [back, *_] = [b for b in asked if WHOLE in b]
+    assert "Requirement 1 is not met: total([1, 2]) is 3" in back
+    assert not [b for b in asked if CHECKS not in b and ("HIDDEN_BY_THE_CHECKER" in b or "test_nothing" in b)]
+    rest = json.dumps({**d, "attempts": [a for a in d["attempts"] if a["role"] not in ("proof", "check")]}) + s.http.get(f"/jobs/{d['job_id']}/result").text
+    assert "HIDDEN_BY_THE_CHECKER" not in rest and "test_nothing" not in rest
+
+
+def test_a_checker_takes_a_wrong_proof_away(round_of, swarmd, fake_stack):  # noqa: F811
+    s = round_of
+    two_parts(s, "def total(items): return sum(items)")
+    s.does(WRITES, "printf \"def test_total(call):\\n    assert call('cart:total', [1, 2]) == 4\\n\" > .proof/test_r1.py", says="One test.")
+    s.does(WHOLE, "echo '# looked again' >> cart.py", says="It was right.")
+    end = json.dumps({"risks": [], "proof_wrong": [{"requirement": 1, "why": "1 and 2 are 3"}]})
+    s.does(CHECKS, "cat .proof/hidden_r1.py; python3 -m pytest -q .proof/hidden_r1.py 2>&1 | tail -2", says=f"The test cannot add.\n\n```check\n{end}\n```")
+    d = s.end(s.say("Make a cart with a total")["job_id"])
+    one = d["card"]["requirements"][0]
+    assert (one["state"], one["why"], d["card"]["tag"]) == ("unproven", proof.WITHDRAWN, "unproven")
+    [result] = result_of(swarmd, d["job_id"])
+    assert result["proof_wrong"] == [1] and "1 failed" in json.dumps(next(a for a in team(d) if a["role"] == "check")["steps"])       # it could read and run it
+    assert s.file(d, "cart.py").startswith("def total(items): return sum(items)\n")

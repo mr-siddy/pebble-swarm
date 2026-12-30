@@ -18,7 +18,12 @@ way that says "this is not there yet":
 `keeps` has to pass three times out of three. What is of no use goes back to its writer once, then it is unproven.
 
 `judged` says what a result is worth. Passed is proven. A test that fails is run twice more, and one that then passes decides
-nothing: unproven. `failed` needs three failures. The checker can take a proof away (`withdrawn`), and nobody can grant one.
+nothing: unproven. `failed` needs three failures, and a test that did not get the time it may take shows nothing. The checker
+can take a proof away (`withdrawn`), and nobody can grant one.
+
+A project can have two ways to be started: the one that worked for its last result, and the one that the plan gives. Tests of
+the running project are tried with each (`together`), because a result is started with whichever works then. What a test shows
+of a result counts only if the project was started in a way with which that test was of use before the work (`counted`).
 
 How they run, and what a hostile project could do: Grader.prove and proof_script.py.
 """
@@ -31,7 +36,7 @@ import struct
 import tarfile
 import zlib
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -72,7 +77,7 @@ def name(n: int) -> str:
 
 
 def shown_as(n: int, nth: int = 1) -> str:
-    """How a checker finds a test that it is to judge. `nth`: of the sets that count (of_round)."""
+    """How a checker finds a test that it is to judge. `nth`: of the sets that count (Proofs.sets)."""
     return f"hidden_r{n}{f'_{nth}' if nth > 1 else ''}.py"
 
 
@@ -165,7 +170,9 @@ def tried(asked: Sequence[Requirement], run: ProofRun, tests: Iterable[int], tex
         guessed = sorted({n for x in runs for n in x.names if not named(n, text)})
         new = r.proof == "test" and starts and all(x.app for x in runs)       # there is nothing yet that could be started
         why = said = ""
-        if len(kinds) > 1:
+        if any(x.kind == "unable" and not x.app for x in runs):
+            why, said = USELESS, "It could not be run to its end:\n" + next(x.said for x in runs if x.kind == "unable" and not x.app)
+        elif len(kinds) > 1:
             why, said = FLAKY, "It does not always give the same answer." + (f" Once it said:\n{bad.said}" if bad else "")
         elif r.proof == "keeps":
             if bad:
@@ -182,18 +189,54 @@ def tried(asked: Sequence[Requirement], run: ProofRun, tests: Iterable[int], tex
     return states, wrong
 
 
+def together(asked: Sequence[Requirement], found: Sequence[tuple[dict[int, str], dict[int, str]]]) -> tuple[dict[int, str], dict[int, str]]:
+    """`tried` for each way to start the project, as one: a "test" has to be of use with all of them, because it would else pass
+    without any work, and a "keeps" with one. After the first way only the tests of the running project were tried."""
+    states, wrong = dict(found[0][0]), dict(found[0][1])
+    for r in asked:
+        for more, said in found[1:]:
+            if r.id in more and (more[r.id] == READY) == (r.proof == "keeps") and (states[r.id] == READY) != (r.proof == "keeps"):
+                states[r.id] = more[r.id]
+                wrong.pop(r.id, None)
+                wrong |= {r.id: said[r.id]} if r.id in said else {}
+    return states, wrong
+
+
+def way(start) -> list | None:
+    """An environment.Start, as it is stored."""
+    return [start.command, start.port] if start is not None else None
+
+
+def same_way(a: Sequence, b: Sequence) -> bool:
+    return a[0] == b[0] and (a[1] == b[1] or not a[1] or not b[1])
+
+
+def counted(run: ProofRun, asked: Iterable[Requirement], tests: Mapping[int, bytes], start: Sequence | None, ways: Mapping[int, Sequence]) -> ProofRun:
+    """What a test of the running project cannot show becomes `unable`, so unproven: that something is new, or that something is
+    broken, if it was of no use before the work when the project was started like now, or that was not tried. `ways`: with which it was."""
+    keeps, out = {r.id for r in asked if r.proof == "keeps"}, {}
+    for n, runs in run.runs.items():
+        if not uses_app({n: tests[n]}) or start is not None and any(same_way(start, w) for w in ways.get(n) or ()):
+            out[n] = runs
+        elif n in keeps and (all(x.kind == "passed" for x in runs) or all(x.app for x in runs)) or n not in keeps and any(x.kind != "passed" for x in runs):
+            out[n] = runs
+        else:
+            out[n] = (Run("unable", said="It was not tried with this way to start the project."),)
+    return replace(run, runs=out)
+
+
 def judged(asked: Sequence[Requirement], states: Mapping[int, str], runs: Sequence[ProofRun], withdrawn: Iterable[int] = (),
            started_before: bool = False) -> dict[str, dict[str, str]]:
     """The state of each requirement of a result, as in evidence.metrics["proof"]["requirements"]. `runs`: one for each set of
-    tests, the writer's first. For one that failed, `why` is all that a builder hears of it."""
+    tests, the writer's first, without what was taken back. For one that failed, `why` is all that a builder hears of it."""
     out = {}
     for r in asked:
         found = [_state(r, x.runs[r.id], started_before) for x in runs if r.id in x.runs]
         state, why = next((f for want in ("failed", "unproven") for f in found if f[0] == want), found[0] if found else ("unproven", ""))
-        if r.id in withdrawn:
-            state, why = "unproven", WITHDRAWN
-        elif r.proof == "look" and state != "failed":           # only the person can tell
-            state, why = "unproven", ""
+        if r.proof == "look" and state != "failed":             # only the person can tell
+            state, why = "unproven", WITHDRAWN if r.id in withdrawn else ""
+        elif not found and r.id in withdrawn:
+            why = WITHDRAWN
         elif not found:
             why = states.get(r.id, NOBODY)
             why = NOT_RUN if why == READY else why
@@ -272,7 +315,8 @@ def untried(conn: psycopg.Connection, job_id: UUID) -> str | None:
 def of_round(conn: psycopg.Connection, job_id: UUID) -> tuple[str, ...]:
     """All sets of tests that count for this round: the writer's, as they are now, then those of checkers that were confirmed.
     To confirm one is to store evidence of stage `proof` and verdict CONFIRMED for its archive, which then holds only tests that
-    failed on a result three times out of three."""
+    failed on a result three times out of three. Its metrics say under "by" which attempt left it, and under "starts" how the project was started for that: {"1": [way(start)]}.
+    Without it, a "test" of the running project can fail a result but prove nothing, and a "keeps" can prove but not fail."""
     own = view(conn, job_id)
     rows = conn.execute("SELECT artifact_digest FROM evidence WHERE job_id = %s AND stage = 'proof' AND verdict = %s ORDER BY id", (job_id, CONFIRMED)).fetchall()
     return tuple(dict.fromkeys([*([own.digest] if own and own.digest else []), *(r["artifact_digest"] for r in rows)]))
@@ -284,8 +328,9 @@ class Proofs:
     asked: tuple[Requirement, ...]
     states: Mapping[int, str]           # as in ProofView
     started: bool                       # the unchanged project could be started
-    sets: tuple[tuple[str, tuple[Requirement, ...]], ...]       # the archives, and what each is to show
-    withdrawn: frozenset[int]
+    sets: tuple[tuple[str, tuple[Requirement, ...]], ...]       # the archives, and what each is to show: without what was taken back
+    withdrawn: frozenset[int]           # requirements of which a proof was taken back
+    ways: Mapping[str, Mapping[int, Sequence]] = field(default_factory=dict)      # archive -> requirement -> see `counted`
 
 
 def now(conn: psycopg.Connection, job_id: UUID, states: Mapping[int, str]) -> Proofs:
@@ -293,21 +338,41 @@ def now(conn: psycopg.Connection, job_id: UUID, states: Mapping[int, str]) -> Pr
     own, wanted = view(conn, job_id), asked(conn, job_id)
     states = own.states if own else states
     ready = tuple(r for r in wanted if states.get(r.id) == READY)
-    sets = [(d, ready if own and d == own.digest else wanted) for d in of_round(conn, job_id)]
-    return Proofs(wanted, states, bool(own and own.started), tuple(x for x in sets if x[1]), frozenset(withdrawn(conn, job_id)))
+    gone = withdrawn(conn, job_id)
+    sets = [(d, tuple(r for r in (ready if own and d == own.digest else wanted) if d not in gone.get(r.id, ()))) for d in of_round(conn, job_id)]
+    ways: dict[str, dict[int, list]] = {}
+    for r in conn.execute("SELECT artifact_digest, metrics->'starts' AS starts FROM evidence WHERE job_id = %s AND stage = 'proof'", (job_id,)).fetchall():
+        for n, w in (r["starts"] or {}).items():
+            ways.setdefault(r["artifact_digest"], {}).setdefault(int(n), []).extend(w)
+    return Proofs(wanted, states, bool(own and own.started), tuple(x for x in sets if x[1]), frozenset(gone), ways)
 
 
 def detail(p: Proofs, runs: Sequence[ProofRun], before: str) -> dict[str, Any]:
     """evidence.metrics["proof"]. `before`: the verdict without the proofs."""
-    return {"requirements": judged(p.asked, p.states, runs, p.withdrawn, p.started), "sets": [d for d, _ in p.sets], "withdrawn": sorted(p.withdrawn),
+    return {"requirements": judged(p.asked, p.states, runs, p.withdrawn, p.started), "sets": _sets(p), "withdrawn": sorted(p.withdrawn),
             "before": before}
 
 
-def withdrawn(conn: psycopg.Connection, job_id: UUID) -> set[int]:
-    """Requirements whose proof a checker called wrong. From then on they are unproven in this round."""
-    rows = conn.execute("SELECT a.result->'proof_wrong' AS said FROM attempts a JOIN tasks t ON t.id = a.task_id "
-                        "WHERE a.job_id = %s AND t.role = 'check' AND a.state = 'succeeded'", (job_id,)).fetchall()
-    return {n for r in rows if isinstance(r["said"], list) for n in r["said"] if type(n) is int}
+def _sets(p: Proofs) -> list:
+    return [[d, [r.id for r in wanted]] for d, wanted in p.sets]
+
+
+def withdrawn(conn: psycopg.Connection, job_id: UUID) -> dict[int, set[str]]:
+    """Requirements whose proof a checker called wrong, and the archives of which that is said: those that were there when it
+    looked. What it left itself, and what comes later, counts."""
+    rows = conn.execute("SELECT a.id, a.result->'proof_wrong' AS said FROM attempts a JOIN tasks t ON t.id = a.task_id "
+                        "WHERE a.job_id = %s AND t.role = 'check' AND a.state = 'succeeded' ORDER BY a.created_at, a.id", (job_id,)).fetchall()
+    nth = {str(r["id"]): n for n, r in enumerate(rows)}
+    left = {d: -1 for d in of_round(conn, job_id)}           # by which of them; -1: before all
+    for r in conn.execute("SELECT artifact_digest, metrics->>'by' AS by FROM evidence WHERE job_id = %s AND stage = 'proof' AND verdict = %s ORDER BY id",
+                          (job_id, CONFIRMED)).fetchall():
+        left[r["artifact_digest"]] = nth.get(r["by"], -1)
+    out: dict[int, set[str]] = {}
+    for at, r in enumerate(rows):
+        for n in r["said"] if isinstance(r["said"], list) else ():
+            if type(n) is int:
+                out.setdefault(n, set()).update(d for d, by in left.items() if by < at)
+    return out
 
 
 def asked(conn: psycopg.Connection, job_id: UUID) -> tuple[Requirement, ...]:
@@ -339,4 +404,11 @@ def unseen(conn: psycopg.Connection, job_id: UUID) -> dict[str, Any] | None:
 
 def stale(found: Mapping[str, Any], p: Proofs) -> bool:
     """Whether a result was judged without what counts now."""
-    return found.get("sets") != [d for d, _ in p.sets] or found.get("withdrawn") != sorted(p.withdrawn)
+    return found.get("sets") != _sets(p) or found.get("withdrawn") != sorted(p.withdrawn)
+
+
+def stands(found: Mapping[str, Any], p: Proofs) -> bool:
+    """Whether a result that failed did so by a proof that still counts."""
+    def of(sets, n: int) -> set[str]:
+        return {d for d, wanted in sets if n in wanted}
+    return any(x["state"] == "failed" and of(found.get("sets") or (), int(n)) <= of(_sets(p), int(n)) for n, x in found["requirements"].items())

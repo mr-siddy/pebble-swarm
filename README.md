@@ -50,7 +50,7 @@ Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex wit
 - macOS or Linux
 - [Docker](https://docs.docker.com/get-docker/), running, with at least 6 GB of memory (Docker Desktop: Settings, Resources)
 - [git](https://git-scm.com/downloads) and [uv](https://docs.astral.sh/uv/getting-started/installation/), which installs the app and gets Python 3.12 or later if you do not have it
-- About 5 GB of free disk for the app's Docker images and room to work, plus 7 to 23 GB for a local model
+- About 5 GB of free disk for the app's Docker images and room to work, about 1 GB more for a browser if your project shows web pages, the packages of your projects, and 7 to 23 GB for a local model
 - For a local model: [Ollama](https://ollama.com/download) 0.13.3 or later, running, and a computer with at least 16 GB of memory (an estimate)
 
 ## Install
@@ -89,7 +89,9 @@ The orchestrator decides how many agents a message needs, whether they are Claud
 
 To give agents a file, type `@` and choose it. `@~/` and `@/` find files outside the project; agents get a copy of those. On a Mac, ctrl+v pastes an image: a screenshot, or a file you copied in Finder. You can also drag an image into the terminal. A message can carry 20 MB, and files that look like secrets are refused. What an agent can do with an image depends on its model: a local model may not see images at all.
 
-Agents work on a copy of the folder, without files that look like secrets. At the end of each message you see what the result does of what you asked: what is proven, what is not, and what was assumed. The result is put into your folder, also if something is unproven, but never over something you changed in the meantime. One that failed its checks, or could not be checked to the end, waits until you type `/apply`. `/undo` takes the last result out again and `/diff` shows it. If you would rather decide each time, type `/apply ask` once; then your files change only when you type `/apply`.
+If your message leaves something open that matters, the orchestrator may ask you, at most three questions; what you answer is the next message. Otherwise it decides, and tells you what it assumed.
+
+Agents work on a copy of the folder, without files that look like secrets. At the end of each message you see what the result does of what you asked: what is proven, what is not, and what was assumed. [How a result is checked](#how-a-result-is-checked) says what these words mean. The result is put into your folder, also if something is unproven, but never over something you changed in the meantime. One that failed its checks, or could not be checked to the end, waits until you type `/apply`. `/undo` takes the last result out again and `/diff` shows it. If you would rather decide each time, type `/apply ask` once; then your files change only when you type `/apply`.
 
 To see your project work, ask for it: `start the server`. An agent says how to start it, Pebble Swarm shows you the whole command, and only if you agree it runs in your folder, **on your computer and not in a container**. It says "Running" once the address answers. `/stop` ends it, and so does closing the app. `/run` asks again, and `/run npm start` runs a command of your own.
 
@@ -102,20 +104,48 @@ Tab goes from one to the next. The pictures show the real app with an example pr
 **Chat**: say what to do, watch the agents, and read the result.
 
 <p align="center">
-  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-chat.webp" alt="The Chat view. A finished message with the files it changed, and a second one on which Flint, a Claude Code agent, and Opal, a Codex agent, work at the same time" width="100%">
+  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-chat.webp" alt="The Chat view. Flint, a Claude Code agent, and Opal, a Codex agent, worked on a message with three wishes. The summary below says that two are proven and one, Keep it simple, is unproven, what was assumed, a risk the checker named, and that the changes are in the folder" width="100%">
 </p>
 
 **Agents**: your projects, the agents of one, and the terminal of the chosen one, live: its task, the commands it runs and what they print. Also its tokens, how full its context is and when it is compacted, its model, and its container. Enter opens an agent, with a line to write to it. You see the agents that work now or worked last; all earlier ones are in one line at the bottom, which `e` opens.
 
 <p align="center">
-  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-agents.webp" alt="The Agents view in three columns: the project, its three agents with model, tokens, context and memory, and the terminal of Flint, which is running the tests" width="100%">
+  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-agents.webp" alt="The Agents view in three columns: the project, its agents, with model, tokens, context and memory of Opal, and the terminal of Opal, which asked Flint a question, got the answer and is running the tests" width="100%">
 </p>
 
 **Graph**: everything from left to right: your projects, each with its orchestrator, their agents, and what each one did. Agents that have to do with each other are joined by a line beside them: who talked to whom, who handed over, and who went on from whose changes. What they said is in their boxes, and in full below for the agent you choose. While a swarm works you see its messages travel along these lines, both ways. Earlier agents are in the same line at the bottom; one that is asked something or hands over is in the graph too, dimmed, until the next work begins.
 
 <p align="center">
-  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-graph.webp" alt="The Graph view: the project with its orchestrator, and Opal at work. Lines beside the agents join it to Jasper, who handed over to it, and to Flint, who was woken for a question. The question and the answer are in the boxes of both, and all messages are below" width="100%">
+  <img src="https://github.com/mr-siddy/pebble-swarm/raw/main/docs/assets/terminal-graph.webp" alt="The Graph view: the project with its orchestrator, which is checking Flint's changes, the agent that wrote the hidden tests, and Opal. A line beside the agents joins Opal and Flint. Their question and answer are in the boxes of both, and the newest messages are below" width="100%">
 </p>
+
+### How a result is checked
+
+1. **What you asked for.** The orchestrator takes your message apart into single wishes, in your own words. For each one it says how it can be shown: by a test, or only by you looking at it ("make it prettier").
+2. **Your project's packages** are installed once, in a container of their own, and again when its package files change: npm, Python (`uv.lock`, `requirements.txt`, `pyproject.toml`), and simple pnpm and Yarn 1 projects. So `npm run build`, your tests and your app can run without internet access. What worked before and fails with the result keeps it out.
+3. **Hidden tests.** While the agents work, another one that does not see their work writes tests for your wishes. A test counts only if it fails on the project as it was. The agents that build never see it: they are told which wish is not met, and what should be there.
+4. **Parts of several agents** are put together by code. If they do not fit, the agent whose files they are repairs it.
+5. **A checker** looks at the whole when parts were put together, or when a test could have shown something and did not. What only you can judge does not need one. It cannot change the result. What it finds counts only if a test shows it; anything else is told to you as a risk.
+
+| The result says | It means |
+| - | - |
+| Proven | hidden tests for every wish pass, and so do your project's own checks |
+| Unproven | nothing failed, but at least one wish has no test that shows it. It is in your folder: look at it, and write what should change |
+| Failed | a hidden test, a build or a test that worked before fails. It is not in your folder; `/apply` puts it in anyway |
+| Not checked | time ran out or the check broke down. It waits for `/apply`, too |
+
+Proven is as good as the tests are. They are written by a model from your words, and can miss something. All of this was tested with scripted answers, not yet with real models.
+
+If Pebble Swarm does not find out how your project is built or started, put a `swarm.toml` in its folder. Each line can be left out:
+
+```toml
+install = ["npm ci --prefix frontend"]          # sees the package files, not your code
+checks = ["npm run build --prefix frontend"]
+start = "python3 -m shop.server 8000"
+url = "http://localhost:8000"
+```
+
+Packages of the system (apt), npm workspaces and newer Yarn are not supported yet.
 
 ### Commands in the terminal app
 
@@ -243,7 +273,7 @@ With an API key, the agents share the job's cap. Use well over $1 for the last t
 
 ## Your own task
 
-The quickest way is **Chat** in the web app: say what you want and name a folder. It has the same swarm there as in the terminal, and you can write to the orchestrator or to one agent. The app works on a private copy and never changes the folder. There are no hidden tests there, so results are checked with the project's own tests only. Files that git ignores and files whose names look like secrets are left out; the agents and the model's provider can read all the others. If the project is too large for the memory your computer can give to agents, large files that git does not track are left out too, and the app tells you.
+The quickest way is **Chat** in the web app: say what you want and name a folder. It has the same swarm there as in the terminal, and you can write to the orchestrator or to one agent. The app works on a private copy and never changes the folder. Results are [checked](#how-a-result-is-checked) in the same way as in the terminal, and you see the same summary. Files that git ignores and files whose names look like secrets are left out; the agents and the model's provider can read all the others. If the project is too large for the memory your computer can give to agents, large files that git does not track are left out too, and the app tells you.
 
 A message in Chat may use everything you have connected. If any of it costs money, the line below the message says how much it may cost: $5, unless you change it there.
 
@@ -316,7 +346,7 @@ max_sessions = 2
 
 Then `pebble-swarm submit slug-task --wait`. At the end it prints the folder with the result; `patch.diff` there is the fix. Before you share that folder, know that `replay.sh` in it names the path of your project. Nothing is merged into your project: apply it yourself with `git apply`.
 
-Test commands must run pytest, and there is no network while tests run. A project that needs more packages is not supported well yet, because agents always work in the standard image. The [example tasks](https://github.com/mr-siddy/pebble-swarm/tree/main/tasks) also show tasks for making code faster (`kind = "perf"`).
+Test commands must run pytest, and there is no network while tests run. A task that needs more packages is not supported well yet: unlike in Chat and the terminal app, they are not installed for it. The [example tasks](https://github.com/mr-siddy/pebble-swarm/tree/main/tasks) also show tasks for making code faster (`kind = "perf"`).
 
 ## Spending cap
 
@@ -352,13 +382,14 @@ pebble-swarm stop
 ID=$(sed 's/.*"id": "\([0-9a-f]*\)".*/\1/' ~/.pebble-swarm/install.json)
 docker rm -f pebble-swarm-$ID-postgres
 docker volume rm -f pebble-swarm-$ID-pg swarm-login-$ID-claude swarm-login-$ID-codex
+docker volume ls -q -f name=swarm-env-$ID- | xargs -r docker volume rm -f
 docker network rm pebble-swarm-$ID-db pebble-swarm-$ID-internal
 docker image rm pebble-swarm-gateway:$ID
 rm -rf ~/.pebble-swarm
 uv tool uninstall pebble-swarm
 ```
 
-If nothing else on your computer uses them, also remove the shared images: `docker image rm swarm-task-python:3 postgres:16`, and the `pebble-swarm-agent` images that `docker image ls` shows. To end a subscription login everywhere, use the provider's website.
+If nothing else on your computer uses them, also remove the shared images: `docker image rm swarm-task-python:3 postgres:16`, and the images that `docker image ls` shows as `pebble-swarm-agent`, `pebble-swarm-web` and `pebble-swarm-agent-web`. To end a subscription login everywhere, use the provider's website.
 
 Local models stay in Ollama. `ollama list` shows them. Remove both the model and the copy whose name starts with `pebble-`, because they share their files:
 
@@ -392,6 +423,7 @@ Two more commands are installed: `swarm` (the same without `setup`, `start`, `st
 | `~/.pebble-swarm` | settings, example tasks, results, chats, logs, the signing key |
 | Docker volume `pebble-swarm-ID-pg` | the database: jobs, costs, connected sources |
 | Docker volumes `swarm-login-ID-claude`, `-codex` | subscription logins |
+| Docker volumes `swarm-env-ID-…` | the packages of your projects; removed after 30 days without use |
 
 `ID` is in `~/.pebble-swarm/install.json`. Set `SWARM_HOME` to use another folder. The app itself sends no usage data. Your code goes to the model you choose, so with Claude, Codex or an API it leaves your computer.
 

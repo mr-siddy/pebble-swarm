@@ -51,7 +51,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import attached, card, crew, findings, gate, names, talk, team
+from swarm import attached, card, crew, findings, gate, names, requirements, talk, team
 from swarm.attached import clip as _clip
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.sandbox import FSIZE_LIMIT
@@ -525,20 +525,25 @@ ENDED = {"accepted": "It was done, and is part of the files you have.",
          "cancelled": "It was cancelled; nothing was kept.", "answered": "It was answered without changing a file."}
 NOTHING = "Nothing usable came of it, and nothing was kept."
 FAILED = "The result failed its checks, so it is not part of the files you have, unless they put it there themselves."
+FAILED_IN = "The result failed its checks, but the person put it in all the same, so it is part of the files you have."
+TAKEN_OUT = "There was a result, but the person took it out of the project again, so it is not part of the files you have."
 UNGRADED = "A result was kept and is part of the files you have, but it was not checked to the end."
 
 
-def rounds(conn: psycopg.Connection, chat_id: UUID, after: int = 0) -> list[dict]:
+def rounds(conn: psycopg.Connection, chat_id: UUID, after: int = 0, folder: Mapping[str, bool] | None = None) -> list[dict]:
     """The messages that started one, oldest first, each with its job's state, finalist and the words of the agent that
-    counts: the finalist's maker, else the last agent that finished."""
+    counts: the finalist's maker, else the last agent that finished. `folder`: which results the person had put in or taken
+    out, if not as it is now."""
     rows = conn.execute(
         """
-        SELECT m.id, m.position, m.text, m.files, m.base_commit, m.job_id, m.to_agent, m.created_at, j.state, j.outcome, j.outcome_reason,
+        SELECT m.id, m.position, m.text, m.files, m.base_commit, m.job_id, m.to_agent, m.created_at, m.in_folder, m.known, j.state, j.outcome, j.outcome_reason,
                (SELECT t.parent_digest FROM tasks t WHERE t.job_id = j.id AND t.kind = 'grade'
                 ORDER BY t.created_at, t.id LIMIT 1) AS finalist
         FROM chat_messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = %s AND m.position > %s ORDER BY m.position
         """, (chat_id, after)).fetchall()
     for r in rows:
+        if folder is not None:
+            r["in_folder"] = folder.get(str(r["job_id"]))
         said = conn.execute(
             "SELECT a.result->>'summary' AS s FROM attempts a JOIN tasks t ON t.id = a.task_id "
             "WHERE a.job_id = %s AND t.kind IN ('explore', 'merge') AND t.role IN ('work', 'route', 'merge') AND a.state = 'succeeded' "
@@ -553,8 +558,10 @@ def rounds(conn: psycopg.Connection, chat_id: UUID, after: int = 0) -> list[dict
 def _ended(conn: psycopg.Connection, r: dict) -> str:
     if r["outcome_reason"] == "answered":
         return ENDED["answered"]
+    if r["finalist"] and r["in_folder"] is False:
+        return TAKEN_OUT
     if r["finalist"] and (r["outcome"] == "rejected" or card.failed(conn, r["job_id"])):
-        return FAILED
+        return FAILED_IN if r["in_folder"] else FAILED
     if r["outcome"] == "inconclusive" and r["outcome_reason"] not in (None, "inconclusive"):
         return UNGRADED
     return ENDED.get(r["outcome"], NOTHING)
@@ -719,12 +726,13 @@ class Chats:
     def _keep_last(self, conn: psycopg.Connection, repo: Path, chat_id: UUID) -> None:
         """The last round's result becomes a part of `main`, unless it failed: once, because then `main` is no longer what it started from."""
         last = conn.execute(
-            "SELECT m.job_id, m.base_commit, j.outcome, (SELECT t.parent_digest FROM tasks t WHERE t.job_id = j.id AND t.kind = 'grade' "
+            "SELECT m.job_id, m.base_commit, m.in_folder, j.outcome, (SELECT t.parent_digest FROM tasks t WHERE t.job_id = j.id AND t.kind = 'grade' "
             "ORDER BY t.created_at, t.id LIMIT 1) AS finalist FROM chat_messages m JOIN jobs j ON j.id = m.job_id "
             "WHERE m.chat_id = %s ORDER BY m.position DESC LIMIT 1", (chat_id,)).fetchone()
         if last is None or last["outcome"] not in KEEP or not last["finalist"] or last["base_commit"] != _rev(repo, "refs/heads/main"):
             return
-        if card.failed(conn, last["job_id"]):       # it waits; if the person takes it, it is a change of theirs (`sync`)
+        # it waits; if the person takes it, it is a change of theirs (`sync`). Or they took it out before anybody looked
+        if card.failed(conn, last["job_id"]) or last["in_folder"] is False:
             return
         try:
             commit = commit_patch(repo, last["base_commit"], self.objects.get(last["finalist"]))
@@ -755,17 +763,22 @@ class Chats:
         job_id = self.submit(conn, task, f"chat-{chat['id']}-{m['position']}", m["request"])
         # ahead: it starts from earlier results that are not in the folder, so its own one needs them there first
         facts = now.facts() | ({"ahead": not same_files(repo, now.base, "refs/heads/folder")} if chat["folder"] else {})
-        conn.execute("UPDATE chat_messages SET job_id = %s, base_commit = %s, attempt_id = NULL, facts = %s WHERE id = %s",
-                     (job_id, now.base, Jsonb(facts), m["id"]))
+        known = {"folder": {str(r["job_id"]): r["in_folder"] for r in conn.execute(
+                     "SELECT job_id, in_folder FROM chat_messages WHERE chat_id = %s AND position > %s AND in_folder IS NOT NULL", (chat["id"], chat["fresh_from"])).fetchall()},
+                 "open": requirements.open_of(conn, chat["id"], m["position"])}
+        conn.execute("UPDATE chat_messages SET job_id = %s, base_commit = %s, attempt_id = NULL, facts = %s, known = %s WHERE id = %s",
+                     (job_id, now.base, Jsonb(facts), Jsonb(known), m["id"]))
         return job_id
 
-    def look_at_folder(self, conn: psycopg.Connection, chat_id: UUID) -> bool:
-        """Take over the folder now, because the person took a result or took one back. False: later, a round is open."""
+    def look_at_folder(self, conn: psycopg.Connection, chat_id: UUID, applied: Collection[UUID] = (), undone: Collection[UUID] = ()) -> bool:
+        """Take over the folder now, because the person took a result or took one back: `applied` and `undone` are those rounds'
+        jobs, and the next round hears of them. False: later, a round is open."""
         with conn.transaction():
             _lock(conn, chat_id)
             chat = find(conn, self.tenant, chat_id)
             if chat is None:
                 raise LookupError(str(chat_id))
+            requirements.mark(conn, chat["id"], applied, undone)
             if not chat["folder"] or conn.execute(OPEN_ROUND, (chat["id"],)).fetchone():
                 return False
             self._look(conn, chat)

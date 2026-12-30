@@ -58,7 +58,7 @@ def agents(d: dict) -> list[dict]:
 TALK = ("say", "handover")          # messages from one agent to another
 NO_WORK = ("route", "reply")        # turns that are not work of a round
 # turns that are no agent's (swarm.names.HELPERS): what they do, and what they did
-HELPS = {"proof": ("writes the proofs", "wrote the proofs"), "check": ("checks the result", "checked the result"),
+HELPS = {"proof": ("writes hidden tests", "worked on the hidden tests"), "check": ("checks the result", "checked the result"),
          "merge": ("puts the parts together", "")}
 
 
@@ -195,8 +195,15 @@ def built_on(d: dict, a: dict) -> dict | None:
 
 def checks(d: dict, a: dict) -> dict | None:
     """The agent whose result this one looks over: a checker's, or a passing one, for only then does one start from it."""
-    passed = {e["digest"] for e in d.get("evidence", []) if e["stage"] == "screen" and e["verdict"] == "pass"}
-    return built_on(d, a) if a["role"] == "check" or a.get("parent_digest") in passed else None
+    said = {e["digest"]: e["verdict"] for e in d.get("evidence", []) if e["stage"] == "screen"}         # the last word counts
+    return built_on(d, a) if a["role"] == "check" or said.get(a.get("parent_digest")) == "pass" else None
+
+
+def repairs(d: dict, a: dict) -> str:
+    """Whose refused result this turn puts right."""
+    by = built_on(d, a) if a["role"] == "work" and not checks(d, a) else None
+    refused = by and any(e["stage"] == "screen" and e["digest"] == a["parent_digest"] and e["verdict"].startswith("rejected") for e in d.get("evidence", []))
+    return "" if not refused else "repairs " + ("the joined" if by["role"] == "merge" else "its" if by.get("name") == a.get("name") else clean(by.get("name"), 40) + "'s") + " result"
 
 
 def cut_short(d: dict, a: dict) -> tuple[str, str]:
@@ -223,7 +230,7 @@ def verdict(d: dict, a: dict) -> tuple[str, str]:
     if a["role"] in ("proof", "check"):
         return HELPS[a["role"]][1], MUTED
     if not a["patch_digest"]:
-        return "finished, no changes", MUTED
+        return ("broke off, no changes", AMBER) if a.get("cli_ok") is False else ("finished, no changes", MUTED)
     said = [e["verdict"] for e in d.get("evidence", []) if e["stage"] == "screen" and e["digest"] == a["patch_digest"]]
     if not said:
         return "its changes are not checked yet", AMBER
@@ -418,7 +425,7 @@ def _agent(d: dict, a: dict, programs: dict[str, str], now: datetime, tick: int,
     by, helper = checks(d, a), a["role"] in HELPERS
     what = [programs.get(a["source"] or "", ""), clean(a["source"], 60), "planning" if a["role"] == "plan" else "decides who does what" if route and working else "",
             "answers another agent" if a["role"] == "reply" and working else "answered another agent" if a["role"] == "reply" else "",
-            f"{'checked' if helper and not working else 'checks'} {clean(by.get('name'), 40)}'s result" if by else HELPS[a["role"]][not working] if helper else ""]
+            f"{'checked' if helper and not working else 'checks'} {'the joined' if by['role'] == 'merge' else clean(by.get('name'), 40) + "'s"} result" if by else HELPS[a["role"]][not working] if helper else repairs(d, a)]
     if start:
         what.append(took(((end or now) - start).total_seconds()))
     head = Text.assemble((SPINNER[tick % len(SPINNER)] if working else DOT, colour), " ",
@@ -638,7 +645,7 @@ def _card(d: dict, c: dict, tail: tuple, files: list[tuple[str, int, int]], appl
             row("Assumed", *(assumed or [nothing]))
         else:
             row("Unproven", Text("nothing · Assumed: nothing", MUTED))
-    row("Risk", *(Text.assemble(_item(x), (" (the checker says so, it is not shown)", MUTED)) for x in c["risks"]), colour=AMBER if c["risks"] else MUTED)
+    row("Risk", *(Text.assemble(_item(x), ("" if n < c.get("known", 0) else " (the checker thinks so, no test shows it)", MUTED)) for n, x in enumerate(c["risks"])), colour=AMBER if c["risks"] else MUTED)
     if c["checks"] and (asked or any(x["ok"] is False for x in c["checks"])):
         said = [Text(f"{clean(x['name'], 80)}: {_item(x['text'])}", {True: "", False: RED, None: MUTED}[x["ok"]]) for x in c["checks"]]
         row("Checks", Text(" · ", MUTED).join(said))

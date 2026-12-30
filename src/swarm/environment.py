@@ -20,6 +20,9 @@ In the volume, under /opt/env: `project/`, the package files in the project's fo
 `venv/`, Python packages on top of the image's own (so `python -m pytest` works with both). In a container `node_modules` of
 the project is one link to that. It cannot be written to, so the folders where tools keep their caches are links to /tmp.
 
+An `.npmrc` can hold a token or name a program to run, so it stays out. Only a few settings of it are passed on, those that say
+how packages fit together (`_NPMRC`): from the person's folder, and from the tree.
+
 Not covered: packages of the system (apt), npm workspaces, Yarn from version 2 on, Poetry without `[project]`, and what a
 package's own scripts would make out of the project's code.
 """
@@ -29,9 +32,11 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import secrets
 import shlex
+import stat
 import tarfile
 import threading
 import time
@@ -78,8 +83,18 @@ CHROMIUM_ARGS = ("--no-sandbox", "--disable-dev-shm-usage")
 
 _REQUIREMENTS = re.compile(r"(requirements|constraints)[\w.-]*\.txt")
 _NAMES = {"package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock", "uv.lock", "pyproject.toml"}
+# what npm and its like also listen to: a program to run scripts with, options of Node, a hook
+_RC = {".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs"}
+_BOOL = {"true", "false"}
+_NPMRC = {"legacy-peer-deps": _BOOL, "strict-peer-deps": _BOOL, "engine-strict": _BOOL, "force": _BOOL, "ignore-scripts": _BOOL, "prefer-dedupe": _BOOL,
+          "auto-install-peers": _BOOL, "strict-peer-dependencies": _BOOL, "shamefully-hoist": _BOOL, "hoist": _BOOL,
+          "install-strategy": {"hoisted", "nested", "shallow"}, "node-linker": {"isolated", "hoisted"}}
+MAX_NPMRC = 64 * 1024
 _LOCAL = re.compile(r"\s*(-e|--editable)?[\s=]*(\.{1,2}(/|\[|\s|$)|file:)")
-_CALLS = re.compile(r"\b(npm|pnpm|yarn|npm-run-all|run-s|run-p)\b")
+_CALLS = re.compile(r"\b(npm|npx|pnpm|yarn|npm-run-all|run-s|run-p)\b|\bnode\s+--run\b")
+# a package that is not there, in what a program printed: a Python module; a module or a program of npm's
+_NO_MODULE = re.compile(r"No module named '?([\w.]+)")
+_NO_PACKAGE = re.compile(r"Cannot find (?:module|package) '[^'./]|Failed to resolve import \"[^\"./]|(?m:(?:^|: )[\w@-]+: (?:command )?not found$)")
 # wrong on any computer, in contrast to what only this one lacks: a compiler, an answer, a private registry
 _FAULT = re.compile(r"ETARGET|E404|EUSAGE|EJSONPARSE|ERESOLVE|No matching version|No solution found|was not found in the package registry|"
                     r"ERR_PNPM_OUTDATED_LOCKFILE|ERR_PNPM_NO_MATCHING_VERSION|lockfile needs to be updated|Couldn't (?:find|parse)")
@@ -147,20 +162,23 @@ class Recipe:
         return not (self.installs or self.checks or self.start or self.sources or self.notes)
 
 
-def look(archive: bytes, settings: Settings | None = None, start: Start | None = None) -> Recipe:
+def look(archive: bytes, settings: Settings | None = None, start: Start | None = None, folder: Path | None = None) -> Recipe:
     """The recipe of a project's tree (a tar, as `gate.tree_archive` makes it). `settings`: those that count instead of the
-    ones in the tree. `start`: how it is started, if the settings do not say."""
-    found, python_in = _package_files(archive)
+    ones in the tree. `start`: how it is started, if the settings do not say. `folder`: the person's own, for its `.npmrc`."""
+    found, rc, python_in = _package_files(archive)
     settings = settings or read_settings(found.get(SETTINGS))
     installs, files, notes = _installs(found)
     if settings.install is not None:
         installs = [Install(SETTINGS, ".", run) for run in settings.install]
         files, notes = {n: _plain_package(data) if n.endswith("package.json") else data for n, data in found.items() if n != SETTINGS}, []
+    for at in [n.rpartition("/")[0] or "." for n in files if n.rpartition("/")[2] == "package.json"]:
+        if text := _harmless(_persons(folder, at) + b"\n" + rc.get(_join(at, ".npmrc"), b"")):
+            files[_join(at, ".npmrc")] = text
     if settings.problem:
         notes.append(settings.problem)
     everywhere = {p.rpartition("/")[0] or "." for p in found} if settings.install is not None else {i.folder for i in installs}
-    checks = _checks(found, everywhere) if settings.checks is None else [
-        Check(run, ".", "build" if "build" in run else "test", run) for run in settings.checks]
+    checks = _checks(found, rc, everywhere) if settings.checks is None else [
+        Check(run, ".", "build" if "build" in run else "test", _text_of(run, found, rc)) for run in settings.checks]
     return Recipe(tuple(installs), files if installs else {}, tuple(checks), settings.start or start,
                   tuple(sorted(_join(at, "src") for at in python_in)), tuple(notes))
 
@@ -192,12 +210,14 @@ def _join(folder: str, name: str) -> str:
     return name if folder == "." else f"{folder}/{name}"
 
 
-def _package_files(archive: bytes) -> tuple[dict[str, bytes], set[str]]:
-    """The package files of a tree, and the folders of Python projects that keep their modules in src/."""
-    found, src = {}, set()
+def _package_files(archive: bytes) -> tuple[dict[str, bytes], dict[str, bytes], set[str]]:
+    """The package files of a tree, its files in _RC, and the folders of Python projects that keep their modules in src/."""
+    found, rc, src = {}, {}, set()
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         for m in tar:
             *folders, name = m.name.split("/")
+            if name in _RC and len(folders) <= DEEPEST and not m.isdir():
+                rc[m.name] = tar.extractfile(m).read() if m.isreg() else b"-> " + m.linkname.encode("utf-8", "surrogateescape")
             if not m.isreg() or SKIP_DIRS.intersection(folders) or not m.name.isprintable():
                 continue
             if "src" in folders and name.endswith(".py"):
@@ -205,7 +225,28 @@ def _package_files(archive: bytes) -> tuple[dict[str, bytes], set[str]]:
             if (len(folders) <= DEEPEST and m.size <= MAX_FILE and not NOT_THE_PROJECT.intersection(folders)
                     and (name in _NAMES or _REQUIREMENTS.fullmatch(name) or m.name == SETTINGS)):
                 found[m.name] = tar.extractfile(m).read()
-    return found, {at for at in src if _join(at, "pyproject.toml") in found}
+    return found, rc, {at for at in src if _join(at, "pyproject.toml") in found}
+
+
+def _persons(folder: Path | None, at: str) -> bytes:
+    """The `.npmrc` in the person's folder: only for _harmless, and never kept."""
+    if folder is None:
+        return b""
+    try:
+        with open(os.open(folder / at / ".npmrc", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            return f.read(MAX_NPMRC) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else b""
+    except OSError:
+        return b""
+
+
+def _harmless(npmrc: bytes) -> bytes:
+    """What of it is passed on. A later line counts more."""
+    kept = {}
+    for line in npmrc.decode("utf-8", "replace").splitlines():
+        key, eq, value = (x.strip().strip("\"'") for x in line.partition("="))
+        if (value if eq else "true") in _NPMRC.get(key, ()):
+            kept[key] = value if eq else "true"
+    return "".join(f"{k}={v}\n" for k, v in sorted(kept.items())).encode()
 
 
 def _package(data: bytes) -> dict[str, Any]:
@@ -326,7 +367,41 @@ def _python(folders: list[tuple[str, set[str]]], found: dict[str, bytes], files,
         f"{ROOT}/.tool/bin/uv pip install -q --python {VENV}/bin/python " + " ".join(f"-r {shlex.quote(x)}" for x in lists)]))
 
 
-def _checks(found: dict[str, bytes], installed: set[str]) -> list[Check]:
+def _script(package: dict[str, Any], names: set[str]) -> dict[str, Any]:
+    """What these scripts of a package do."""
+    scripts = package.get("scripts") if isinstance(package.get("scripts"), dict) else {}
+    whole = {f"{when}{n}": scripts.get(f"{when}{n}") for n in names for when in ("pre", "", "post")}
+    if _CALLS.search(json.dumps(whole)):         # it may call the others
+        whole = scripts
+    return {"scripts": whole, "config": package.get("config")}
+
+
+def _around(at: str, found: dict[str, bytes], rc: dict[str, bytes]) -> dict[str, Any]:
+    """What else decides how npm runs a script in this folder, there and in the folders above it: with `workspaces` in one
+    of those, npm takes the settings from there."""
+    out: dict[str, Any] = {}
+    for up in ["/".join(at.split("/")[:n]) or "." for n in range(at.count("/") + 2)]:
+        out |= {_join(up, n): hashlib.sha256(rc[_join(up, n)]).hexdigest() for n in _RC if _join(up, n) in rc}
+        if spaces := _package(found.get(_join(up, "package.json"), b"")).get("workspaces"):
+            out[_join(up, "package.json")] = spaces
+    return out
+
+
+def _text_of(run: str, found: dict[str, bytes], rc: dict[str, bytes]) -> str:
+    """What a check of swarm.toml does: with npm that is also what the scripts say that it names."""
+    if not _CALLS.search(run):
+        return run
+    packages = {n: _package(data) for n, data in found.items() if n.rpartition("/")[2] == "package.json"}
+    named = {n: {k for k in p["scripts"] if re.search(rf"(?<![\w-]){re.escape(k)}(?![\w-])", run)} for n, p in packages.items() if isinstance(p.get("scripts"), dict)}
+    if not any(named.values()):         # `npm t`, say
+        named = {n: set(packages[n]["scripts"]) for n in named}
+    around: dict[str, Any] = {}
+    for n in packages:
+        around |= _around(n.rpartition("/")[0] or ".", found, rc)
+    return json.dumps([run, {n: _script(packages[n], names) for n, names in named.items() if names}, around], sort_keys=True)
+
+
+def _checks(found: dict[str, bytes], rc: dict[str, bytes], installed: set[str]) -> list[Check]:
     out = []
     for path in sorted((p for p in found if p.rpartition("/")[2] == "package.json"), key=lambda p: (p.count("/"), p)):
         at, package = path.rpartition("/")[0] or ".", _package(found[path])
@@ -337,9 +412,7 @@ def _checks(found: dict[str, bytes], installed: set[str]) -> list[Check]:
             run = scripts.get(script)
             if not isinstance(run, str) or not run.strip() or "no test specified" in run:
                 continue
-            whole = {k: scripts.get(k) for k in (f"pre{script}", script, f"post{script}")}
-            text = json.dumps(scripts if _CALLS.search(json.dumps(whole)) else whole, sort_keys=True)        # it may call the others
-            out.append(Check(name, at, script, text))
+            out.append(Check(name, at, script, json.dumps([_script(package, {script}), _around(at, found, rc)], sort_keys=True)))
     return out[:2 * MAX_FOLDERS]
 
 
@@ -357,11 +430,29 @@ class Env:
     folders: tuple[str, ...] = ()       # of the project, with `node_modules` in the volume
     python: bool = False
     log: str = ""
+    failed: bool = False                # an installation did; `ok` is also False for what is not supported
 
     @property
     def fault(self) -> bool:
         """The package files themselves are wrong: it would fail on any computer."""
         return not self.ok and not _ONLY_HERE.search(self.log) and _FAULT.search(self.log) is not None
+
+    def lacks(self, base: Env | None) -> tuple[bool, frozenset[str]]:
+        """What is missing here and is not missing without the patch, because an installation failed: (Python packages, the
+        folders without their npm packages). What is only not supported (`Recipe.notes`) is no part of it."""
+        def missing(env: Env | None) -> tuple[bool, set[str]]:
+            python, folders = False, set()
+            for i in env.recipe.installs if env else ():
+                if i.what == SETTINGS:          # nobody knows what it was to install
+                    if env.failed:
+                        python, folders = True, folders | {c.folder for c in env.recipe.checks}
+                elif VENV in i.run:
+                    python = not env.python
+                elif i.folder not in env.folders:
+                    folders.add(i.folder)
+            return python, folders
+        (python, folders), (before, known) = missing(self), missing(base)
+        return python and not before, frozenset(folders - known)
 
     def facts(self) -> dict[str, Any]:
         return {"key": self.key, "ok": self.ok, "reason": self.reason, "digest": self.digest}
@@ -372,7 +463,7 @@ class Env:
     def there(self, sandbox: DockerSandbox) -> Env:
         """Without the volume if somebody removed it: Docker would make an empty one of that name."""
         return self if self.volume is None or _volume(sandbox.client, self.volume) else replace(
-            self, volume=None, folders=(), python=False, ok=False, reason="the installed packages were removed")
+            self, volume=None, folders=(), python=False, ok=False, failed=True, reason="the installed packages were removed")
 
     def variables(self, tree: str, path: str = PATH) -> dict[str, str]:
         """For the commands of a container in which the project is at `tree`."""
@@ -387,6 +478,21 @@ class Env:
         """Link the packages into the project at `tree`. Before anything untrusted has run in the container."""
         if self.volume and self.folders:
             script(sandbox, handle, "place", tree, str(uid), *self.folders)
+
+
+def own_modules(*archives: bytes) -> set[str]:
+    """What an `import` can mean of a project's own files."""
+    out: set[str] = set()
+    for archive in archives:
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            out |= {part.removesuffix(".py") for m in tar for part in m.name.split("/")}
+    return out
+
+
+def for_lack(said: str, lacks: tuple[bool, bool], own: set[str]) -> bool:
+    """Whether a program that printed this did not find a package. `lacks`: (Python, npm) packages could not be installed."""
+    python, npm = lacks
+    return python and any(n.split(".")[0] not in own for n in _NO_MODULE.findall(said)) or npm and _NO_PACKAGE.search(said) is not None
 
 
 def script(sandbox: DockerSandbox, handle: str, *args: str, **kw: Any) -> bytes:
@@ -419,33 +525,30 @@ class Environments:
 
     def prepare(self, recipe: Recipe, image: str, chat_id: UUID | None = None, *, install: bool = True) -> Env:
         """Never raises because of packages: what could not be installed is said in the result. `install` False: only what is there."""
-        from docker.errors import APIError
-
         noted = Env(recipe, ok=not recipe.notes, reason="; ".join(recipe.notes)[:REASON_CHARS])
         if not recipe.installs:
             return noted
         key = recipe.key(image)
         if not install:
             row = self._row(key)
-            return self._env(recipe, row).there(self.sandbox) if row else replace(noted, key=key, ok=False, reason="the packages are not installed yet")
+            env = self._env(recipe, row).there(self.sandbox) if row else None
+            again = self._row(key) if env and env.volume else row       # the volume may be a new one that is being filled
+            if row and again and again["created_at"] == row["created_at"]:
+                return env
+            return replace(noted, key=key, ok=False, failed=True, reason="the packages are not installed yet")
         with self._guard:
             lock = self._locks.setdefault(key, threading.Lock())
         try:
             with lock:
                 row = self._row(key)
                 if row is None or not self._usable(row):
-                    try:
-                        row = self._make(recipe, key, image, chat_id)
-                    except APIError:
-                        if row is None or not row["volume"]:
-                            raise
-                        # what was installed in part is in use now, so there is no other try yet
+                    row = self._make(recipe, key, image, chat_id, row)
                 return self._env(recipe, row).there(self.sandbox)
         except psycopg.Error:
             raise
         except Exception as e:  # noqa: BLE001 - Docker trouble: work goes on without the packages
             log.warning("environment %s could not be prepared: %r", key, e)
-            return replace(noted, key=key, ok=False, reason="the packages could not be installed: Docker did not do its part")
+            return replace(noted, key=key, ok=False, failed=True, reason="the packages could not be installed: Docker did not do its part")
 
     def _row(self, key: str) -> dict | None:
         with connect(self.database_url) as conn:
@@ -461,12 +564,22 @@ class Environments:
         made = row["recipe"]
         reasons = [*([made["reason"]] if made["reason"] else []), *recipe.notes]
         return Env(recipe, row["key"], row["ok"] and not recipe.notes, "; ".join(reasons)[:2 * REASON_CHARS], row["volume"], row["digest"],
-                   tuple(made["folders"]), made["python"], row["log"])
+                   tuple(made["folders"]), made["python"], row["log"], failed=not row["ok"])
 
-    def _make(self, recipe: Recipe, key: str, image: str, chat_id: UUID | None) -> dict:
+    def _make(self, recipe: Recipe, key: str, image: str, chat_id: UUID | None, row: dict | None) -> dict:
+        from docker.errors import APIError, NotFound
+
         volume, t0 = self.name(key), time.monotonic()
-        if old := _volume(self.sandbox.client, volume):
-            old.remove()                # of an installation that was cut off, or failed in part
+        try:                            # of an installation that was cut off or failed in part, or an empty one that Docker made
+            self.sandbox.client.volumes.get(volume).remove()
+        except NotFound:
+            pass
+        except APIError:
+            if row is None or not row["volume"]:
+                raise
+            return row                  # what was installed in part is in use now, so there is no other try yet
+        with connect(self.database_url) as conn:        # before there is a volume again: its row would call it complete
+            conn.execute("DELETE FROM environments WHERE key = %s", (key,))
         self.sandbox.client.volumes.create(volume, labels={"swarm": "1", "swarm.role": "env", "swarm.instance": self.instance})
         failed, there = self._install(recipe, key, image, volume)
         works = bool(there["folders"] or there["python"])

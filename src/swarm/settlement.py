@@ -25,7 +25,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import ledger, metering, outbox, requirements
+from swarm import environment, ledger, metering, outbox, requirements
 
 STALE_AFTER_S = 660
 OUTCOMES = ("accepted", "rejected", "inconclusive", "no_candidate", "baseline_failed", "cancelled")
@@ -151,5 +151,15 @@ def close(conn: psycopg.Connection, job_id: UUID, outcome: str, reason: str | No
             (outcome, reason, job_id),
         )
         requirements.settle(conn, job_id, outcome)
+        if outcome in requirements.KEPT:        # only now: a result that the project does not go on from says nothing of the next
+            _keep_start(conn, job_id)
         outbox.emit(conn, "job.closed", {"job_id": str(job_id), "outcome": outcome, "reason": reason})
         return True
+
+
+def _keep_start(conn: psycopg.Connection, job_id: UUID) -> None:
+    """How the final check could start the project (evidence.metrics["proof"]["start"]), for later rounds."""
+    row = conn.execute("SELECT m.chat_id, e.metrics->'proof'->'start' AS start FROM evidence e JOIN chat_messages m ON m.job_id = e.job_id "
+                       "WHERE e.job_id = %s AND e.stage = 'final' ORDER BY e.id DESC LIMIT 1", (job_id,)).fetchone()
+    if row and row["start"]:
+        environment.keep_start(conn, row["chat_id"], environment.Start(row["start"]["command"], row["start"]["url"]))

@@ -228,7 +228,8 @@ def build_payload(*, job: dict, task: Task | None, image_digest: str | None, can
     carry hidden-derived counts and final perf statistics. `grade.private_log` (raw hidden-test
     and bench output) is never included.
 
-    `asked`: what the person asked for, each with its state (requirements.states). A round has them, other jobs do not.
+    `asked`: what the person asked for, each with its state (requirements.states). A round has them, other jobs do not. How many
+    are proven stands beside it: the verdict alone does not say so.
 
     `task` is None when the task folder cannot be loaded or no longer matches the job's
     task_digest (outcome_reason task_unavailable / task_changed): the task block then carries
@@ -286,6 +287,9 @@ def build_payload(*, job: dict, task: Task | None, image_digest: str | None, can
     }
     if asked:
         payload["requirements"] = list(asked)
+        payload["proven"] = {"proven": sum(r["state"] == "proven" for r in asked), "of": len(asked)}
+    if env := next((s.detail for s in grade.stages if s.name == "environment"), None) if grade is not None else None:
+        payload["environment"] = env.get("digest")      # of the installed packages that the final check ran with
     payload = jsonable(payload)
     canonical_json(payload)  # fail here, not at signing time, if anything is not JSON-safe
     return payload
@@ -364,6 +368,8 @@ def render_replay(payload: dict) -> str:
     t = payload["task"]
     q = shlex.quote
     cmd = f"{t['checks']['build']} && {t['checks']['visible_tests']}"
+    # not in the receipts of before, whose script stays as it was
+    bare = 'echo "replay: note: the check also had the packages that the project names; they are not installed here" >&2\n' if payload.get("environment") else ""
     return f"""#!/bin/sh
 # Replay of swarm job {_safe(payload['job_id'])} (task {_safe(t['name'])}, outcome {_safe(payload['outcome'])}).
 # Re-applies patch.diff to the base commit in an empty directory and runs the task's build and
@@ -383,7 +389,7 @@ ID=$(docker image inspect --format '{{{{.Id}}}}' "$IMAGE" 2>/dev/null || true)
 if [ "$ID" != "$IMAGE_DIGEST" ]; then
   echo "replay: warning: $IMAGE is ${{ID:-missing}}, the receipt recorded $IMAGE_DIGEST" >&2
 fi
-git -C "$REPO" cat-file -e "$BASE_COMMIT^{{commit}}"
+{bare}git -C "$REPO" cat-file -e "$BASE_COMMIT^{{commit}}"
 git -C "$REPO" archive "$BASE_COMMIT" | tar -x -C "$WORK"
 if [ -s "$HERE/patch.diff" ]; then
   (cd "$WORK" && GIT_CEILING_DIRECTORIES=$(dirname "$WORK") git apply "$HERE/patch.diff")

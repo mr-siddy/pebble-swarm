@@ -7,6 +7,7 @@ runner, which parses the report as root.
 Test ids are `<classname>::<name>` as written in the report, e.g. `tests.test_calc::test_add`;
 `[checks].flaky` uses the same form.
 """
+import re
 import xml.etree.ElementTree as ET
 
 MAX_IDS = 50
@@ -14,9 +15,21 @@ MAX_ID_BYTES = 200        # per failing test id
 MAX_IDS_BYTES = 8 * 1024  # all failing ids together
 
 
+def _missing_module(case) -> str | None:
+    """The module this test could not import, if it failed by that."""
+    for child in case:
+        said = child.get("message") or ""
+        if child.tag == "error":        # while its file was loaded or a fixture made: the message only says so
+            said = next((x[1:].strip() for x in reversed((child.text or "").splitlines()) if x.startswith("E ")), "")
+        if child.tag in ("failure", "error") and (found := re.match(r"ModuleNotFoundError: No module named '([\w.]{1,100})'", said)):
+            return found[1]
+    return None
+
+
 def summarize(xml: bytes) -> dict:
     executed = failures = errors = skipped = collection_errors = 0
     failed: list[str] = []
+    missing: dict[str, str] = {}
     for case in ET.fromstring(xml).iter("testcase"):
         tags = {child.tag for child in case}
         if "skipped" in tags:
@@ -27,9 +40,13 @@ def summarize(xml: bytes) -> dict:
         errors += "error" in tags
         if tags & {"failure", "error"}:
             failed.append(f"{case.get('classname', '')}::{case.get('name', '')}")
+            if module := _missing_module(case):
+                missing[failed[-1]] = module
         collection_errors += "error" in tags and not case.get("classname")  # pytest's form
+    ids = _capped(failed)
+    missing = {i: missing[i] for i in ids["failed_ids"] if i in missing}
     return {"executed": executed, "failures": failures, "errors": errors, "skipped": skipped,
-            "collection_errors": collection_errors, "failed_total": len(failed), **_capped(failed)}
+            "collection_errors": collection_errors, "failed_total": len(failed), **ids, **({"missing_modules": missing} if missing else {})}
 
 
 def _capped(ids: list[str]) -> dict:

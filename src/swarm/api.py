@@ -26,7 +26,7 @@ POST /chats                the first message to one, with its folder if any; a f
 GET  /chats/{id}           what was said to it, and what became of each message
 POST /chats/{id}/messages  the next message: it starts a round, is told to an agent that works, or waits
 DELETE /chats/{id}/messages/{mid}  take back one that waits
-POST /chats/{id}/folder    look at the folder now: the person took a result, or took one back
+POST /chats/{id}/folder    look at the folder now: the person took a result, or took one back (`applied`, `undone`: those jobs)
 POST /chats/{id}/fresh     start anew: new agents that know nothing of what was said
 GET  /agents/{id}          one agent of a project: its turns, what it did in them, and what was said to it
 GET  /tasks                task folders that can be submitted
@@ -78,7 +78,7 @@ from uuid import UUID
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
-from pydantic import Base64Bytes, BaseModel, ConfigDict
+from pydantic import Base64Bytes, BaseModel, ConfigDict, Field
 
 from swarm import attached, capacity, card, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, sources, store, strategies, webui
 from swarm.agents import AGENT_IMAGE, AGENTS, AUTH_MODES
@@ -260,6 +260,12 @@ class MessageRequest(BaseModel):
     to: UUID | None = None                         # the agent it is for; None: the orchestrator
     message_id: UUID | None = None                 # chosen by the client: a repeated request is the same message
     files: list[FileRequest] = []
+
+
+class FolderRequest(BaseModel):
+    """What the person did in their folder with the results of these jobs."""
+    applied: list[UUID] = Field([], max_length=500)
+    undone: list[UUID] = Field([], max_length=500)
 
 
 class PickRequest(BaseModel):
@@ -740,9 +746,9 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         return {"ok": True}
 
     @app.post("/chats/{chat_id}/folder")
-    def look_at_folder(chat_id: UUID) -> dict:
+    def look_at_folder(chat_id: UUID, body: FolderRequest | None = None) -> dict:
         with conn_factory() as conn, swarm_errors():
-            return {"looked": swarms.look_at_folder(conn, chat_id)}
+            return {"looked": swarms.look_at_folder(conn, chat_id, *((body.applied, body.undone) if body else ()))}
 
     @app.post("/chats/{chat_id}/fresh")
     def start_anew(chat_id: UUID) -> dict:

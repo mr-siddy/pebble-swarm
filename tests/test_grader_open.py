@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+from dataclasses import replace
 
 import pytest
 
@@ -158,14 +160,73 @@ def test_a_start_is_tried_and_generated_files_are_built_again(grader, tmp_path):
     assert files is None and "SyntaxError" in said
 
 
-@pytest.mark.parametrize("log, verdict", [("npm error code ETARGET", "rejected:build"), ("npm error code ENOTFOUND", "inconclusive")])
-def test_packages_of_a_patch_that_could_not_be_installed(grader, tmp_path, log, verdict):
-    task, repo = project(tmp_path, WEB)
-    base_env = env_of(repo, task)
-    patch = diff_for(repo, {"web/src/main.js": "= 2\n"})
-    env = Env(env_of(repo, task, patch).recipe, key="k", ok=False, reason="r", log=log)
-    g = grader.grade(task, patch, "screen", baseline=grader.baseline(task, "screen", base_env), env=env, base_env=base_env)
-    assert g.verdict == verdict and public_metrics(g)["environment"]["reason"] == "r"
-    # it was so before: nothing to blame the patch for
-    both = grader.grade(task, diff_for(repo, {"new.txt": "x"}), "screen", env=env, base_env=env)
-    assert both.verdict == "pass"
+SHOP = {"shop.py": "def f():\n    return 1\n", "test_a.py": "from shop import f\ndef test_f():\n    assert f() == 1\n", "test_b.py": "def test_b():\n    assert True\n",
+        "web/package.json": json.dumps({"scripts": {"build": "node build.js", "test": "node t.js"}}), "web/build.js": "", "web/t.js": ""}
+NEEDS = {"requirements.txt": "toolz\n"}
+BROKEN = {"shop.py": "def f():\n    return 2\n"}
+
+
+def lacking(repo, task, patch, log="error: dns error", **kw) -> Env:
+    """What becomes of a patch whose packages cannot be installed on this computer."""
+    return Env(env_of(repo, task, patch, None).recipe, key="k", ok=False, reason="r", failed=True, log=log, **kw)
+
+
+@pytest.mark.parametrize("changes, verdict", [
+    (NEEDS | {"test_n.py": "def test_n():\n    import toolz\n"}, "inconclusive"),
+    (NEEDS | {"test_n.py": "import toolz\n"}, "inconclusive"),                 # pytest then runs no other test
+    (NEEDS | {"new.txt": "x"}, "inconclusive"),
+    (NEEDS | BROKEN, "rejected:correctness"),
+    (NEEDS | BROKEN | {"test_n.py": "import toolz\n"}, "rejected:correctness"),
+    (NEEDS | {"shop.py": None, "test_b.py": None}, "rejected:correctness"),       # a module of its own, not a package
+    (NEEDS | {"test_a.py": "def test_f():\n    raise AssertionError(\"No module named 'toolz'\")\n"}, "rejected:correctness"),
+    (NEEDS | {"web/build.js": "throw new Error('no')\n"}, "rejected:build"),
+    (NEEDS | {"web/t.js": "require('left-pad')\n"}, "rejected:correctness"),     # npm could install all it was asked for
+    ({"web/package.json": json.dumps({"scripts": {"build": "node build.js", "test": "node t.js"}, "dependencies": {"left-pad": "1"}}),
+      "web/package-lock.json": '{"lockfileVersion": 3}', "web/t.js": "require('left-pad')\n"}, "inconclusive"),
+    ({"web/package.json": json.dumps({"scripts": {"build": "node build.js", "test": "node t.js"}, "dependencies": {"left-pad": "1"}}),
+      "web/package-lock.json": '{"lockfileVersion": 3}', "web/t.js": "throw new Error('no')\n"}, "rejected:correctness")])
+def test_only_what_fails_for_want_of_a_package_is_excused(grader, tmp_path, changes, verdict):
+    task, repo = project(tmp_path, SHOP)
+    base_env, patch = env_of(repo, task, start=None), change(repo, changes)
+    env = lacking(repo, task, patch)
+    g = grader.grade(task, patch, "screen", env=env, base_env=base_env)
+    m = public_metrics(g)
+    assert g.verdict == verdict, m
+    assert any(x.get("lacking") for x in [m["visible"], *m.get("checks", {}).get("list", [])]) == (verdict == "inconclusive" and "new.txt" not in changes)
+    # wrong package files are the patch's fault, unless they were wrong before
+    wrong = replace(env, log="npm error code ERESOLVE")
+    assert grader.grade(task, patch, "screen", env=wrong, base_env=base_env).verdict == "rejected:build"
+    assert grader.grade(task, change(repo, {"new.txt": "x"}), "screen", env=wrong, base_env=wrong).verdict == "pass"
+
+
+@pytest.mark.parametrize("extra", [{"tool/package.json": json.dumps({"workspaces": ["a"]})}, {"tool/pyproject.toml": "[tool.poetry]\nname='x'\n"}])
+def test_a_file_that_is_not_supported_excuses_nothing(grader, tmp_path, extra):
+    task, repo = project(tmp_path, SHOP)
+    for changes, verdict in ((BROKEN, "rejected:correctness"), ({"new.txt": "x"}, "pass")):
+        patch = change(repo, changes | extra)
+        recipe = env_of(repo, task, patch, None).recipe
+        assert recipe.notes
+        assert grader.grade(task, patch, "screen", env=Env(recipe, ok=False, reason=recipe.notes[0]), base_env=env_of(repo, task, start=None)).verdict == verdict
+
+
+def test_a_setting_of_npm_that_switches_a_check_off_is_seen(grader, tmp_path):
+    task, repo = project(tmp_path, SHOP)
+    for extra in ({"web/.npmrc": "script-shell=/bin/true\n"}, {".npmrc": "script-shell=/bin/true\n", "package.json": json.dumps({"workspaces": ["web"]})}):
+        patch = change(repo, {"web/build.js": "throw new Error('no')\n"} | extra)
+        g = grader.grade(task, patch, "screen", env=env_of(repo, task, patch, None), base_env=env_of(repo, task, start=None))
+        found = public_metrics(g)["checks"]["list"]
+        assert len(found) == 2 and all(c["ok"] and c["changed_by_patch"] for c in found), found
+
+
+def change(repo, changes: dict[str, str | None]) -> bytes:
+    """As diff_for; None removes a file."""
+    for name, text in changes.items():
+        if text is None:
+            git(repo, "rm", "-q", name)
+        else:
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text)
+    git(repo, "add", "-A")
+    patch = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--binary"], capture_output=True, check=True).stdout
+    git(repo, "reset", "-q", "--hard")
+    return patch

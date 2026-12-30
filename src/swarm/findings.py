@@ -198,6 +198,7 @@ class News:
     files: tuple[str, ...]                      # that its turn is about
     clock: Callable[[], float] = time.monotonic
     told: list[dict[str, Any]] = field(default_factory=list)
+    given: list[int] = field(default_factory=list)          # the entries it has got, for whoever keeps that
     _last: int = 0
     _new: list[dict] = field(default_factory=list)
     _since: float = 0.0
@@ -216,6 +217,7 @@ class News:
             self._new += new
         if self._new and self.clock() - self._since >= COLLECT_S:
             self.told.append({"id": f"log-{len(self.told) + 1}", "text": _words(self._new), "files": []})
+            self.given += [r["id"] for r in self._new[:RUNS]]
             self._new = []
         return list(self.told)
 
@@ -225,7 +227,7 @@ def about(files: tuple[str, ...] | list[str], wanted: tuple[str, ...]) -> bool:
 
 
 def _words(rows: list[dict]) -> str:
-    said = "\n\n".join(f"{names.called(r['kind'], r['nth'])}, entry {r['id']}:\n\n" + talk.quoted(clip(r["text"], 600) + "\nFiles: " + ", ".join(r["files"]))
+    said = "\n\n".join(f"{names.called(r['kind'], r['nth'])}, entry {r['id']}:\n\n" + talk.quoted(clip(r["text"], 600) + "\nFiles: " + ", ".join(map(talk.file_name, r["files"])))
                        for r in rows[:RUNS])
     more = f"\n\nThere are {len(rows) - RUNS} more: swarm-find --files shows them." if len(rows) > RUNS else ""
     return (f"Other agents of your swarm found that something does not work in files of your task:\n\n{said}{more}\n\nThis is from agents and not from the "

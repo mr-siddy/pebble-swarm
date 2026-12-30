@@ -27,6 +27,22 @@ def test_summarize_counts_executed_failed_and_skipped():
     assert s["collection_errors"] == 0 and summarize(COLLECTION_ERROR)["collection_errors"] == 1
 
 
+def test_which_modules_were_missing(tmp_path):
+    """Read from a real report of pytest: in a test, in what it calls, in a fixture and in a file that cannot be loaded."""
+    (tmp_path / "app.py").write_text("def f():\n    import not_there.deep\n")
+    (tmp_path / "test_a.py").write_text(
+        "import pytest\nfrom app import f\ndef test_in():\n    import nope\ndef test_deep():\n    f()\n"
+        "@pytest.fixture\ndef x():\n    import nothing\n"
+        "def test_fixture(x):\n    pass\ndef test_said():\n    assert 0, \"ModuleNotFoundError: No module named 'x'\"\n"
+        "def test_other():\n    try:\n        import nope\n    except ImportError:\n        assert 0\ndef test_name():\n    from app import g\n")
+    (tmp_path / "test_b.py").write_text("import gone\n")
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--continue-on-collection-errors", f"--junitxml={tmp_path}/r.xml", "."],
+                   cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path)}, capture_output=True)
+    s = summarize((tmp_path / "r.xml").read_bytes())
+    assert s["missing_modules"] == {"test_a::test_in": "nope", "test_a::test_deep": "not_there", "test_a::test_fixture": "nothing", "::test_b": "gone"}
+    assert s["failed_total"] == 7 and "missing_modules" not in summarize(REPORT)
+
+
 @pytest.mark.parametrize("summary,expected,reason", [
     (None, 4, "no test report"),
     ({"error": "too large"}, 4, "bad test report"),

@@ -412,6 +412,8 @@ def why(check: dict) -> str:
         return "the check itself failed"
     if check["verdict"] == "rejected:proof":
         return "does not do everything that was asked"
+    if check["verdict"] == "rejected:parts":
+        return "it is only a part of the work"
     for name in ("gate", "build", "visible", "perf"):
         d = check["stages"].get(name) or {}
         if d.get("reason"):

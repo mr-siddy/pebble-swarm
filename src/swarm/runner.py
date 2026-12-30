@@ -45,6 +45,8 @@ Transitions, first applicable wins (job state -> what `step` does):
               While a screen is pending the strategy is not consulted.
             hidden tests (swarm.proof) that were not tried -> run them on the unchanged project in the
               background, then record_evidence("proof")
+            tests of a checker (swarm.checking) that did not run yet -> run them on the result it looked at. Those that fail
+              each time count from then on, too: record_evidence("proof")
             a whole result that passed its screen, and what can be proven is known -> hold it against them in the
               background: evidence "screen" again, complete. Until then it counts as one that is still being made, so
               everything else goes on. Tried again after an error like a screen; then nothing is proven.
@@ -72,7 +74,8 @@ Transitions, first applicable wins (job state -> what `step` does):
             now >= deadline (not dispatched)     -> settling   (reason "deadline_passed")
             2 grade attempts lost                -> settling   (reason "grader_unavailable")
             1 lost                               -> release its hold, rehold_reserve(n), new grade task
-            dispatch grade task (reserve moves onto the attempt), start the grade worker
+            dispatch grade task (reserve moves onto the attempt), start the grade worker: if one is free, and
+              for the last GRADE_MARGIN_S before the deadline in any case. Other checks of this job do not count
   settling  fence running attempts, remove containers -> reconcile (wait if not done)
             -> release_all -> bill -> sign receipt (refused if the payload's verdict disagrees
             with the outcome) -> bundle -> settlement.close -> closed
@@ -88,6 +91,7 @@ baseline_failed, otherwise no_candidate.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
@@ -124,6 +128,7 @@ SWEEP_GRACE_S = 300               # leases.sweep idle bound = max session timeou
 MAX_GRADE_ATTEMPTS = 2
 WEB_AGAIN_S = 600                 # images that could not be made are not tried again before this
 WRITES_TESTS = ("proof", "check")
+EXTRA_WAIT_S = 600                # finished work waits no longer than this for a login for who checks it or writes its tests
 MAX_SCREEN_TRIES = 3              # a screen error is retried twice, then stored
 MAX_BASELINE_ERRORS = 3           # consecutive baseline errors before baseline_error
 MAX_ERRORS = 100                  # Runner.errors keeps the last MAX_ERRORS step failures
@@ -194,6 +199,8 @@ class _Running:
     asked: tuple[int, ...] = ()             # roles proof and check: the requirements it may write tests for
     tests: dict[str, bytes] = field(default_factory=dict)      # and those of before that stay as they are
     web: bool = False                       # the project serves a page
+    prompt: str = ""                        # hash of what it was asked; none for those who know hidden tests, because it would confirm a guess
+    findings: list[int] = field(default_factory=list)          # the entries of the project's log it was given
 
 
 @dataclass
@@ -241,6 +248,11 @@ def grade_from_json(d: dict[str, Any]) -> GradeResult:
 def public_metrics(g: GradeResult) -> dict[str, Any]:
     """Evidence metrics: {stage name: public stage detail} (what strategy reads)."""
     return {s.name: receipts.jsonable(s.detail) for s in g.stages}
+
+
+def _packages(facts: dict[str, Any] | None) -> tuple[str, bool]:
+    """Which packages there were, and whether all of them, from Env.facts."""
+    return (facts or {}).get("key", ""), (facts or {}).get("ok", True)
 
 
 def final_outcome(verdict: str) -> str:
@@ -461,7 +473,7 @@ class Runner:
 
     def _submit_check(self, key: tuple, check_fn: Callable[[], Any], **kw: Any) -> bool:
         """Start a background check unless all check workers are busy. True if started."""
-        if self._in_flight(key[1] if key[0] == "grade" else None) >= self._check_workers():
+        if key[0] != "grade" and self._in_flight() >= self._check_workers():        # _step_grading asked already
             return False
         future = _spawn(f"swarm-{key[0]}", check_fn)
         future.add_done_callback(lambda _f: self._wake.set())
@@ -534,7 +546,7 @@ class Runner:
                     _spawn("swarm-browser", lambda: self._make_browser(task))
             if self._trial_step(job_id, task, view):
                 return True
-            view = self._writer(job, view, now)
+            view = self._writer(job, task, view, now)
             view = self._checkers_step(job_id, task, view)
             view = view and self._proofs_step(job_id, task, view)
             if view is None:
@@ -546,6 +558,8 @@ class Runner:
             member = team.get(self.conn, decision.agent) if decision.agent else None
             busy = member is not None and any(r.member and r.member.id == member.id and not r.future.done() for r in self._sessions.values())
             source = None if busy else self._source_for(job, view, decision, member if decision.nth is None else None, now)      # busy: its last turn is still being put away
+            if source is not None and decision.role == "check" and self._why_not(self._need(job_id, task, source)):
+                source = None
             if source is not None:
                 break
             if decision.role == "reply":
@@ -555,6 +569,9 @@ class Runner:
                 view = replace(view, writer="busy")
                 continue
             place = (decision.wave, decision.lane)
+            if decision.role == "check" and place not in view.given_up and self._waited(job, f"check {decision.wave}", now):
+                view = replace(view, given_up=view.given_up | {place})
+                continue
             if place in view.waiting:
                 return False
             view = replace(view, waiting=view.waiting | {place})        # nobody else has to wait because this one does
@@ -569,8 +586,7 @@ class Runner:
         if isinstance(decision, Merge):
             return self._start_merge(job_id, task, decision, now)
         assert isinstance(decision, WorkOrder)
-        project = self._project(job_id, task)
-        need = capacity.learned(self.conn, source.name) + int(project * capacity.COPY)
+        project, need = self._project(job_id, task), self._need(job_id, task, source)
         why = self._why_not(need)
         if why != self._waiting:
             self._waiting = why
@@ -603,14 +619,29 @@ class Runner:
             return sources.of_kind(available, on, role, turn, blocked, running)
         return sources.choose(available, role, turn, blocked, running, other_than=order.other_than)
 
-    def _writer(self, job: dict, view, now: datetime):
+    def _writer(self, job: dict, task: Task, view, now: datetime):
         """With why the one who writes the hidden tests cannot start now, if it is his turn."""
         order = orchestrator.writer(view, strategy.GRADE_MARGIN_S, strategy.MIN_HOLD_MICROS)
-        if order is None or self._source_for(job, view, order, None, now) is not None:
+        source = order and self._source_for(job, view, order, None, now)
+        finished = [s for s in view.sessions if orchestrator.whole(view, s) and s.screen_verdict in proof.PROVABLE and "proof" not in s.screen_metrics]
+        if order is None or source is not None and not (finished and self._why_not(self._need(job["id"], task, source))):
             return view
         available = sources.job_sources(job)
         blocked = sources.blocked_names(self.conn, available, now)
-        return replace(view, writer="blocked" if all(s.name in blocked for s in available) else "busy")
+        given_up = all(s.name in blocked for s in available) or finished and self._waited(job, "tests", now)
+        return replace(view, writer="blocked" if given_up else "busy")
+
+    def _waited(self, job: dict, what: str, now: datetime) -> bool:
+        """Whether an extra (EXTRA_WAIT_S) has waited as long as it may. When it began to wait is written down, so that a restart does not begin anew."""
+        since = ((job["plan"] or {}).get("waits") or {}).get(what)
+        if since is None:
+            self.conn.execute("UPDATE jobs SET plan = plan || jsonb_build_object('waits', COALESCE(plan->'waits', '{}') || %s) WHERE id = %s AND plan IS NOT NULL",
+                              (Jsonb({what: now.isoformat()}), job["id"]))
+        return since is not None and now - datetime.fromisoformat(since) >= timedelta(seconds=EXTRA_WAIT_S)
+
+    def _need(self, job_id: UUID, task: Task, source: sources.JobSource) -> int:
+        """The memory that a session of it takes, about."""
+        return capacity.learned(self.conn, source.name) + int(self._project(job_id, task) * capacity.COPY)
 
     def _own_pick(self, chat_id: UUID, member: team.Member | None, order: WorkOrder) -> crew.Want:
         """What the person chose for this very agent."""
@@ -718,14 +749,8 @@ class Runner:
             key = ("screen", job_id, digest)
             if key in self._checks:
                 continue
-            rec = store.baseline(self.conn, job_id)
-            base = (Baseline(rec.visible_tests, None, failed_ids=tuple(rec.detail.get("failed_ids") or ()),
-                             failed_total=rec.detail.get("failed_total") or 0, checks=tuple(rec.detail.get("checks") or ()),
-                             app=rec.detail.get("app"), generated=tuple(rec.detail.get("generated") or ()))
-                    if rec is not None and rec.ok else None)
-            patch = self.objects.get(digest)
-            if not self._submit_check(key, lambda p=patch, b=base: self._judge(job_id, task, p, "screen", baseline=b),
-                                      digest=digest):
+            rec, patch = store.baseline(self.conn, job_id), self.objects.get(digest)
+            if not self._submit_check(key, lambda p=patch, b=rec: self._screen(job_id, task, p, b), digest=digest):
                 break   # no free check worker: wait (never decide on an unscreened patch)
             started = True
         if started:
@@ -733,6 +758,22 @@ class Runner:
         if pending or any(c.job_id == job_id and c.kind == "screen" for c in self._checks.values()):
             return False
         return None
+
+    def _screen(self, job_id: UUID, task: Task, patch: bytes, rec: BaselineRecord | None) -> tuple[GradeResult, BaselineRecord | None]:
+        """(the grade, a new baseline if the one in `rec` was made with other packages: some could not be installed then, or
+        cannot now, and what fails for that would count against the patch)."""
+        new = None
+        if rec is not None and task.kind == "open":
+            env = self._env(job_id, task)
+            if _packages(rec.detail.get("environment")) != _packages(env and env.facts()):
+                rec = new = self._baseline(task, job_id)
+                if not new.ok:          # to store that would end the round, whatever else is under way
+                    raise RuntimeError(f"the new baseline failed: {new.detail.get('reason')}")
+        base = (Baseline(rec.visible_tests, None, failed_ids=tuple(rec.detail.get("failed_ids") or ()),
+                         failed_total=rec.detail.get("failed_total") or 0, checks=tuple(rec.detail.get("checks") or ()),
+                         app=rec.detail.get("app"), generated=tuple(rec.detail.get("generated") or ()))
+                if rec is not None and rec.ok else None)
+        return self._judge(job_id, task, patch, "screen", baseline=base), new
 
     def _judge(self, job_id: UUID, task: Task, patch: bytes, mode: str, **more: Any) -> GradeResult:
         """What the grader says. A result in which somebody still has to choose between two versions is never good, and of that
@@ -809,7 +850,7 @@ class Runner:
         store.finish_session(self.conn, c.attempt_id, c.epoch, None, digest, None, result, self.clock())
 
     def _apply_screen(self, job_id: UUID, task: Task, c: _Check) -> None:
-        g, exc = self._result(c)
+        out, exc = self._result(c)
         if exc is not None:
             tries = self._note_screen_error(job_id, c.digest)
             log.warning("job %s: screen of %s failed (%d/%d): %r", job_id, c.digest, tries, MAX_SCREEN_TRIES, exc)
@@ -818,10 +859,13 @@ class Runner:
             verdict, metrics = "error:screen", {"error": repr(exc)[:ERROR_CHARS]}
             version = grader_mod.evaluator_version(task, self._image_id(task))
         else:
+            g, baseline = out
             verdict, metrics, version = g.verdict, public_metrics(g), g.evaluator_version
         with self.conn.transaction():
             if not self._still_open(job_id):
                 return
+            if exc is None and baseline is not None:
+                store.renew_baseline(self.conn, job_id, baseline)
             store.record_evidence(self.conn, job_id, c.digest, "screen", verdict, metrics, version)
         faults.point("screen")
 
@@ -838,12 +882,24 @@ class Runner:
         asked, text = proof.testable(proof.asked(self.conn, job_id)), orchestrator.agreed_on(view)
         return self._submit_check(key, lambda: self._trial(job_id, task, self.objects.get(digest), asked, text), digest=digest)
 
-    def _trial(self, job_id: UUID, task: Task, tests: bytes, asked: tuple, text: str) -> tuple[dict, dict, bool]:
+    def _trial(self, job_id: UUID, task: Task, tests: bytes, asked: tuple, text: str) -> tuple[dict, dict, bool, dict]:
         there = [r for r in asked if r.id in proof.unpack(tests)]
-        env = self._proof_env(job_id, task, b"")
-        self._browser(task, env, proof.uses_page(proof.unpack(tests)))
-        run = self.grader.prove(task, b"", tests, there, env, runs=proof.RUNS)
-        return *proof.tried(asked, run, [r.id for r in there], text, env is not None and env.recipe.start is not None), bool(run.started)
+        env, found, started, ways = self._envs(job_id, task, b"").get("env"), [], False, {}
+        files = proof.unpack(tests)
+        for start in self._starts(job_id, task) or [None]:
+            wanted = there if not found else [r for r in there if proof.uses_app({r.id: files[r.id]})]
+            if not wanted:
+                break
+            env = self._started_with(env, start)
+            self._browser(task, env, proof.uses_page(files))
+            run = self.grader.prove(task, b"", tests, wanted, env, runs=proof.RUNS)
+            here = proof.tried(asked if not found else wanted, run, [r.id for r in wanted], text, start is not None)
+            found.append(here)
+            started |= bool(run.started)
+            for n, state in here[0].items():
+                if state == proof.READY and start is not None:
+                    ways.setdefault(n, []).append(proof.way(start))
+        return *proof.together(asked, found), started, ways
 
     def _apply_trial(self, job_id: UUID, task: Task, c: _Check) -> None:
         out, exc = self._result(c)
@@ -852,15 +908,15 @@ class Runner:
             log.warning("job %s: trial of hidden tests failed (%d/%d): %r", job_id, tries, MAX_SCREEN_TRIES, exc)
             if tries < MAX_SCREEN_TRIES:
                 return
-            out = {r.id: proof.USELESS for r in proof.testable(proof.asked(self.conn, job_id))}, {}, False
-        states, wrong, started = out
+            out = {r.id: proof.USELESS for r in proof.testable(proof.asked(self.conn, job_id))}, {}, False, {}
+        states, wrong, started, ways = out
         said = self.objects.put(receipts.canonical_json({str(n): w for n, w in wrong.items()}))
         with self.conn.transaction():
             if not self._still_open(job_id):
                 return
             store.put_artifact(self.conn, job_id, said, "log", [c.digest], None, label="private")
             store.record_evidence(self.conn, job_id, c.digest, "proof", proof.TRIED, {
-                "states": {str(n): s for n, s in states.items()}, "wrong": sorted(wrong), "started": started, "log": said},
+                "states": {str(n): s for n, s in states.items()}, "wrong": sorted(wrong), "started": started, "log": said, "starts": {str(n): w for n, w in ways.items()}},
                 grader_mod.evaluator_version(task, self._image_id(task)))
         faults.point("screen")
 
@@ -881,11 +937,11 @@ class Runner:
             self._submit_check(key, lambda: self._try_checkers(job_id, task, new, asked, text), digest=new["tests"], attempt_id=new["id"])
         return orchestrator.held(view, {new["tests"]})
 
-    def _try_checkers(self, job_id: UUID, task: Task, new: dict, asked: tuple, text: str) -> tuple[bytes, set[int], set[int]]:
+    def _try_checkers(self, job_id: UUID, task: Task, new: dict, asked: tuple, text: str) -> tuple[bytes, set[int], set[int], list | None]:
         patch, tests = self.objects.get(new["result"]), self.objects.get(new["tests"])
         env = self._proof_env(job_id, task, patch)
         self._browser(task, env, proof.uses_page(proof.unpack(tests)))
-        return tests, *proof.shown(self.grader.prove(task, patch, tests, asked, env, runs=proof.RUNS), text)
+        return tests, *proof.shown(self.grader.prove(task, patch, tests, asked, env, runs=proof.RUNS), text), proof.way(env.recipe.start) if env else None
 
     def _apply_checkers(self, job_id: UUID, task: Task, c: _Check) -> None:
         out, exc = self._result(c)
@@ -895,12 +951,13 @@ class Runner:
             if tries >= MAX_SCREEN_TRIES:
                 self._record_checkers(job_id, task, c.attempt_id, b"", set(), checking.NOT_RUN)
             return
-        tests, problems, useless = out
+        tests, problems, useless, start = out
         words = {r.id: r.words for r in proof.asked(self.conn, job_id)}
-        self._record_checkers(job_id, task, c.attempt_id, tests, problems, *(checking.doubt(words[n]) for n in sorted(useless)))
+        self._record_checkers(job_id, task, c.attempt_id, tests, problems, *(checking.doubt(words[n]) for n in sorted(useless)), start=start)
 
-    def _record_checkers(self, job_id: UUID, task: Task, attempt_id: UUID, tests: bytes, problems: set[int], *risks: str) -> None:
-        """`risks`: what the person is told of the tests that decide nothing. Before those of the checker itself: these are certain."""
+    def _record_checkers(self, job_id: UUID, task: Task, attempt_id: UUID, tests: bytes, problems: set[int], *limits: str,
+                         start: list | None = None) -> None:
+        """`limits`: what the person is told of the tests that decide nothing. `start`: how the project was started for them."""
         there = proof.unpack(tests) if problems else {}
         kept = proof.pack({proof.name(n): there[n] for n in problems}, problems) if problems else None
         digest = self.objects.put(kept) if kept else None
@@ -911,28 +968,33 @@ class Runner:
             if "shown" in row:
                 return
             self.conn.execute("UPDATE attempts SET result = %s WHERE id = %s", (
-                Jsonb(row | {"shown": sorted(problems), "risks": [*risks, *(row.get("risks") or [])][:checking.RISKS]}), attempt_id))
+                Jsonb(row | {"shown": sorted(problems), "limits": [*(row.get("limits") or []), *limits]}), attempt_id))
             if digest:
                 store.put_artifact(self.conn, job_id, digest, "proof", [], attempt_id, label="private")
-                store.record_evidence(self.conn, job_id, digest, "proof", proof.CONFIRMED, {"shown": sorted(problems)},
+                store.record_evidence(self.conn, job_id, digest, "proof", proof.CONFIRMED,
+                                      {"shown": sorted(problems), "by": str(attempt_id), "starts": {str(n): [start] for n in sorted(problems)} if start else {}},
                                       grader_mod.evaluator_version(task, self._image_id(task)))
         faults.point("screen")
 
     def _proofs_step(self, job_id: UUID, task: Task, view):
-        """`view`, in which whole results that wait for the hidden tests count as still being made. None: something changed."""
+        """`view`, in which whole results that wait for the hidden tests count as still being made: all that were judged without
+        what counts now, because an older one may be the best. None: something changed."""
         for key in [k for k, c in self._checks.items() if c.job_id == job_id and c.kind == "proofs"]:
             if c := self._done_check(key):
                 self._apply_proofs(job_id, task, c)
                 return None
         known = orchestrator.proofs(view, strategy.GRADE_MARGIN_S, strategy.MIN_HOLD_MICROS)
         p = proof.now(self.conn, job_id, known.states if known else {})
-        if not proof.testable(p.asked) and not p.sets or orchestrator.out_of_time(view, strategy.GRADE_MARGIN_S):
+        if not proof.testable(p.asked) and not p.sets:
             return view
-        results = [s for s in view.sessions if orchestrator.whole(view, s)]
+        if orchestrator.out_of_time(view, strategy.GRADE_MARGIN_S):         # the final check runs them; until then no proof that was taken back decides
+            return replace(view, sessions=tuple(
+                replace(s, screen_verdict=found["before"], screen_metrics={k: v for k, v in s.screen_metrics.items() if k != "proof"})
+                if s.screen_verdict == "rejected:proof" and (found := s.screen_metrics.get("proof")) and not proof.stands(found, p) else s for s in view.sessions))
         wait = set()
-        for s in results:
+        for s in (s for s in view.sessions if orchestrator.whole(view, s)):
             found = s.screen_metrics.get("proof")
-            if found is None and s.screen_verdict not in proof.PROVABLE or found is not None and (s is not results[-1] or not proof.stale(found, p)):
+            if s.screen_verdict not in proof.PROVABLE if found is None else not proof.stale(found, p):
                 continue
             wait.add(s.patch_digest)
             key = ("proofs", job_id, s.patch_digest)
@@ -948,8 +1010,8 @@ class Runner:
                 return None
         return orchestrator.held(view, wait) if wait else view
 
-    def _prove(self, job_id: UUID, task: Task, patch: bytes, p: proof.Proofs, before: str, shot: bool = False) -> tuple[dict[str, Any], bytes | None]:
-        """Run what counts now on a result: (the stage `proof`, a picture of it)."""
+    def _prove(self, job_id: UUID, task: Task, patch: bytes, p: proof.Proofs, before: str, final: bool = False, shot: bool = False) -> tuple[dict[str, Any], bytes | None]:
+        """Run what counts now on a result: (the stage `proof`, a picture of it). The final check also says how it was started."""
         env = self._proof_env(job_id, task, patch)
         sets = [(self.objects.get(d), wanted) for d, wanted in p.sets]
         self._browser(task, env, shot or any(proof.uses_page(proof.unpack(t)) for t, _ in sets))
@@ -960,24 +1022,43 @@ class Runner:
                 picture = self.grader.prove(task, patch, b"", (), env, shot=True).shot
             except Exception:  # noqa: BLE001 - nothing depends on it
                 log.warning("job %s: no picture of the result", job_id, exc_info=True)
-        return proof.detail(p, runs, before), picture
+        start = proof.way(env.recipe.start) if env else None
+        detail = proof.detail(p, [proof.counted(run, wanted, proof.unpack(tests), start, p.ways.get(digest) or {})
+                                  for run, (digest, _), (tests, wanted) in zip(runs, p.sets, sets)], before)
+        if final and start and self._settings_of(task).start is None:
+            told = [run.started for run in runs if run.started is not None]
+            if any(told) or not told and self.grader.starts(task, patch, env.recipe.start, env)["started"]:
+                detail["start"] = {"command": env.recipe.start.command, "url": env.recipe.start.url}
+        return detail, picture
 
     def _proof_env(self, job_id: UUID, task: Task, patch: bytes) -> environment.Env | None:
-        """The environment of the project with `patch`, for a thread that may wait. It is started as swarm.toml says, or as it
-        has worked before, or else as the plan of the round does. If that works on a result, later rounds know it."""
-        env = self._envs(job_id, task, patch).get("env")
+        """The environment of the project with `patch`, a result, for a thread that may wait. If there are two ways to start it,
+        the first counts if it works."""
+        env, starts = self._envs(job_id, task, patch).get("env"), self._starts(job_id, task)
+        first = self._started_with(env, starts[0] if starts else None)
+        if len(starts) < 2 or self.grader.starts(task, patch, starts[0], first)["started"]:
+            return first
+        return self._started_with(env, starts[1])
+
+    def _starts(self, job_id: UUID, task: Task) -> list[environment.Start]:
+        """How the project can be started: only as swarm.toml says, or as it was for its last result, and as the plan of the round
+        does. It stays the same for the whole round."""
         with connect(self.config.database_url) as conn:
             plan, chat = requirements.agreed(conn, job_id), conn.execute("SELECT chat_id FROM chat_messages WHERE job_id = %s", (job_id,)).fetchone()
             old = environment.start_of(conn, chat and chat["chat_id"])
-            new, known = environment.Start(plan["start"], plan.get("url") or "") if plan.get("start") else None, env and env.recipe.start
-            if new is None or known and (known != old or known.command == new.command):
-                return env
-            env = env or environment.Env(environment.Recipe())
-            if known and (not patch or self.grader.starts(task, patch, known, env)["started"]):
-                return env
-            if patch and chat and self.grader.starts(task, patch, new, env)["started"]:
-                environment.keep_start(conn, chat["chat_id"], new)
-        return replace(env, recipe=replace(env.recipe, start=new))
+        if own := self._settings_of(task).start:
+            return [own]
+        new = environment.Start(plan["start"], plan.get("url") or "") if plan.get("start") else None
+        if old and new and proof.same_way(proof.way(old), proof.way(new)):
+            return [old]
+        return [x for x in (old, new) if x]
+
+    @staticmethod
+    def _started_with(env: environment.Env | None, start: environment.Start | None) -> environment.Env | None:
+        if start is None:
+            return env
+        env = env or environment.Env(environment.Recipe())
+        return replace(env, recipe=replace(env.recipe, start=start))
 
     def _served(self, job_id: UUID, task: Task) -> environment.Start | None:
         """How the project is started, as far as it is known."""
@@ -1075,6 +1156,8 @@ class Runner:
         job_id = job["id"]
         if order.join:
             order = self._joined(job_id, task, order)
+        if order.role in WRITES_TESTS:
+            order = replace(order, prompt=orchestrator.with_start(order.prompt, self._served(job_id, task) is not None))
         chat_id = self._chat(job_id)
         use = crew.Use(source.model)
         faults.point("reserve")
@@ -1124,6 +1207,7 @@ class Runner:
         timeout_s = order.session_timeout_s or view.session_timeout_s
         resumed = member is not None and bool(member.session) and team.file(self.config.home, member).is_file()
         stop = threading.Event()
+        given, text = list(order.findings), order.again if resumed and order.again else order.prompt
         written = self._tests_so_far(view, order) if order.role == "proof" else {}
         asked = order.requirements if order.role == "proof" else tuple(r.id for r in proof.asked(self.conn, job_id)) if order.role == "check" else ()
         try:
@@ -1132,7 +1216,7 @@ class Runner:
                 raise ValueError("job has no model")
             rate = None if owner else metering.load_rate(self.conn, job["rate_card_version"], source.supplier, model)
             run = agents.build_run(
-                source.agent, source.auth_mode, order.again if resumed and order.again else order.prompt, model,
+                source.agent, source.auth_mode, text, model,
                 gateway_url=None if owner else self.config.gateway_url,
                 lease_token=None if owner else d.token,
                 owner_token=self.config.owner_tokens.get(source.agent) if owner and not login else None,
@@ -1150,7 +1234,7 @@ class Runner:
                 login_volume=sources.login_volume(self.instance, source.supplier) if login else None,
                 size=size, usage=usage, stop=stop, env=(lambda tree: self._agents_env(job_id, task, tree)) if task.kind == "open" else None,
                 tests=self._writes(job_id, task, order, asked, written) if order.role in WRITES_TESTS else None,
-                talk=self._conversation(member, job_id, d.attempt_id, resumed, order) if member else None,
+                talk=self._conversation(member, job_id, d.attempt_id, resumed, order, given) if member else None,
                 given=attached.of_turn(self.conn, self.objects, chat_id, job_id) if chat_id is not None and order.role == "check" else {})
         except Exception as e:  # noqa: BLE001 - a session that cannot start is a lost session
             log.exception("job %s: cannot start session", job_id)
@@ -1159,7 +1243,8 @@ class Runner:
         r = _Running(Future(), job_id, d.attempt_id, d.epoch, order.parent_digest, owner,
                      sources.PROVIDERS[source.agent], order.role, source.name, source.supplier if login else "", order.handoff, usage,
                      member=member, resumed=resumed, stop=stop, use=use, proofs=order.proofs, asked=asked,
-                     tests={f: t for f, (t, ready) in written.items() if ready}, web=view.swarm is not None and self._served(job_id, task) is not None)
+                     tests={f: t for f, (t, ready) in written.items() if ready}, web=view.swarm is not None and self._served(job_id, task) is not None,
+                     prompt="" if order.role in WRITES_TESTS else hashlib.sha256(text.encode()).hexdigest(), findings=given)
         self._sessions[d.attempt_id] = r
         r.future = _spawn(f"swarm-session-{d.attempt_id.hex[:8]}", self._session_thread, r, spec)
         r.future.add_done_callback(lambda _f: self._wake.set())
@@ -1174,20 +1259,20 @@ class Runner:
     def _writes(self, job_id: UUID, task: Task, order: WorkOrder, asked: tuple[int, ...], written: dict[str, tuple[bytes, bool]]) -> session.HiddenTests:
         """The folder for tests. A checker finds there also those it is to judge, under names that are not taken from it."""
         start, seen = self._served(job_id, task), {}
-        for nth, digest in enumerate(proof.of_round(self.conn, job_id) if order.proofs else (), 1):
+        for nth, (digest, wanted) in enumerate(proof.now(self.conn, job_id, {}).sets if order.proofs else (), 1):
             there = proof.unpack(self.objects.get(digest))
-            seen |= {proof.shown_as(n, nth): there[n] for n in order.proofs if n in there}
+            seen |= {proof.shown_as(r.id, nth): there[r.id] for r in wanted if r.id in order.proofs and r.id in there}
         return session.HiddenTests(tuple(proof.name(n) for n in asked), seen | {
             "conftest.py": proof.SCRIPT.encode(), "proof.json": receipts.canonical_json({"start": start.command, "url": start.url} if start else {}),
             **{f: t for f, (t, _) in written.items()}})
 
-    def _conversation(self, member: team.Member, job_id: UUID, attempt_id: UUID, resumed: bool, order: WorkOrder) -> session.Conversation:
+    def _conversation(self, member: team.Member, job_id: UUID, attempt_id: UUID, resumed: bool, order: WorkOrder, given: list[int]) -> session.Conversation:
         names = [n for n in order.names if n != member.name]
 
         def told(conn: psycopg.Connection, message: str) -> None:       # a person's or an agent's: each knows its own
             team.told(conn, attempt_id, message, self.clock())
             talk.told(conn, attempt_id, message, self.clock())
-        news = findings.News(attempt_id, order.about)
+        news = findings.News(attempt_id, order.about, given=given)
         return session.Conversation(
             team.file(self.config.home, member), resumed, dict(member.spent) if resumed else {},
             mail=lambda conn: team.mail(conn, attempt_id), told=told,
@@ -1252,13 +1337,16 @@ class Runner:
                   "duration_s": round(res.duration_s, 3), "summary": res.cli.summary[:PLAN_CHARS if r.role == "route" else SUMMARY_CHARS]}
         if r.role == "check":
             found, unfinished = checking.read(res.cli.summary), not res.cli.ok or res.ended_by != "completed"
-            result |= {"summary": checking.words(res.cli.summary)[:SUMMARY_CHARS], "risks": [*[checking.UNFINISHED] * unfinished, *found.risks][:checking.RISKS]}
+            result |= {"summary": checking.words(res.cli.summary)[:SUMMARY_CHARS], "risks": list(found.risks), "limits": [checking.UNFINISHED] * unfinished}
             if wrong := {n: why for n, why in found.wrong.items() if n in r.proofs}:      # of a test it has not seen it can say nothing
                 result |= {"proof_wrong": sorted(wrong), "proof_why": {str(n): why for n, why in wrong.items()}}
         if res.left_out:
             result["left_out"] = res.left_out
         if res.environment:
             result["environment"] = res.environment
+        # what it ran with, for whoever wants to do it again
+        program = conn.execute("SELECT facts->>'program' AS cli FROM vitals WHERE attempt_id = %s", (r.attempt_id,)).fetchone()
+        result |= {k: v for k, v in (("prompt_sha256", r.prompt), ("findings", r.findings), ("cli", program and program["cli"])) if v}
         if proof_digest:
             result["proof_digest"] = proof_digest
         made = patch_digest or proof_digest
@@ -1391,10 +1479,10 @@ class Runner:
             return None
         base = gate.build_candidate(grader_mod.repo_path(task), task.base_commit, b"", ("**",), ())
         with connect(self.config.database_url) as conn:
-            chat = conn.execute("SELECT chat_id FROM chat_messages WHERE job_id = %s", (job_id,)).fetchone()
-            chat_id = chat["chat_id"] if chat else None
+            chat = conn.execute("SELECT c.id, c.folder FROM chat_messages m JOIN chats c ON c.id = m.chat_id WHERE m.job_id = %s", (job_id,)).fetchone()
+            chat_id, folder = (chat["id"], chat["folder"]) if chat else (None, None)
             start = environment.start_of(conn, chat_id)
-        recipe = environment.look(base.archive if tree is None else tree, environment.settings_of(base.archive), start)
+        recipe = environment.look(base.archive if tree is None else tree, environment.settings_of(base.archive), start, Path(folder) if folder else None)
         return None if recipe.empty else self.envs.prepare(recipe, task.image, chat_id, install=install)
 
     def _agents_env(self, job_id: UUID, task: Task, tree: bytes) -> environment.Env | None:
@@ -1508,8 +1596,8 @@ class Runner:
                 log.warning("job %s: cannot re-hold the grading reserve (%s)", job_id, e)
                 return store.set_state(self.conn, job_id, "grading", "settling", reason=R_GRADER_UNAVAILABLE)
             faults.point("rehold")
-        if self._in_flight(job_id) >= self._check_workers():
-            return False   # no free check worker: dispatch later (the deadline check above still applies)
+        if self._in_flight(job_id) >= self._check_workers() and now < job["deadline"] - timedelta(seconds=strategy.GRADE_MARGIN_S):
+            return False   # no free check worker: dispatch later, but not too late: shortly before the end it is one check more
         task_id = store.open_grade_task(self.conn, job_id, frozen)
         try:
             d = scheduler.dispatch(self.conn, task_id, "grader", 0, now, lease_s=GRADE_LEASE_S)
@@ -1528,7 +1616,10 @@ class Runner:
                                 (job_id, frozen)).fetchone()
         seen = ((row["metrics"].get("proof") or {}).get("requirements") or {}) if row else {}
         failed = row["verdict"] if row and row["verdict"].startswith("rejected:") and row["verdict"] not in strategy.CANDIDATE_VERDICTS else None
-        return proof.now(self.conn, job_id, {int(n): x["why"] for n, x in seen.items() if x["state"] == "unproven"}), failed
+        p = proof.now(self.conn, job_id, {int(n): x["why"] for n, x in seen.items() if x["state"] == "unproven"})
+        if failed == "rejected:proof" and not proof.stands(row["metrics"]["proof"], p):
+            failed = None
+        return p, failed or (requirements.agreed(self.conn, job_id).get("ends") or {}).get("failed")
 
     def _grade_worker(self, task: Task, patch: bytes, attempt_id: UUID, job_id: UUID, known: tuple[proof.Proofs, str | None]) -> tuple[GradeResult, float]:
         """Run the final grade, with the hidden tests; renew the grade attempt's lease meanwhile."""
@@ -1539,7 +1630,7 @@ class Runner:
             if p.asked and g.verdict in proof.PROVABLE:
                 g = self._final_proofs(g, job_id, task, patch, p)
             if failed and not g.verdict.startswith("rejected:"):
-                g = replace(g, verdict=failed, stages=(*g.stages, Stage("screen", False, {"verdict": failed, "reason": "it failed before, and does not now"})))
+                g = replace(g, verdict=failed, stages=(*g.stages, Stage("screen", False, {"verdict": failed, "reason": "it is only a part of the work" if failed == "rejected:parts" else "it failed before, and does not now"})))
             return g, time.monotonic() - t0
 
     @contextmanager
@@ -1553,7 +1644,7 @@ class Runner:
 
     def _final_proofs(self, g: GradeResult, job_id: UUID, task: Task, patch: bytes, p: proof.Proofs) -> GradeResult:
         looks = [r for r in p.asked if r.proof == "look"]
-        detail, picture = self._prove(job_id, task, patch, p, g.verdict, shot=bool(looks))
+        detail, picture = self._prove(job_id, task, patch, p, g.verdict, True, shot=bool(looks))
         if picture:
             digest = self.objects.put(picture)
             detail["shots"] = {str(r.id): digest for r in looks}
