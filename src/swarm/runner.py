@@ -19,6 +19,8 @@ Threads. The step thread never runs Docker work longer than a container create/r
     their results are applied transactionally by a later step. A final grade's worker renews the
     grade attempt's lease (GRADE_LEASE_S) every GRADE_RENEW_S, so a dead runner's grade attempt
     expires within minutes rather than hours.
+  * the command of a note (swarm.findings) runs again on a thread of its own, one at a time and only while there is no
+    check: no round waits for it, and what a restart cuts off is tried again or stays unproven.
   Every step also sweeps expired leases (leases.sweep). Its idle bound is the longest session
   timeout of any active job plus SWEEP_GRACE_S: live sessions renew their lease and enforce
   their own idle timeout (owner-subscription sessions record no DB progress), and grade workers
@@ -90,8 +92,8 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import (agents, attached, bill, capacity, chats, crew, faults, gate, jobs, leases, ledger, metering, orchestrator, receipts, requirements,
-                   scheduler, session, settlement, sources, store, strategies, strategy, talk, team)
+from swarm import (agents, attached, bill, capacity, chats, crew, faults, findings, gate, jobs, leases, ledger, metering, orchestrator, receipts,
+                   requirements, scheduler, session, settlement, sources, store, strategies, strategy, talk, team)
 from swarm import grader as grader_mod
 from swarm.agents import AGENT_IMAGE
 from swarm.config import instance_id
@@ -254,6 +256,8 @@ class Runner:
         self._closed = threading.Event()
         self._sessions: dict[UUID, _Running] = {}
         self._checks: dict[tuple, _Check] = {}
+        self._note: Future | None = None       # a command of swarm.findings that runs again now
+        self._notes_tried: set[int] = set()    # those of this process, also if that did not work
         self._tasks: dict[UUID, Task] = {}
         self._task_problems: dict[UUID, str] = {}
         self._baseline_errors: dict[UUID, int] = {}
@@ -331,7 +335,38 @@ class Runner:
             except Exception as e:  # noqa: BLE001 - one broken job must not stop the others
                 log.exception("job %s: step failed", job_id)
                 self._error(job_id, e)
+        try:
+            self._note_step()
+        except Exception:  # noqa: BLE001 - only the log goes without
+            log.exception("a note could not be looked at")
         return changed
+
+    def _note_step(self) -> None:
+        """See whether what an agent noted can be shown again: one command at a time, and only while no check needs the computer."""
+        if self._note is not None and not self._note.done() or self._in_flight():
+            return
+        if self._note is not None and (e := self._note.exception()):
+            log.warning("the command of a note could not be run again: %r", e)
+        self._note = None
+        note = findings.due(self.conn, self._notes_tried)
+        if note is None:
+            return
+        self._notes_tried.add(note["id"])
+        task = self._load_task(store.job_row(self.conn, note["job_id"]))[0]
+        if task is None:
+            self._wake.set()        # for the next one
+            return
+        self._note = _spawn("swarm-note", self._run_note, note, task)
+        self._note.add_done_callback(lambda _f: self._wake.set())
+
+    def _run_note(self, note: dict, task: Task) -> None:
+        patch, repo = self.objects.get(note["patch"]) if note["patch"] else b"", grader_mod.repo_path(task)
+        ended = self.grader.run_again(task, patch, note["ran"], findings.RUN_S)
+        files = chats.contents(repo, chats.commit_patch(repo, task.base_commit, patch) if patch.strip() else task.base_commit)
+        if self._closed.is_set():
+            return
+        with connect(self.config.database_url) as conn:
+            findings.tried(conn, note, ended, files, self.clock())
 
     def _error(self, job_id: UUID, e: BaseException) -> None:
         self.errors.append((job_id, e))
@@ -769,12 +804,16 @@ class Runner:
         def told(conn: psycopg.Connection, message: str) -> None:       # a person's or an agent's: each knows its own
             team.told(conn, attempt_id, message, self.clock())
             talk.told(conn, attempt_id, message, self.clock())
+        news = findings.News(attempt_id, order.about)
         return session.Conversation(
             team.file(self.config.home, member), resumed, dict(member.spent) if resumed else {},
             mail=lambda conn: team.mail(conn, attempt_id), told=told,
             files=attached.of_turn(self.conn, self.objects, member.chat_id, job_id), load=lambda m: attached.load(self.objects, [m]),
             say=talk.settings(names, session.OUTBOX, order.asker) if names or order.answers else None,
-            sent=lambda conn, raw: talk.send(conn, attempt_id, raw, self.clock()), heard=lambda conn: talk.mail(conn, attempt_id))
+            sent=lambda conn, raw: findings.add(conn, attempt_id, raw, self.clock()) or talk.send(conn, attempt_id, raw, self.clock()),
+            heard=lambda conn: talk.mail(conn, attempt_id) + news.mail(conn),
+            note=findings.settings(session.OUTBOX, session.REPO) if order.log == "write" else None,
+            log=(lambda conn, known: findings.copy(conn, member.chat_id, known)) if order.log else None)
 
     def _joined(self, job_id: UUID, task: Task, order: WorkOrder) -> WorkOrder:
         """Put several results together, as one patch that a session can start from."""

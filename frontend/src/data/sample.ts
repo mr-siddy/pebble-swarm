@@ -212,6 +212,16 @@ export const sampleSwarm: SwarmModel = (() => {
     },
     kinds: kindsWith(),
     finalist: { id: 'tree_31', tag: '3rd in line' },
+    card: {
+      tag: 'ungraded', changed: { files: 3, paths: ['src/arena.c', 'src/lexer.c', 'src/reader.c'] },
+      requirements: [
+        { n: 1, words: 'at least 20% less run time', proof: 'command', expect: 'the benchmark takes 0.80× or less', state: 'proven', why: '' },
+        { n: 2, words: 'a quoted line break across two blocks still parses', proof: 'test', expect: 'case r1 passes', state: 'proven', why: '' },
+        { n: 3, words: 'memory within 5% of the original', proof: 'command', expect: '1.05× or less', state: 'unproven', why: 'the final grade measures it, and has not run yet' },
+      ],
+      assumed: ['Files are read from a local disk, not from a network'], risks: ['Very long lines were not tried'],
+      checks: [{ name: 'build', ok: true, text: 'ok' }, { name: 'tests', ok: true, text: '214 pass' }], shots: [], left_out: 0,
+    },
     pipeline: {
       lanes: '4 proposals, 2 built', grade: '6 graders busy, 14 waiting', queue: { busy: 6, waiting: 14 }, gradeLane: 'buffering',
       gradeNote: 'Waiting, 3rd in queue', deliver: '', time: 'Grader wait is 24 min at the 95th percentile.', risk: true,

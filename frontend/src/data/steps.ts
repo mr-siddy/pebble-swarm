@@ -1,6 +1,6 @@
 import type { JobBrief } from './api';
 import { briefOutcome, UNTESTED } from './live';
-import { resultAt, statusAt, type SwarmModel } from './model';
+import { HELPERS, resultAt, statusAt, team, type SwarmModel } from './model';
 
 /*
  * A swarm as five steps, the same for every strategy: what was asked, who is working on it,
@@ -28,13 +28,15 @@ export function stepsOf(m: SwarmModel, t: number, ended: boolean): Step[] {
   const base = m.artifacts.find((a) => a.place === 'plaza' && a.at <= t);
   const task = !base && m.live ? (closed ? make('task', 'off', 'Not checked') : make('task', 'now', 'Checking the original code')) : base?.status === 'bad' ? make('task', 'bad', 'Original code is broken') : make('task', 'ok', 'Ready');
 
-  const states = m.agents.map((a) => statusAt(m, a, t));
+  const states = team(m.agents).map((a) => statusAt(m, a, t));
+  const helper = m.agents.filter((a) => a.helper && statusAt(m, a, t) === 'active').at(-1)?.helper;
   const active = states.filter((s) => s === 'active').length;
   const lost = states.filter((s) => s === 'fenced').length;
   const done = states.filter((s) => s === 'done').length;
   const seen = active + lost + done;
   const frozen = m.artifacts.find((a) => a.status === 'frozen' && a.at <= t);
   const work = active ? make('work', 'now', `${active} working`)
+    : helper ? make('work', 'now', HELPERS[helper].now)
     : !seen ? make('work', closed ? 'off' : 'wait', closed ? 'None started' : 'Not started')
     : !done ? make('work', 'bad', `${agents(lost)} stopped`)
     : !frozen && !closed ? make('work', 'now', 'Between agents')

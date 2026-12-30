@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, typ
 import { api, ApiError, type Ask, type Chat, type ChatBrief, type ChatMessage, type JobDetail, type Source } from '../data/api';
 import { conversation, fate, lastJob, noticed, onItsWay, workingNow, type Entry } from '../data/chat';
 import { liveSwarm, STRATEGY } from '../data/live';
-import { agentOf, artifactOf, whoName, type Artifact, type SwarmModel } from '../data/model';
+import { activeCount, agentOf, artifactOf, whoName, type Artifact, type SwarmModel } from '../data/model';
 import { OpenPatch, Outputs, PatchRow, Said } from '../mine/Outputs';
 import { fail, openJob, useSession } from '../state/session';
 import { go, useStore } from '../state/store';
@@ -252,7 +252,7 @@ function Answer({ m, job }: { m: SwarmModel; job: string }) {
       {m.open ? (
         <div className="chat-now" role="status">
           <i className="dot live" aria-hidden="true" />
-          <span>{m.cancelling ? 'Stopping' : workingNow(m)}{m.job.elapsedMin > 0 && `, ${m.job.elapsedMin} min so far`}. {m.agents.some((a) => a.status === 'active') && 'Agents speak when they hand in their work.'}</span>
+          <span>{m.cancelling ? 'Stopping' : workingNow(m)}{m.job.elapsedMin > 0 && `, ${m.job.elapsedMin} min so far`}. {activeCount(m) > 0 && 'Agents speak when they hand in their work.'}</span>
           {!m.cancelling && <CancelJob id={job} />}
         </div>
       ) : null}

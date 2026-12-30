@@ -71,10 +71,21 @@ def person(d, a, jid="new", **over) -> dict:
                               "ended_by": None, "vitals": a.get("vitals") or {}}]} | over
 
 
+def wants(n, text, state="proven", why="", proof="test", expect="") -> dict:
+    return {"n": n, "words": text, "proof": proof, "expect": expect, "state": state, "why": why}
+
+
+def card(tag, *asked, **over) -> dict:
+    """What GET /jobs/{id}/detail says of the result. Without requirements: of a round of before there were any."""
+    return {"tag": tag, "changed": {"files": 1, "paths": ["a.py"]}, "requirements": list(asked), "assumed": [], "risks": [],
+            "checks": [{"name": "tests", "ok": True, "text": "4 pass"}], "shots": [], "left_out": 0} | over
+
+
 DONE = job("closed", [agent(state="succeeded", steps=[step("edit", "a.py"), step("test", "pytest", True, "4 passed")],
                             patch_digest="d1", summary="I set x to **2**.")],
-           outcome="accepted", reason="pass", frozen_digest="d1", shadow_micros=120_000,
+           outcome="accepted", reason="pass", frozen_digest="d1", shadow_micros=120_000, card=card("unproven"),
            evidence=[{"digest": "d1", "stage": "screen", "verdict": "pass", "stages": {"visible": {"tested": True}}}])
+HELD = DONE | {"outcome": "inconclusive", "reason": "deadline_passed", "card": card("ungraded")}           # it waits for /apply
 
 
 def words(view, width=100) -> str:
@@ -96,12 +107,16 @@ def test_a_working_agent_shows_its_newest_steps_and_its_login():
 
 
 @pytest.mark.parametrize("d, want", [
-    (DONE, ["I set x to 2.", "Done, tests pass", "1 agent · 1m 05s · about $0.12 of plan use, not charged", "a.py  +2 −1", "/apply"]),
+    (DONE, ["I set x to 2.", "Done, tests pass", "1 agent · 1m 05s · about $0.12 of plan use, not charged", "a.py +2 −1", "/apply"]),
+    ({k: v for k, v in DONE.items() if k != "card"}, ["Done, tests pass", "a.py +2 −1"]),        # from a service that is older than this app
     (DONE | {"evidence": []}, ["Done, but there were no tests to run"]),
     (DONE | {"outcome": "inconclusive"}, ["Done, but some tests fail"]),
-    (DONE | {"outcome": "no_candidate", "reason": "answered", "charged_micros": 1}, ["Answered, no files changed", "$0.01 charged"]),
-    (DONE | {"outcome": "cancelled"}, ["Stopped"]),
-    (DONE | {"outcome": "no_candidate", "reason": "deadline_passed"}, ["No usable result came of it (deadline passed)"]),
+    (HELD, ["Not checked to the end (deadline passed)", "/apply puts"]),
+    (DONE | {"outcome": "inconclusive", "reason": "deadline_passed", "card": None}, ["It did not finish (deadline passed)"]),
+    (DONE | {"outcome": "no_candidate", "reason": "answered", "charged_micros": 1, "card": None}, ["Answered, no files changed", "$0.01 charged"]),
+    (DONE | {"outcome": "cancelled", "card": None}, ["Stopped"]),
+    (HELD | {"outcome": "cancelled", "reason": "cancelled"}, ["Stopped", "/apply puts"]),
+    (DONE | {"outcome": "no_candidate", "reason": "deadline_passed", "card": None}, ["No usable result came of it (deadline passed)"]),
     (job(), ["Getting the swarm ready"]), (job(attempts=[agent(state="succeeded")]), ["Checking the result"]),
     (job(sources=[{"name": "spare", "agent": "claude", "blocked": True}]), ["Waiting for spare"]),
 ])
@@ -279,10 +294,12 @@ class Swarmd:
             return httpx.Response(200, json={"ok": True, "looked": True})
         if path.endswith("/detail"):
             return httpx.Response(200, json=self.jobs[path.split("/")[2]])
+        if "/shots/" in path:
+            return httpx.Response(200, content=b"\x89PNG")
         if "/patches/" in path:
             return httpx.Response(200, content=PATCH)
         if path.endswith("/cancel"):
-            self.jobs[path.split("/")[2]] = DONE | {"outcome": "cancelled"}
+            self.jobs[path.split("/")[2]] = DONE | {"outcome": "cancelled", "card": None}
         return httpx.Response(200, json={"ok": True, "code": "abc", "jobs": []})
 
     def sent(self) -> list[tuple[str, dict]]:
@@ -331,7 +348,7 @@ def screen(app: SwarmApp) -> str:
 def test_it_opens_with_the_name_the_logins_and_the_folder(swarmd, tmp_path):
     async def script(app, pilot, type_):
         out = screen(app)
-        assert "Pebble Swarm v" in out and "2 logins · claude, spare" in out and "Results that pass go into this folder" in out
+        assert "Pebble Swarm v" in out and "2 logins · claude, spare" in out and "Results go into this folder unless they fail" in out
         assert "the orchestrator decides (shift+tab to cycle)" in out and "What should the swarm do?" in out
         await pilot.press("shift+tab")
         assert "adaptive swarm" in screen(app)
@@ -344,15 +361,15 @@ def test_a_result_goes_into_the_folder_and_can_be_taken_back(swarmd, tmp_path):
     async def script(app, pilot, type_):
         await type_("Set x to 2")
         out = screen(app)
-        assert "❯ Set x to 2" in out and "Done, tests pass" in out and "a.py  +2 −1" in out
-        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and "in your folder now" in out
+        assert "❯ Set x to 2" in out and "Done, tests pass" in out and "a.py +2 −1" in out
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and "In your folder · /diff shows the changes · /undo takes it out" in out
         await type_("/diff")
         assert isinstance(app.screen, DiffScreen) and "+y = 3" in screen(app)
         await pilot.press("escape")
         await type_("/apply")
         assert "nothing new to apply" in screen(app)
         await type_("/undo")
-        assert (tmp_path / "a.py").read_text() == "x = 1\n" and "not in your folder yet" in screen(app)
+        assert (tmp_path / "a.py").read_text() == "x = 1\n" and "Not in your folder yet" in screen(app)
         await type_("/apply")
         assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and app.kept.applied() == ["j0"]
         await type_("/use spare")
@@ -372,9 +389,9 @@ def test_results_wait_if_the_user_wants_to_be_asked(swarmd, tmp_path):
         await type_("/apply ask")
         assert "only when you type /apply" in screen(app)
         await type_("Set x to 2")
-        assert "not in your folder yet" in screen(app) and (tmp_path / "a.py").read_text() == "x = 1\n"
+        assert "Not in your folder yet" in screen(app) and (tmp_path / "a.py").read_text() == "x = 1\n"
         await type_("/apply")
-        assert "in your folder now" in screen(app) and (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n"
+        assert "In your folder" in screen(app) and (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n"
     drive(swarmd, tmp_path, script)
 
     async def again(app, pilot, type_):
@@ -383,12 +400,13 @@ def test_results_wait_if_the_user_wants_to_be_asked(swarmd, tmp_path):
 
 
 @pytest.mark.parametrize("change, said", [
-    ("mine", "Not in your folder: patch"), ("inconclusive", "not in your folder yet"), ("link", "it creates links")])
+    ("mine", "Not in your folder: patch"), ("held", "because it was not checked to the end"),
+    ("failed", "because it failed"), ("link", "it creates links")])
 def test_a_result_that_needs_a_look_is_not_put_in_the_folder(swarmd, tmp_path, monkeypatch, change, said):
     text = "mine = 0\n" if change == "mine" else "x = 1\n"
     (tmp_path / "a.py").write_text(text)
-    if change == "inconclusive":
-        swarmd.next = DONE | {"outcome": "inconclusive"}
+    if change in ("held", "failed"):
+        swarmd.next = HELD if change == "held" else DONE | {"outcome": "rejected", "reason": "rejected:proof", "card": card("failed", wants(1, "x is 2", "failed"))}
     if change == "link":
         monkeypatch.setitem(globals(), "PATCH", b"diff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+/etc\n\\ No newline at end of file\n")
 
@@ -419,7 +437,7 @@ def test_opening_the_folder_again_goes_on_with_its_swarm(swarmd, tmp_path):
     async def script(app, pilot, type_):
         out = screen(app)
         assert "❯ Set x" in out and "Done, tests pass" in out and "the swarm of this folder, with Flint" in out
-        assert "not in your folder yet" in out                  # not by itself: the user was away
+        assert "Not in your folder yet" in out                  # not by itself: the user was away
         await type_("/apply")
         assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n"
         await type_("Go on")
@@ -427,7 +445,7 @@ def test_opening_the_folder_again_goes_on_with_its_swarm(swarmd, tmp_path):
     drive(swarmd, tmp_path, script)
 
     async def again(app, pilot, type_):
-        assert "in your folder now" in screen(app) and "❯ Go on" in screen(app)
+        assert "In your folder" in screen(app) and "❯ Go on" in screen(app)
         await type_("/resume")
         assert "A folder has one swarm" in screen(app)
     drive(swarmd, tmp_path, again)
@@ -475,12 +493,12 @@ def test_results_that_need_an_earlier_one_go_in_together(swarmd, tmp_path, monke
         return httpx.Response(200, content=second) if r.url.path.endswith("/patches/d2") else swarmd(r)
 
     async def script(app, pilot, type_):
-        swarmd.next = DONE | {"outcome": "inconclusive"}
+        swarmd.next = HELD
         await type_("Set x to 2")
         assert (tmp_path / "a.py").read_text() == "x = 1\n"
         swarmd.ahead, swarmd.next = True, DONE | {"frozen_digest": "d2", "attempts": [DONE["attempts"][0] | {"patch_digest": "d2"}]}
         await type_("Set y to 4")
-        assert "not in your folder yet" in screen(app) and (tmp_path / "a.py").read_text() == "x = 1\n"     # it would not fit alone
+        assert "it builds on an earlier result that is not there" in screen(app) and (tmp_path / "a.py").read_text() == "x = 1\n"     # it would not fit alone
         await type_("/apply")
         assert (tmp_path / "a.py").read_text() == "x = 2\ny = 4\n" and app.kept.applied() == ["j0", "j1"]
     app_drive(patched, tmp_path, script)
@@ -490,7 +508,7 @@ def test_a_result_that_builds_on_nothing_older_goes_in_alone(swarmd, tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n")
 
     async def script(app, pilot, type_):
-        swarmd.next = DONE | {"outcome": "inconclusive"}
+        swarmd.next = HELD
         await type_("Set x to 2")                               # its result stays outside, and the swarm set it aside
         swarmd.next = DONE
         await type_("Set x to 2 again")
@@ -498,6 +516,136 @@ def test_a_result_that_builds_on_nothing_older_goes_in_alone(swarmd, tmp_path):
         await type_("/apply")
         assert "nothing new to apply" in screen(app)
     drive(swarmd, tmp_path, script)
+
+
+@pytest.mark.parametrize("d", [
+    DONE | {"card": card("proven", wants(1, "x is 2"))}, DONE | {"card": card("unproven", wants(1, "x is 2", "unproven"))},
+    DONE | {"outcome": "inconclusive", "reason": "inconclusive", "card": card("unproven", wants(1, "x is 2"))}])
+def test_what_did_not_fail_goes_in_by_itself(swarmd, tmp_path, d):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    swarmd.next = d
+
+    async def script(app, pilot, type_):
+        await type_("Set x to 2")
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and "In your folder" in screen(app)
+        await type_("/undo")
+        assert (tmp_path / "a.py").read_text() == "x = 1\n"
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_failed_result_can_be_taken_anyway_and_nothing_builds_on_it(swarmd, tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    failed = DONE | {"outcome": "rejected", "reason": "rejected:proof", "card": card("failed", wants(1, "x is 2", "failed"))}
+
+    async def script(app, pilot, type_):
+        swarmd.next = failed
+        await type_("Set x to 2")
+        assert "/apply puts it in anyway" in screen(app) and (tmp_path / "a.py").read_text() == "x = 1\n"
+        await type_("/diff")
+        assert isinstance(app.screen, DiffScreen)
+        await pilot.press("escape")
+        await type_("/apply")
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and "In your folder, although it failed" in screen(app)
+        looked = swarmd.did("POST", "/folder")
+        await type_("/undo")
+        assert (tmp_path / "a.py").read_text() == "x = 1\n" and looked and swarmd.did("POST", "/folder") == looked + 1
+        swarmd.next, swarmd.ahead = DONE, True                  # the next one started without it
+        await type_("Try again")
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and app.kept.applied() == ["j1"]
+        assert "Not in your folder, because it failed" in screen(app) and "puts it in anyway" not in screen(app)     # that was about the last one
+    drive(swarmd, tmp_path, script)
+
+
+def test_the_screenshots_of_a_result(swarmd, tmp_path, monkeypatch):
+    opened = []
+    monkeypatch.setattr("swarm.tui.app.typer.launch", lambda path: opened.append(path) or 0)
+    swarmd.next = DONE | {"card": card("unproven", wants(1, "good looking", "unproven", "only you can tell", "look"), shots=[{"n": 1, "digest": "d" * 64}])}
+
+    async def script(app, pilot, type_):
+        await type_("/shots")
+        assert "There are no screenshots" in screen(app)
+        await type_("Make it good looking")
+        assert "good looking (see the screenshot: /shots)" in screen(app) and opened == []
+        await type_("/shots")
+        assert "1 screenshot of the latest result" in screen(app)
+        [file] = opened
+        assert file.endswith("requirement-1.png") and Path(file).read_bytes() == b"\x89PNG" and not Path(file).is_relative_to(tmp_path / "home")
+    drive(swarmd, tmp_path, script)
+
+
+# ---- the card ----
+
+def on_card(width=100, **over) -> list[str]:
+    """The lines of the card, below what the agent said."""
+    d = DONE | {k: over.pop(k) for k in ("card", "outcome", "reason") if k in over}
+    lines = [x.rstrip() for x in words(feed.swarm(d, files=over.pop("files", [("a.py", 2, 1)]), **over), width).splitlines()]
+    return lines[next(i for i, x in enumerate(lines) if "I set x" in x) + 2:]
+
+
+def test_the_card_of_one_proven_thing_is_short():
+    assert on_card(card=card("proven", wants(1, "x is 2")), applied=True) == [
+        "● Proven  1 agent · 1m 05s · about $0.12 of plan use, not charged", "  Changed   a.py +2 −1", "  Proven    x is 2",
+        "  Unproven  nothing · Assumed: nothing", "  Checks    tests: 4 pass", "  In your folder · /diff shows the changes · /undo takes it out"]
+
+
+def test_a_card_with_everything_on_it():
+    full = card("failed", wants(1, "show the likely moves", "failed", "", expect="three moves come back"), wants(2, "good looking", "unproven", "only you can tell", "look"),
+                wants(3, "the old settings stay", proof="keeps"), assumed=["three moves are enough"], risks=["slow on small computers"], shots=[{"n": 2, "digest": "x"}], left_out=2237)
+    out = "\n".join(on_card(120, card=full, outcome="rejected", reason="rejected:proof", files=[(f"chessapp/{i}.py", 1, 1) for i in range(3)] + [("frontend/src/ui/a.tsx", 5, 0)]))
+    for want in ("● 1 of 3 failed", "Changed   4 files in chessapp and frontend/src +8 −3 · 2,237 ignored files left out",
+                 "Failed    1  show the likely moves (expected: three moves come back)", "Unproven  2  good looking (see the screenshot: /shots)",
+                 "Proven    3  the old settings stay (still as before)", "Assumed   three moves are enough", "Risk      slow on small computers (the checker says so",
+                 "Not in your folder, because it failed · /diff shows the changes · /apply puts it in anyway"):
+        assert want in out, out
+
+
+def test_the_card_never_says_more_than_is_known():
+    still = on_card(card=card("unproven", wants(1, "x is 2"), checks=[{"name": "tests", "ok": None, "text": "1 of 4 fail, as before"}]), outcome="inconclusive", reason="inconclusive", applied=True)
+    assert "Proven, but some tests still fail" in still[0] and "In your folder, some tests still fail" in still[-1]
+    old = on_card(applied=True)
+    assert len(old) == 3 and not any("roven" in x for x in old)             # of before there were requirements: no alarm
+    assert "This conversation has no folder" in on_card(folder=False)[-1] and "/apply" not in on_card(newest=False)[-1]
+    assert "Failed" in on_card(card=card("failed", checks=[{"name": "tests", "ok": False, "text": "2 of 4 fail"}]), outcome="rejected", reason="rejected:correctness")[0]
+
+
+@pytest.mark.parametrize("width", [60, 80])
+def test_the_card_fits_a_narrow_terminal(width):
+    out = on_card(width, card=card("unproven", wants(1, "show the likely moves with how likely each of them is, next to the board", "unproven", "it changed its answer"), wants(2, "x")), applied=True)
+    assert all(len(x) <= width for x in out) and all(x.startswith(("●", "  ")) for x in out)          # wrapped lines stay under their own column
+
+
+def test_an_agent_cannot_break_the_card():
+    evil = "a\x1b[2Jb\r\n\n" + "long " * 200
+    out = on_card(card=card("failed", wants(1, evil, "failed", evil), assumed=[evil], risks=[evil], checks=[{"name": evil, "ok": False, "text": evil}]), files=[])
+    assert not any(c in "".join(out) for c in "\x1b\r") and len(out) < 25
+
+
+# ---- turns that are no agent's ----
+
+def test_the_proof_writer_and_the_checker_say_what_they_do():
+    flint = agent("Flint", "succeeded", patch_digest="d1")
+    proof, checker, merge = agent("Proof writer", role="proof"), agent("Checker", role="check", parent_digest="d1"), agent("Put together", kind="merge", role="merge", source=None)
+    says = lambda *a, **over: words(feed.swarm(job(attempts=a, **over)))  # noqa: E731
+    assert "Proof writer  Claude Code · spare · writes the proofs" in says(proof)
+    assert "checks Flint's result" in says(flint, checker) and "puts the parts together" in says(flint, merge)
+    ended = says(flint, proof | {"state": "succeeded", "ended_at": T0, "steps": [step("run", "ls")]}, checker | {"state": "succeeded", "ended_at": T0})
+    assert "wrote the proofs" in ended and "checked Flint's result" in ended and ended.count("steps") + ended.count("1 step") == 1
+    now = lambda *a: feed.orchestrator(job(attempts=a))  # noqa: E731
+    seen = {"evidence": [{"digest": "d1", "stage": "screen", "verdict": "pass", "stages": {}}]}
+    assert now(proof) == "waits for the proofs" and now(proof, agent()) == "waits for Flint" and now(proof, agent(), agent("Opal")) == "waits for 2 agents"
+    assert feed.orchestrator(job(attempts=[flint, checker], **seen)) == "checking the result" and feed.orchestrator(job(attempts=[flint, merge], **seen)) == "putting the parts together"
+    assert [feed.verdict({}, a)[0] for a in (proof, checker)] == ["writes the proofs", "checks the result"]
+
+
+def test_they_are_not_counted_and_what_code_put_together_has_the_words_of_all():
+    parts = [agent(n, "succeeded", patch_digest=p, summary=f"{n} did it.", agent_id=n.lower()) for n, p in (("Beryl", "p1"), ("Jade", "p2"))]
+    d = DONE | {"attempts": [*parts, agent("Proof writer", "succeeded", role="proof"), agent("Put together", "succeeded", kind="merge", role="merge", source=None, patch_digest="d1")]}
+    out = words(feed.swarm(d))
+    assert "Beryl: Beryl did it." in out and "Jade: Jade did it." in out and "2 agents" in out
+    s = in_world("j", d)
+    assert "2 agents" in views.swarm_row(s, d["now"], 0, {"j": d}).plain
+    n = next(n for n in graph.tree(world(s), {"j": d}, {}).all() if n.level == 2 and n.rows[0].parts[1][0] == "Put together")
+    assert n.helper and n.rows[1].parts[0][0] == "puts the parts together"
 
 
 def test_a_broken_memory_is_an_empty_one(tmp_path):

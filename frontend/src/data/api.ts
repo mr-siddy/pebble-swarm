@@ -30,9 +30,9 @@ export interface Act {
 
 export interface Attempt {
   id: string;
-  kind: 'baseline' | 'explore' | 'grade';
-  /** route: the orchestrator, which gives the work to the others. */
-  role: 'work' | 'plan' | 'route' | 'reply';
+  kind: 'baseline' | 'explore' | 'merge' | 'grade';
+  /** route: the orchestrator, which gives the work to the others. proof, check, merge: no agent's turn, see HELPERS in model.ts. */
+  role: 'work' | 'plan' | 'route' | 'reply' | 'proof' | 'check' | 'merge';
   lane: number;
   wave: number;
   source: string | null;
@@ -70,6 +70,28 @@ export interface Stage {
   errors?: number;
   median_ratio?: number;
   mem_ratio?: number;
+  /** `environment`, `app`: whether the packages are there, and the app started. */
+  ok?: boolean;
+  started?: boolean;
+  /** `checks`: the project's own commands. `before`: how it went without the patch; null if nobody knows. */
+  list?: { name: string; ok: boolean; before?: boolean | null; changed_by_patch?: boolean }[];
+}
+
+/** What a result does of what was asked, made by swarmd from its checks (src/swarm/card.py). */
+export interface Card {
+  tag: 'proven' | 'unproven' | 'failed' | 'ungraded';
+  changed: { files: number; paths: string[] };
+  /** None for a round of before there were any, and for a prepared task. */
+  requirements: { n: number; words: string; proof: string; expect: string; state: 'proven' | 'unproven' | 'failed'; why: string }[];
+  assumed: string[];
+  /** The checker's words, which nothing shows. */
+  risks: string[];
+  /** ok is null if it says nothing about the result. */
+  checks: { name: string; ok: boolean | null; text: string }[];
+  /** Screenshots, each of a requirement. */
+  shots: { n: number; digest: string }[];
+  /** Files the agents made that git ignores. */
+  left_out: number;
 }
 
 export interface Evidence {
@@ -122,6 +144,8 @@ export interface JobDetail {
   attempts: Attempt[];
   evidence: Evidence[];
   events: { id: number; topic: string; at: string; payload: Record<string, unknown> }[];
+  /** Not there while it runs, and if it changed nothing. */
+  card?: Card | null;
 }
 
 export interface JobBrief {
@@ -442,6 +466,7 @@ export const api = {
   detail: (id: string) => get<JobDetail>(`/jobs/${id}/detail`),
   result: (id: string) => get<Result>(`/jobs/${id}/result`),
   patch: async (id: string, digest: string) => (await call('GET', `/jobs/${id}/patches/${digest}`)).text(),
+  shot: async (id: string, digest: string) => (await call('GET', `/jobs/${id}/shots/${digest}`)).blob(),
   file: async (id: string, digest: string, path: string) => (await call('GET', `/jobs/${id}/patches/${digest}/file?path=${encodeURIComponent(path)}`)).text(),
   project: async (id: string, digest: string) => (await call('GET', `/jobs/${id}/patches/${digest}/project.zip`)).blob(),
   chats: async () => (await get<{ chats: ChatBrief[] }>('/chats')).chats,

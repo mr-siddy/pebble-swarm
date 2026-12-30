@@ -53,7 +53,7 @@ from swarm.crew import Want
 from swarm.names import agent_name
 from swarm.plans import Part, Plan, questions, read, without_plan  # noqa: F401 - used through this module
 from swarm.prompts import (_brief, _others, back_prompt, check_prompt, compete_prompt, join_prompt, repair_prompt, reply_prompt,  # noqa: F401
-                           route_prompt, task_prompt, with_conflicts)
+                           route_prompt, task_prompt, with_conflicts, with_log)
 from swarm.strategy import CANDIDATE_VERDICTS, best_candidate, deadline_guard, failure
 from swarm.views import AgentView, Decision, Freeze, JobView, SessionRecord, Stop, Wait, WorkOrder
 
@@ -147,7 +147,7 @@ def _reply(view: JobView, margin: int, least: int) -> WorkOrder | None:
             prompt = reply_prompt(view, q)
             return WorkOrder(parent_digest=None, prompt=prompt, again=prompt, handoff="", hold_micros=hold, role="reply",
                              lane=sum(x.role == "reply" for x in (*view.sessions, *view.running)), brief=f"answer {q.name}", agent=q.to.id,
-                             session_timeout_s=min(REPLY_TIMEOUT_S, view.session_timeout_s), answers=q.id, asker=q.name)
+                             session_timeout_s=min(REPLY_TIMEOUT_S, view.session_timeout_s), answers=q.id, asker=q.name, log="read")
     return None
 
 
@@ -175,7 +175,7 @@ def _decide(view: JobView, compete, *, grade_margin_s: int, min_hold_micros: int
                                 max_sessions=min(max(2, view.max_sessions - routes), 4 * wide), prompt=compete_prompt(view, plan)))
         return replace(order, want=plan.parts[order.lane].want) if isinstance(order, WorkOrder) and order.wave == 0 else order
     order = _work(view, plan, margin, least)
-    return replace(order, names=_others(view, plan.parts)) if isinstance(order, WorkOrder) else order
+    return with_log(view, plan.parts, replace(order, names=_others(view, plan.parts))) if isinstance(order, WorkOrder) else order
 
 
 def _share(view: JobView, percent: int, ways: int, least: int) -> int:
@@ -196,7 +196,7 @@ def _route(view: JobView, margin: int, least: int) -> WorkOrder | None:
     who = view.swarm.orchestrator
     order = WorkOrder(parent_digest=None, prompt=route_prompt(view, False), again=route_prompt(view, True), handoff="",
                       hold_micros=hold, role="route", session_timeout_s=takes,
-                      brief="read the message and decide who does what", agent=who.id if who else None)
+                      brief="read the message and decide who does what", agent=who.id if who else None, log="write")
     bad = next(((s, plan) for s in reversed(view.sessions) if s.role == "route" and (plan := _read(view, s))), None)
     if bad is None:
         return order

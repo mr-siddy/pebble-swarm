@@ -24,7 +24,7 @@ from textual.widget import Widget
 from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from swarm.names import ORCHESTRATOR
+from swarm.names import HELPERS, ORCHESTRATOR
 from swarm.tui import feed, graph, replay
 from swarm.tui.client import ApiError
 from swarm.tui.attach import AttachError
@@ -128,7 +128,7 @@ def _s(n: int, what: str) -> str:
 
 def swarm_row(s: dict, now: str, tick: int, details: dict[str, dict] | None = None) -> Text:
     (mark, colour, words), working, age = feed.doing(s), s["state"] != "closed", feed.age(s, now)
-    team = _s(n, "agent") if (n := sum(a["role"] != "route" for a in feed.focus(s, details)[0])) else "no agents yet"
+    team = _s(n, "agent") if (n := len(feed.counted(feed.focus(s, details)[0]))) else "no agents yet"
     return Text.assemble((SPINNER[tick % len(SPINNER)] if working else mark, colour), " ", (feed.project(s), "bold"), "\n",
                          (f"  {words}", colour), (f" · {team} · {age}", MUTED), no_wrap=True, overflow="ellipsis")
 
@@ -354,7 +354,9 @@ class Agents(View):
     def action_model(self) -> None:
         s = self.swarm()
         a = next((a for a in s["agents"] if a["id"] == self.app.agent), None) if s else None
-        if not s or not a or not s["chat_id"] or a.get("retired"):
+        if a and a["role"] in HELPERS:
+            self.query_one(Bar).hint("This one is no agent of the team, so its model cannot be chosen")
+        elif not s or not a or not s["chat_id"] or a.get("retired"):
             self.query_one(Bar).hint("This agent gets no more work, so its model cannot be chosen")
         else:
             self.app.pick_model(s["chat_id"], a["id"])
@@ -384,7 +386,7 @@ class Agents(View):
 
 
 def at_work(w: dict) -> str:
-    n = sum(a["state"] == "running" for s in w["swarms"] for a in s["agents"])
+    n = sum(a["state"] == "running" and a["role"] not in HELPERS for s in w["swarms"] for a in s["agents"])
     return f"{_s(w['total'], 'swarm')} · {_s(n, 'agent')} working" if w["swarms"] else "No swarm yet. Go to the chat and say what to do."
 
 
@@ -477,7 +479,7 @@ class Panel(View):
         prompt, name = self.query_one(AgentPrompt), feed.clean(d["name"], 40)
         prompt.placeholder = f"Tell {name} something: it hears you while it works" if d["working"] else f"Give {name} something to do, or ask it"
         self.query_one("#tell").display = d["can_talk"]
-        self.query_one("#keys", Static).update(("enter sends · " if d["can_talk"] else f"{name} takes no messages any more · ") +
+        self.query_one("#keys", Static).update(("enter sends · " if d["can_talk"] else f"{name} takes no messages{'' if name in HELPERS.values() else ' any more'} · ") +
                                                "↑↓ scroll · ←→ other agents · ctrl+d its changes · ctrl+o everything · esc back")
 
     @on(Prompt.Sent)

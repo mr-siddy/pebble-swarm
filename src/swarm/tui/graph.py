@@ -80,6 +80,7 @@ class Node:
     read: bool = False              # a swarm that was read in full
     busy: bool = False
     faint: bool = False             # an earlier agent, here only for what it says
+    helper: bool = False            # a turn that is no agent's: it is not counted
     kids: list["Node"] = field(default_factory=list)
     hidden: int = 0                 # what opening it would show
     # where it is, in rows from the top of the tree
@@ -164,6 +165,7 @@ def _swarm(root: Node, s: dict, world: dict, details: dict[str, dict], opened: d
     for brief in [*team, *beside]:
         a = full.get(brief["id"])
         box = boxes[brief["id"]] = _agent(s["id"], d, a, opened, brief["job_id"] == s["job_id"]) if d and a else _brief(s["id"], brief)
+        box.helper = brief["role"] in feed.HELPERS
         if brief in beside:
             box.faint, box.below = True, "earlier agent"
         else:
@@ -216,7 +218,7 @@ def _agent(swarm: str, d: dict, a: dict, opened: dict[str, bool], now_in: bool) 
     words, tone = feed.verdict(d, a)
     words = words.removeprefix("its ")
     taken = now_in and bool(a["patch_digest"]) and a["patch_digest"] == feed.result_digest(d)
-    who = [feed.program(d, a), _one(a["source"], 60), "planning" if a["role"] == "plan" else ""]
+    who = [feed.program(d, a), _one(a["source"], 60), "planning" if a["role"] == "plan" else feed.HELPS["merge"][0] if a["role"] == "merge" else ""]
     now = Row([(_one(feed.step(steps[-1]).plain), MUTED, False)], loose=True) if a["state"] == "running" and a["role"] != "reply" and steps else Row([(words, tone, False)])
     n = Node(f"{swarm}/{a['id']}", "agent", colour,
              [Row([(f"{DOT} ", colour, True), (_one(a.get("name") or "Agent", 40), colour, True)], feed.lasted(d, a)),
@@ -678,7 +680,7 @@ class Picture:
             name = {"root": "Start", "swarm": "Swarms", "agent": "Agents", "work": "Work"}.get(kind, "")
             self.put(x + 1 - ox, 0, clip(name, w - 5), _style(None, None, True), 0)
             if kind in ("swarm", "agent"):
-                self.put(x + 2 - ox + cell_len(clip(name, w - 5)), 0, str(len(here)), _style(MUTED), 0)
+                self.put(x + 2 - ox + cell_len(clip(name, w - 5)), 0, str(sum(not n.helper for n in here)), _style(MUTED), 0)
             if level < len(layout.xs) - 1:
                 self.put(x + w + RULE + layout.lane * (level == AGENTS) - ox, 1, "┬", _style(LINE), 0)
         if round(self.x) > 0:

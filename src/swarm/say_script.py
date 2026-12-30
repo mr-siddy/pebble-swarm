@@ -23,7 +23,7 @@ def main(argv):
     name = next((n for n in names if n.lower() == argv[0].strip().lower()), None)
     if name is None:
         return f"Nothing was sent: there is no agent with this name that you can write to. {there}", 1
-    sent = sum(n.endswith(".json") for n in os.listdir(plan["outbox"]))
+    sent = sum(n.endswith(".json") and not n.endswith("-note.json") for n in os.listdir(plan["outbox"]))       # those are of swarm-note
     if sent >= plan["limit"]:
         return f"Nothing was sent: you have written {sent} messages in this turn, and that is the limit. Go on without.", 1
     path = os.path.join(plan["outbox"], f"{time.time_ns():020d}-{os.getpid()}")

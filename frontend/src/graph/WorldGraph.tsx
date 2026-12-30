@@ -12,7 +12,7 @@ import type { Graph } from './model';
 import { stateAt } from './model';
 import { Stage, useHands } from './Stage';
 import { usePanel, ViewPanel } from './ViewPanel';
-import { moments, networkFacts, networkGraph, swarmResult, worldFacts, worldGraph, type ColorBy } from './world';
+import { moments, networkFacts, networkGraph, swarmResult, teamOf, worldFacts, worldGraph, type ColorBy } from './world';
 
 /* Every swarm in one picture: your own, or the invented network of many. */
 
@@ -68,7 +68,7 @@ function SwarmFacts({ s }: { s: WorldSwarm }) {
       <div><small className="card-kind">{swarmResult(s).text}</small><h2>{s.name}</h2></div>
       <dl className="kv">
         {s.typed ? <><dt>Messages</dt><dd>{s.rounds.length}</dd><dt>The latest</dt><dd>{s.rounds.at(-1)!.text}</dd></> : <><dt>Strategy</dt><dd>{strategyName(s.strategy)}</dd></>}
-        <dt>Agents</dt><dd>{s.agents.length}</dd>
+        <dt>Agents</dt><dd>{teamOf(s).length}</dd>
         <dt>Patches that passed</dt><dd>{passed}</dd>
         <dt>Charged</dt><dd>{usd(s.spent_micros)}</dd>
         <dt>Started</dt><dd>{new Date(s.created_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</dd>

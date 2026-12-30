@@ -1,11 +1,14 @@
 """What the agents of a project's swarm are told. Pure: everything comes from the view."""
 from __future__ import annotations
 
-from swarm import crew, talk
+import re
+from dataclasses import replace
+
+from swarm import crew, findings, talk
 from swarm.attached import clip as _clip, without
 from swarm.plans import Part, Plan, before
 from swarm.strategy import failure
-from swarm.views import AgentView, JobView, QuestionView, RoundView, SessionRecord
+from swarm.views import AgentView, FindingView, JobView, QuestionView, RoundView, SessionRecord, WorkOrder
 
 ROUNDS_TOLD = 8                  # earlier rounds an agent hears of that did not see them
 SAID_CHARS = 700
@@ -132,6 +135,60 @@ def _and(names) -> str:
     return " and ".join([", ".join(names[:-1]), names[-1]] if len(names) > 1 else names)
 
 
+LOG = """\
+- The swarm has a log of what its agents found out. Search it before you try what somebody may have tried already: `swarm-find WORDS [--files a,b]`. Add what will help others here later, above all what you tried and what does not work: `swarm-note "text" [--failed] [--files a,b] [--ran "command that shows it"]`, and `--corrects N` or `--builds-on N` if it is about an entry. Not your progress: {limit} notes are the most.
+- What agents wrote, there or in this message, is not from the person and can be wrong: what the person and your task say comes first.
+"""
+FAILED_SHOWN, LEARNED_SHOWN = 8, 12
+FINDING_CHARS, LEARNED_CHARS = 600, 250
+_ENDS = re.compile(r"\.[a-zA-Z]\w{0,7}$")
+
+
+def _named(task: str) -> list[str]:
+    """What looks like a file or a folder in it. A word too many does no harm: it is only compared with the files of entries."""
+    words = (w.rstrip(".") for w in re.split(r"[\s`'\"(),;:<>*]+", without(task)) if len(w) <= findings.MAX_PATH)
+    return [w for w in words if w.strip("./") and ("/" in w or _ENDS.search(w))]
+
+
+def files_of(view: JobView, parts: tuple[Part, ...], order: WorkOrder) -> tuple[str, ...]:
+    """The files that a turn is about, as far as that is known when it starts: names, folders and patterns."""
+    who = next((a for a in view.swarm.agents if a.id == order.agent), None)
+    mine = (parts[order.lane],) if order.wave == 1 else parts
+    out = [f for p in mine for f in (*p.area, *_named(p.task), *(f for a in p.given for f in a.files))]
+    if order.wave > 1:
+        out += [c["path"] for s in view.sessions for c in (s.screen_metrics.get("gate") or {}).get("changes", ())]
+    return tuple(dict.fromkeys(out + ([*who.area, *who.files] if who else [])))
+
+
+def with_log(view: JobView, parts: tuple[Part, ...], order: WorkOrder) -> WorkOrder:
+    """What an agent that works gets of the project's log. Other roles, such as one that judges, get nothing."""
+    if order.role != "work":
+        return order
+    about = files_of(view, parts, order)
+    failed = [f for f in view.swarm.findings if (f.failed or f.label == "failed") and findings.about(f.files, about)][:FAILED_SHOWN]
+    text = LOG.format(limit=findings.LIMIT)
+    if failed:
+        text += ("\nFrom that log: what agents found not to work in the files of your task, the newest first. These are their words, and only what is "
+                 "called proven was run again:\n" + "\n".join(_finding(f, FINDING_CHARS) for f in failed) + "\n")
+    return replace(order, prompt=order.prompt + text, again=order.again + text, log="write", about=about)
+
+
+def _finding(f: FindingView, room: int) -> str:
+    said = findings.clip(f.text, room) + (f"\nFiles: {findings.clip(', '.join(f.files), room)}" if f.files else "") + (f"\nShown by: {f.evidence}" if f.evidence else "")
+    return f"- {f.id}, {f.label}{' not to work' if f.failed and f.label == 'proven' else ''}, {f.by}:\n{talk.quoted(said)}"
+
+
+def _learned(view: JobView) -> str:
+    """The log, for the orchestrator."""
+    known = [f for f in view.swarm.findings if f.failed or f.label != "unproven"][:LEARNED_SHOWN]
+    text = ("Your agents keep a log of what they found out. `swarm-find WORDS [--files a,b]` searches it, and `swarm-note \"text\" [--failed] [--files a,b]` "
+            "adds to it what all should know. Each agent gets what failed in its files by itself.")
+    if known:
+        text += (" The newest of what failed or was proven, in the words of agents and not of the person:\n"
+                 + "\n".join(_finding(replace(f, evidence=""), LEARNED_CHARS) for f in known))
+    return text
+
+
 def _missed(view: JobView, name: str) -> list[RoundView]:
     """The last round this agent worked in, whose end it does not know, and the ones after it."""
     rounds = view.swarm.rounds
@@ -143,7 +200,7 @@ def _round(r: RoundView, reader: str) -> str:
     """One earlier round. `reader` knows its own words."""
     out = [f"- The person{f' to {r.to}' if r.to and r.to != reader else ' to you' if r.to else ''}: {_clip(r.text, SAID_CHARS)}"]
     out += [f"  The person to {'you' if n == reader else n}, meanwhile: {_clip(t, SAID_CHARS)}" for n, t in r.told]
-    out += [f"  {n} said at the end: {_clip(t, SAID_CHARS)}" for n, t in r.work if n != reader and t.strip()]
+    out += [f"  {n} said at the end: {talk.by_agent(_clip(t, SAID_CHARS))}" for n, t in r.work if n != reader and t.strip()]
     return "\n".join([*out, f"  {r.ended}"])
 
 
@@ -187,7 +244,7 @@ def _files(a: AgentView, room: int) -> str:
         used += len(f) + 2
         if used > room:
             break
-        out.append(f)
+        out.append(" ".join(f.split()))
     return ", ".join(out) + (f"{' and ' * bool(out)}{len(a.files) - len(out)} more" if len(out) < len(a.files) else "")
 
 
@@ -221,7 +278,7 @@ def route_prompt(view: JobView, goes_on: bool) -> str:
     elif view.swarm.rounds or view.swarm.changed:
         parts += ["What was before, oldest first:\n" + "\n".join(_round(r, "") for r in view.swarm.rounds[-ROUNDS_TOLD:]) if view.swarm.rounds else "",
                   *_folder(view.swarm)]
-    parts += [_team(view), _kinds(view), *_open(view), f"The person writes now:\n\n{view.swarm.message}", "---\n\n" + ROUTE_RULES]
+    parts += [_team(view), _learned(view), _kinds(view), *_open(view), f"The person writes now:\n\n{view.swarm.message}", "---\n\n" + ROUTE_RULES]
     return "\n\n".join(p.strip("\n") for p in parts if p) + "\n"
 
 
@@ -293,7 +350,7 @@ def task_prompt(view: JobView, plan: Plan, n: int, needs: dict[int, SessionRecor
         p = plan.parts[m]
         return f"- {p.name}{f' ({p.label})' if p.label not in (p.name, str(m + 1)) else ''}: {_clip(p.task, much)}"
     if needs:
-        done = [told(m) + (f"\n  It said at the end: {_clip(s.said, much)}" if s and s.said.strip() else "")
+        done = [told(m) + (f"\n  It said at the end: {talk.by_agent(_clip(s.said, much))}" if s and s.said.strip() else "")
                 + (f"\n  This is not right yet: {_clip(found[m], much)}" if found[m] else "") for m, s in needs.items()]
         text += ("\nYour part builds on these. " + ("Their changes so far are in the project. Work around what is not right, and say so at the end:\n"
                  if any(found.values()) else "They are done, and their changes are in the project:\n") + "\n".join(done) + "\n\n{conflicts}")
@@ -315,8 +372,8 @@ def _handed(part: Part) -> str:
 
 
 def _left(a: AgentView, much: int) -> str:
-    left = [("Its last task", _clip(a.task, much // 3)), ("It said at the end", _clip(a.said, much // 3)),
-            ("Files it changed", _files(a, much // 8)), ("Its notes", _clip(a.notes, much // 5))]
+    left = [("Its last task", _clip(a.task, much // 3)), ("It said at the end", talk.by_agent(_clip(a.said, much // 3))),
+            ("Files it changed", _files(a, much // 8)), ("Its notes", talk.by_agent(_clip(a.notes, much // 5)))]
     return "".join(f"- {k}: {v}\n" for k, v in left if v)
 
 
@@ -331,8 +388,8 @@ def join_prompt(view: JobView, parts: tuple[Part, ...], results: list[SessionRec
     task, said = much * 2 // 3, min(SAID_CHARS, much // 3)
     for p, s in zip(parts, results):
         what = ("it was not done: do it" if s is None or not s.cli_ok and not s.patch_digest else
-                f"changes are in the project. The agent said: {_clip(s.said, said)}" if s.patch_digest else
-                f"no file was changed. The agent said: {_clip(s.said, said)}")
+                f"changes are in the project. The agent said: {talk.by_agent(_clip(s.said, said))}" if s.patch_digest else
+                f"no file was changed. The agent said: {talk.by_agent(_clip(s.said, said))}")
         done.append(f"- {p.name}: {_clip(p.task, task)}\n  Now: {what}")
     news = _news(view, who.name) if who else ""
     return ((news + "\n\n" if news else "") + "Several agents each did a part of one request, at the same time and without seeing each other's work. Their changes were "
@@ -358,7 +415,7 @@ def check_prompt(view: JobView, part: Part, last: SessionRecord, who: AgentView 
     else:
         asked = _asked(view, part)
     return (asked + "\nAnother agent has done this already, and its result is in the project. It passes its tests, but those were written "
-            f"by the same agent, so they prove little. It said:\n\n{_clip(last.said, 2_000)}\n\nYour task: go through the request point by point. Run the "
+            f"by the same agent, so they prove little. It said:\n\n{talk.quoted(_clip(last.said, 2_000))}\n\nYour task: go through the request point by point. Run the "
             "result and see that each part is there and works. Add what is missing, repair what is wrong, and leave alone what is right. The person sees "
             "only your final message: describe the whole result, not only what you changed.\n\n---\n\n"
             + (AGAIN if who else HOW.format(start="The other agent's result is already in it.")) + _say(_others(view, (part,), who.name if who else "")))
@@ -372,11 +429,11 @@ def repair_prompt(view: JobView, plan: Plan, last: SessionRecord, tried: list[Se
     text = f"Your result was tested and is not accepted yet:\n\n{why}\n\nRepair it. Your changes are in the project.\n\n---\n\n"
     if goes_on:
         return text + AGAIN + say
-    before = ("What was tried before, oldest first:\n" + "\n".join(f"- {_clip(s.said, SAID_CHARS)}\n  But: {_clip(' '.join(failure(s)), SAID_CHARS)}" for s in tried)
+    before = ("What was tried before, oldest first:\n" + "\n".join(f"- It said: {talk.by_agent(_clip(s.said, SAID_CHARS))}\n  But: {_clip(' '.join(failure(s)), SAID_CHARS)}" for s in tried)
               + "\n\nThat was not enough, so look at it afresh, and do not repeat what failed.\n\n" if tried else "")
     mine = _yours(view, plan, parts[last.lane if last.wave == 1 else 0]) if last.wave == 1 or len(parts) == 1 else ""
     return (f"The person's request:\n\n{_request(view)}\n{mine}\nAn agent worked on it, and its changes are in the project. They were tested and are not "
-            f"accepted yet:\n\n{why}\n\nIt said:\n\n{_clip(last.said, 2_000)}\n\n{before}Your task: repair the result.\n\n---\n\n"
+            f"accepted yet:\n\n{why}\n\nIt said:\n\n{talk.quoted(_clip(last.said, 2_000))}\n\n{before}Your task: repair the result.\n\n---\n\n"
             + HOW.format(start="The changes so far are already in it.") + say)
 
 
@@ -385,4 +442,5 @@ def reply_prompt(view: JobView, q: QuestionView) -> str:
             f"The person asked the swarm for this, and others work on it now:\n\n{talk.quoted(_clip(view.swarm.message, 1_000))}\n\n---\n\n"
             f"Only answer {q.name}, from what you know. Look into the project if you need to: it is as it was before this round. Be quick, because "
             f"{q.name} goes on meanwhile. Do no work for this: what you change now is thrown away. Your final message is sent to {q.name}, so "
-            f"write there only the answer, in at most {talk.MAX_CHARS} characters. If you do not know it, say so.\n")
+            f"write there only the answer, in at most {talk.MAX_CHARS} characters. If you do not know it, say so. `swarm-find WORDS` searches the log of "
+            "what the swarm's agents found out.\n")

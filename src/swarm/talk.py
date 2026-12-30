@@ -101,6 +101,11 @@ def quoted(text: str) -> str:
     return "\n".join("> " + line for line in text.splitlines())
 
 
+def by_agent(text: str) -> str:
+    """The same in the middle of a prompt that says whose words follow: one line cannot look like anything else there."""
+    return "\n" + quoted(text) if len(text.strip().splitlines()) > 1 else text
+
+
 def _words(name: str, text: str, asked: str | None) -> str:
     short = " ".join((asked or "").split())
     what = "writes to you" if asked is None else f'answers what you wrote ("{short if len(short) <= 200 else short[:199] + "…"}")'

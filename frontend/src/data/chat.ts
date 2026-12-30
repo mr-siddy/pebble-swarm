@@ -1,5 +1,5 @@
 import type { Chat, ChatMessage, JobBrief } from './api';
-import { agentOf, artifactOf, plain, type SwarmModel } from './model';
+import { agentOf, artifactOf, HELPERS, plain, team, type SwarmModel } from './model';
 
 /*
  * A swarm's messages as a conversation: what each agent said when it handed in its work, with
@@ -17,7 +17,9 @@ export function conversation(m: SwarmModel): Entry[] {
   for (const x of m.messages) {
     const agent = agentOf(m, x.from);
     if (agent && x.kind === 'order') out.push({ k: 'line', at: x.at, from: agent.id, to: x.to, text: x.text });
-    else if (agent) {
+    else if (agent?.helper) {   // what these hand in is for the swarm, not for you
+      out.push({ k: 'line', at: x.at, from: agent.id, text: plain(x.text) });
+    } else if (agent) {
       out.push({ k: 'said', at: x.at, who: agent.id, text: agent.note || plain(x.text), notes: agent.notes, plan: agent.role === 'Planner', patch: agent.patch });
     } else if (x.to === 'sandbox') continue; // its result follows
     else if (x.from === 'ctl' && x.to === 'board') {
@@ -32,8 +34,10 @@ export function conversation(m: SwarmModel): Entry[] {
 
 /** Who is working now, in words. */
 export function workingNow(m: SwarmModel): string {
-  const who = m.agents.filter((a) => a.status === 'active').map((a) => plain(a.id));
+  const active = m.agents.filter((a) => a.status === 'active');
+  const who = team(active).map((a) => plain(a.id));
   if (who.length) return `${who.length > 1 ? `${who.slice(0, -1).join(', ')} and ${who.at(-1)} are` : `${who[0]} is`} working`;
+  if (active.length) return HELPERS[active.at(-1)!.helper!].now;
   if (m.artifacts.some((a) => a.status === 'frozen')) return 'Checking the chosen result once more';
   if (m.artifacts.some((a) => a.status === 'run')) return 'Testing';
   return m.artifacts.length ? 'Choosing what to do next' : 'Getting the project ready';

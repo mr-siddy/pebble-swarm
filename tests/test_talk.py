@@ -204,22 +204,37 @@ class Box:
 def test_words_of_agents_wait_until_no_command_runs(monkeypatch):
     now, box = [100.0], Box()
     monkeypatch.setattr(session.time, "monotonic", lambda: now[0])
-    person, agents = [], [{"id": "a", "text": "from Onyx"}]
+    person, agents = [], []
     talks = session.Conversation(Path("x"), mail=lambda c: list(person), heard=lambda c: list(agents))
     post = session._Post(box, "h", None, type("Spec", (), {"talk": talks}))
-    post.deliver(True)
+    post.deliver({"tests"})
+    agents.append({"id": "a", "text": "from Onyx"})
+    post.deliver({"tests"})
     now[0] += 59
     person.append({"id": "p", "text": "from the person", "position": 1, "files": []})
-    post.deliver(True)
+    post.deliver({"tests"})
     assert box.got == ["from the person"]                                     # at once, as before
     agents.append({"id": "b", "text": "from Ruby"})
-    post.deliver(True)
+    post.deliver({"tests"})
     now[0] += 1
-    post.deliver(True)
+    post.deliver({"tests"})
     assert box.got == ["from the person", "from Onyx"]                        # it has waited long enough, the other one not
-    post.deliver(False)
-    post.deliver(False)
+    post.deliver(set())
+    post.deliver(set())
     assert box.got == ["from the person", "from Onyx", "from Ruby"]
+
+
+def test_one_short_command_after_the_other_does_not_hold_up_words(monkeypatch):
+    now, box, agents = [100.0], Box(), []
+    monkeypatch.setattr(session.time, "monotonic", lambda: now[0])
+    talks = session.Conversation(Path("x"), mail=lambda c: [], heard=lambda c: list(agents))
+    post = session._Post(box, "h", None, type("Spec", (), {"talk": talks}))
+    post.deliver({"1"})
+    agents.append({"id": "a", "text": "from Onyx"})
+    post.deliver({"1", "2"})
+    assert box.got == []                                                      # the first one still runs
+    post.deliver({"3"})
+    assert box.got == ["from Onyx"]                                           # each look finds one, but it has only just begun
 
 
 # ---------------------------------------------------------------- the table

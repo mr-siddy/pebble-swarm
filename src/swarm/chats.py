@@ -51,7 +51,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import attached, crew, gate, names, team
+from swarm import attached, card, crew, findings, gate, names, talk, team
 from swarm.attached import clip as _clip
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.sandbox import FSIZE_LIMIT
@@ -67,7 +67,7 @@ ANSWER_CHARS = 1_500
 CHANGED_SHOWN = 20                    # files the person changed, in what the agents are told
 STEP_S = 1.0                          # how often the driver looks for a message that can start
 REST_S = 3.0                          # after a round, before the next message starts: the result goes into the folder first
-KEEP = ("accepted", "inconclusive")   # outcomes whose finalist the next message builds on
+KEEP = ("accepted", "inconclusive")   # outcomes whose finalist the next message builds on, unless it failed (swarm.card)
 
 SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
              ".venv", "venv", ".tox", ".ssh", ".aws", ".gnupg", ".claude", ".codex"}
@@ -285,6 +285,11 @@ def _files(repo: Path, commit: str) -> dict[bytes, tuple[str, str]]:
     return out
 
 
+def contents(repo: Path, commit: str) -> dict[str, str]:
+    """Each file with its content's id, for swarm.findings."""
+    return {os.fsdecode(path): f"{mode} {sha}" for path, (mode, sha) in _files(repo, commit).items()}
+
+
 def merge(repo: Path, base: str, ours: str, theirs: str) -> tuple[str, list[str]]:
     """(tree, files that do not fit together) of two commits that both come from `base`. A text file with a conflict
     has both versions in it, between git's marks; of any other it is theirs. (`git merge-tree` does this too, but
@@ -423,7 +428,7 @@ def build_prompt(text: str, earlier: list[dict], too_large: int = 0) -> str:
     for m in reversed(earlier):
         entry = f"They asked: {_clip(m['text'], ANSWER_CHARS)}\n{m['ended']}"
         if m["answer"]:
-            entry += f" The agent said: {_clip(m['answer'], ANSWER_CHARS)}"
+            entry += f" The agent said: {talk.by_agent(_clip(m['answer'], ANSWER_CHARS))}"
         if len(entry) > room:
             said.append("(earlier messages left out)")
             break
@@ -447,6 +452,8 @@ ENDED = {"accepted": "It was done, and is part of the files you have.",
          "inconclusive": "A result was kept and is part of the files you have, but some tests fail as they did before.",
          "cancelled": "It was cancelled; nothing was kept.", "answered": "It was answered without changing a file."}
 NOTHING = "Nothing usable came of it, and nothing was kept."
+FAILED = "The result failed its checks, so it is not part of the files you have, unless they put it there themselves."
+UNGRADED = "A result was kept and is part of the files you have, but it was not checked to the end."
 
 
 def rounds(conn: psycopg.Connection, chat_id: UUID, after: int = 0) -> list[dict]:
@@ -467,8 +474,18 @@ def rounds(conn: psycopg.Connection, chat_id: UUID, after: int = 0) -> list[dict
             (r["job_id"], r["finalist"])).fetchone()
         r["text"] = attached.noted(r["text"], r["files"], r["position"])
         r["answer"] = _plain((said and said["s"]) or "")
-        r["ended"] = ENDED.get(r["outcome_reason"]) or ENDED.get(r["outcome"], NOTHING)
+        r["ended"] = _ended(conn, r)
     return rows
+
+
+def _ended(conn: psycopg.Connection, r: dict) -> str:
+    if r["outcome_reason"] == "answered":
+        return ENDED["answered"]
+    if r["finalist"] and (r["outcome"] == "rejected" or card.failed(conn, r["job_id"])):
+        return FAILED
+    if r["outcome"] == "inconclusive" and r["outcome_reason"] not in (None, "inconclusive"):
+        return UNGRADED
+    return ENDED.get(r["outcome"], NOTHING)
 
 
 def _plain(said: str) -> str:
@@ -628,12 +645,14 @@ class Chats:
         return conn.execute(f"SELECT m.* FROM chat_messages m WHERE m.chat_id = %s AND {WAITS} ORDER BY m.position LIMIT 1", (chat_id,)).fetchone()
 
     def _keep_last(self, conn: psycopg.Connection, repo: Path, chat_id: UUID) -> None:
-        """The last round's result becomes a part of `main`: once, because then `main` is no longer what it started from."""
+        """The last round's result becomes a part of `main`, unless it failed: once, because then `main` is no longer what it started from."""
         last = conn.execute(
-            "SELECT m.base_commit, j.outcome, (SELECT t.parent_digest FROM tasks t WHERE t.job_id = j.id AND t.kind = 'grade' "
+            "SELECT m.job_id, m.base_commit, j.outcome, (SELECT t.parent_digest FROM tasks t WHERE t.job_id = j.id AND t.kind = 'grade' "
             "ORDER BY t.created_at, t.id LIMIT 1) AS finalist FROM chat_messages m JOIN jobs j ON j.id = m.job_id "
             "WHERE m.chat_id = %s ORDER BY m.position DESC LIMIT 1", (chat_id,)).fetchone()
         if last is None or last["outcome"] not in KEEP or not last["finalist"] or last["base_commit"] != _rev(repo, "refs/heads/main"):
+            return
+        if card.failed(conn, last["job_id"]):       # it waits; if the person takes it, it is a change of theirs (`sync`)
             return
         try:
             commit = commit_patch(repo, last["base_commit"], self.objects.get(last["finalist"]))
@@ -646,10 +665,13 @@ class Chats:
         repo = self._root(chat["id"]) / "repo"
         self._keep_last(conn, repo, chat["id"])
         if not chat["folder"]:
-            return Synced(_rev(repo, "refs/heads/main"), LeftOut(chat["left_out"], chat["too_large"]))
+            main = _rev(repo, "refs/heads/main")
+            findings.project_is_now(conn, chat["id"], lambda: contents(repo, main))
+            return Synced(main, LeftOut(chat["left_out"], chat["too_large"]))
         if not Path(chat["folder"]).is_dir():
             raise ChatError(f"there is no folder {chat['folder']} any more")
         found = sync(repo, Path(chat["folder"]), self.room())
+        findings.project_is_now(conn, chat["id"], lambda: contents(repo, found.base))
         conn.execute("UPDATE chats SET left_out = %s, too_large = %s WHERE id = %s", (found.left_out.secrets, found.left_out.large, chat["id"]))
         return found
 

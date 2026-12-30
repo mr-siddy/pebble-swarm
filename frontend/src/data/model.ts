@@ -1,4 +1,4 @@
-import type { Act } from './api';
+import type { Act, Card } from './api';
 import type { Micros } from './types';
 
 /*
@@ -82,6 +82,8 @@ export interface Agent {
   id: string;
   lane: string;
   role: string;
+  /** No agent of the team: its key in HELPERS. Shown, but not counted. */
+  helper?: string;
   shape: Shape;
   /** Drawn with a dashed outline: see SwarmModel.text.dashed. */
   dashed: boolean;
@@ -171,6 +173,8 @@ export interface SwarmModel {
   chatId?: string;
   /** False for a typed task: the final check then repeats the project's own tests. */
   hiddenTests: boolean;
+  /** What the result does of what was asked, once there is one. */
+  card?: Card;
   /** The final grader's own verdict, once there is one. */
   finalPassed?: boolean;
   pipeline: {
@@ -226,7 +230,15 @@ export const plain = (text: string): string => text.replace(/\ba-0*(\d+)\b/g, (_
 export const whoName = (m: SwarmModel, id: string): string => (m.hubs.includes(id as Hub) ? m.services[id as Hub].name : id === 'base' ? 'Original code' : id === 'final' ? 'Finalist' : plain(id));
 /** A patch's status at a moment: it stands untested until its result arrives. */
 export const resultAt = (a: Artifact, t: number): ArtifactStatus => (a.checkedAt !== undefined && t < a.checkedAt - 0.05 ? 'run' : a.status);
-export const activeCount = (m: SwarmModel) => m.agents.filter((a) => a.status === 'active').length;
+/** Turns that are no agent's (swarm/names.py has their names): the proofs, the check of the result, and the merge by code. */
+export const HELPERS: Record<string, { role: string; task: string; now: string; done: string }> = {
+  proof: { role: 'Writes the proofs', task: 'Write tests for what was asked', now: 'Writing the proofs', done: 'Wrote the proofs' },
+  check: { role: 'Checks the result', task: 'Check the result', now: 'Checking the result', done: 'Checked the result' },
+  merge: { role: 'Puts the parts together', task: 'Put the parts together', now: 'Putting the parts together', done: 'Put the parts together' },
+};
+/** The agents of the team, without those. */
+export const team = (all: Agent[]) => all.filter((a) => !a.helper);
+export const activeCount = (m: SwarmModel) => team(m.agents).filter((a) => a.status === 'active').length;
 
 /** An agent's state at a moment of the job clock. */
 export function statusAt(m: SwarmModel, a: Agent, t: number): AgentStatus | 'absent' {

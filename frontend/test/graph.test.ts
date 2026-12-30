@@ -88,6 +88,18 @@ test('the world: a swarm works first, then takes the colour of its result, and i
   assert.equal([...groupCounts(g, Infinity).values()].reduce((a, b) => a + b), g.nodes.length);
 });
 
+test('the proof writer, the checker and what code put together are shown, but are no agents of the team', () => {
+  const w = world(swarm('s', { typed: true, chat_id: 's', agents: [agent('a'), agent('p', { name: 'Proof writer', role: 'proof', patch: false, verdict: null }), agent('m', { name: 'Put together', role: 'merge', source: null, joins: ['a'] }),
+    agent('c', { name: 'Checker', role: 'check', patch: false, verdict: null, built_on: 'm', state: 'running', ended_at: null })] }));
+  const g = worldGraph(w, 'result');
+  const of = (id: string) => g.nodes.find((n) => n.id === id)!;
+  assert.equal(of('s').about, '1 agent, 1 message');
+  assert.deepEqual(['p', 'm', 'c'].map((id) => of(id).about), ['Writes the proofs for task-s, on my-api', 'Puts the parts together for task-s', 'Checks the result for task-s, on my-api']);
+  assert.ok(of('p').states.some((s) => s.says === 'Wrote the proofs'));
+  const facts = worldFacts(w, Date.parse(w.now));
+  assert.deepEqual([facts.agents, facts.working], [1, 0]);
+});
+
 test('the world: only recorded links join swarms', () => {
   const g = worldGraph(world(swarm('a', { chat_id: 'c' }), swarm('x'), swarm('b', { chat_id: 'd' }), swarm('r1', { experiment: 'Night' }), swarm('r2', { experiment: 'Night' })), 'strategy');
   whole(g);

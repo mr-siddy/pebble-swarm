@@ -1,5 +1,5 @@
 import type { Network } from '../data/network';
-import { activeCount, agentOf, laneOf } from '../data/model';
+import { activeCount, agentOf, laneOf, team } from '../data/model';
 import type { SwarmSummary, Theme } from '../data/types';
 import { POLICY_BANDS, POLICY_READS } from '../data/world';
 import { count, pct, usd } from '../lib/format';
@@ -254,7 +254,7 @@ export function DetailPanel({ net }: { net: Network | null }) {
         <div><h3>Swarm level</h3><h2>{s.view === 'map' ? 'Who is talking to whom?' : 'Will it finish in time and under cap?'}</h2></div>
         {s.view === 'map' ? <p>{m.text.map}</p> : m.headline && <p className="note ink">{m.headline}</p>}
         <Kv rows={[
-          ['Agents', `${m.agents.length}, ${activeCount(m)} active`],
+          ['Agents', `${team(m.agents).length}, ${activeCount(m)} active`],
           ['Communities', m.lanes.length === m.lanes.filter((l) => l.chosen).length ? String(m.lanes.length) : `${m.lanes.length} proposed, ${m.lanes.filter((l) => l.chosen).length} built`],
           ['Messages', String(m.messages.length)],
           ['Finalist', m.finalist ? <span className="mono">{m.finalist.id}</span> : 'none yet'],

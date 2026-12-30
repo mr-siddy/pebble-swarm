@@ -48,7 +48,7 @@ def at(d: dict, s: dict, t: datetime) -> tuple[dict, dict]:
         for b in s["agents"] if b["job_id"] != s["job_id"] or (a := turn.get(b["id"]))]}
     if not over:
         unknown = {"state": "open", "outcome": None, "reason": None, "cancel_requested": False}
-        then, entry = then | unknown | {"frozen_digest": None}, entry | unknown | {"closed_at": None}
+        then, entry = then | unknown | {"frozen_digest": None, "card": None}, entry | unknown | {"closed_at": None}
     return then, entry
 
 

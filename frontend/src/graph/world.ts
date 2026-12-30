@@ -1,5 +1,6 @@
-import type { World, WorldSwarm } from '../data/api';
+import type { World, WorldAgent, WorldSwarm } from '../data/api';
 import { briefOutcome, strategyName, STRATEGY } from '../data/live';
+import { HELPERS } from '../data/model';
 import type { Network } from '../data/network';
 import type { Policy, Theme } from '../data/types';
 import { ELIGIBLE, POLICY_BANDS, POOL_BANDS } from '../data/world';
@@ -33,12 +34,16 @@ export const swarmResult = (s: Shown) =>
 
 const plural = (n: number, one: string, many = one + 's') => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
 
+/** Its agents, without the turns that are no agent's. */
+export const teamOf = (s: WorldSwarm): WorldAgent[] => s.agents.filter((a) => !(a.role in HELPERS));
+
 export function worldGraph(w: World, by: ColorBy): Graph {
   const nodes: GraphNode[] = [];
   const links: GraphLink[] = [];
   const boxes = new Map<string, Box>();
   const lastOfRun = new Map<string, string>();
   for (const s of w.swarms) {
+    const size = teamOf(s).length;
     const rounds = s.rounds.map((r) => {
       const at = Date.parse(r.created_at);
       const result = swarmResult({ ...r, typed: s.typed });
@@ -49,8 +54,8 @@ export function worldGraph(w: World, by: ColorBy): Graph {
     });
     const before = s.experiment ? lastOfRun.get(s.experiment) : undefined;
     nodes.push({
-      id: s.id, label: s.name, r: 17 + 8 * Math.sqrt(s.agents.length), near: before,
-      about: s.typed ? `${plural(s.agents.length, 'agent')}, ${plural(rounds.length, 'message')}` : `${plural(s.agents.length, 'agent')}, ${strategyName(s.strategy).toLowerCase()}`,
+      id: s.id, label: s.name, r: 17 + 8 * Math.sqrt(size), near: before,
+      about: s.typed ? `${plural(size, 'agent')}, ${plural(rounds.length, 'message')}` : `${plural(size, 'agent')}, ${strategyName(s.strategy).toLowerCase()}`,
       states: rounds.flatMap((r) => [{ at: r.at, group: r.now, busy: true, says: r.end === null ? r.says : 'Working' }, ...(r.end !== null ? [{ at: r.end, group: r.after, says: r.says }] : [])]),
     });
     if (before) links.push({ a: before, b: s.id, kind: 'talk', times: [rounds[0].at] });
@@ -59,7 +64,7 @@ export function worldGraph(w: World, by: ColorBy): Graph {
       const from = Date.parse(a.started_at);
       const failed = a.state === 'lost' || a.state === 'failed';
       const passed = a.verdict === 'pass';
-      const how = failed ? 'Stopped' : passed ? 'Its patch passed the checks' : a.patch ? 'Handed in a patch' : a.role === 'route' ? 'Gave out the work' : a.role === 'plan' ? 'Wrote a plan' : 'Finished without a patch';
+      const how = failed ? 'Stopped' : passed ? 'Its patch passed the checks' : HELPERS[a.role]?.done ?? (a.patch ? 'Handed in a patch' : a.role === 'route' ? 'Gave out the work' : a.role === 'plan' ? 'Wrote a plan' : 'Finished without a patch');
       const states: NodeState[] = [];
       a.worked.forEach(([began, ended], i) => {
         const start = Date.parse(began);
@@ -72,7 +77,7 @@ export function worldGraph(w: World, by: ColorBy): Graph {
         // the dots take their swarm's colour when the round ends, unless they work again in it
         if (end !== null && after !== now && !(Date.parse(a.worked[i + 1]?.[0] ?? '') < end)) states.push({ ...states[states.length - 1], at: Math.max(end, to ?? end), group: after, busy: false });
       });
-      nodes.push({ id: a.id, label: a.name, r: passed ? 8 : 5, dot: true, part: true, near: s.id, about: `${a.role === 'route' ? 'Orchestrator' : a.role === 'plan' ? 'Planner' : 'Agent'} of ${s.name}${a.source ? `, on ${a.source}` : ''}`, states });
+      nodes.push({ id: a.id, label: a.name, r: passed ? 8 : 5, dot: true, part: true, near: s.id, about: `${a.role in HELPERS ? `${HELPERS[a.role].role} for` : a.role === 'route' ? 'Orchestrator of' : a.role === 'plan' ? 'Planner of' : 'Agent of'} ${s.name}${a.source ? `, on ${a.source}` : ''}`, states });
       links.push({ a: s.id, b: a.id, kind: 'part', times: [from] });
       for (const p of new Set([...a.joins, ...(a.built_on ? [a.built_on] : [])])) links.push({ a: p, b: a.id, kind: 'built', times: [from] });
       if (a.source) {
@@ -97,7 +102,7 @@ export function worldFacts(w: World, t: number) {
   for (const s of w.swarms) {
     if (Date.parse(s.created_at) > t) continue;
     swarms++;
-    for (const a of s.agents) {
+    for (const a of teamOf(s)) {
       if (Date.parse(a.started_at) > t) continue;
       agents++;
       const [began, ended] = a.worked.filter(([x]) => Date.parse(x) <= t).at(-1) ?? [a.started_at, a.ended_at];
