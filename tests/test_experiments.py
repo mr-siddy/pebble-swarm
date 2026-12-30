@@ -168,7 +168,7 @@ class World:
 
 @pytest.fixture
 def world(db, make_client, home, now, tmp_path):  # noqa: F811
-    tasks = [bugfix_task(tmp_path / f"task-{n}", "swarm-task-python:2")[0] for n in "ab"]
+    tasks = [bugfix_task(tmp_path / f"task-{n}", "swarm-task-python:3")[0] for n in "ab"]
     sources.save(db, build(kind="subscription", agent="claude", model=MODEL))
     sources.save(db, build(kind="api", agent="claude", model=MODEL))
     w = World(db, make_client(), Clock(now), home, tasks)

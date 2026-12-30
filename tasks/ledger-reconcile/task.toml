@@ -2,7 +2,7 @@
 kind = "perf"
 repo = "repo"
 base_commit = "af168b86656eba2d0b164a9f6266008e82bb7b1c"
-image = "swarm-task-python:2"
+image = "swarm-task-python:3"
 allowed_paths = ["reconcile/**"]
 protected = ["tests/**", "bench.py", "bench_data/**", "README.md"]
 

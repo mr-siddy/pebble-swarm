@@ -54,7 +54,7 @@ def fixture(name: str) -> bytes:
 
 def test_agents_and_image_constants():
     assert AGENTS == ("claude", "codex")
-    assert AGENT_IMAGE == "swarm-agent:1"
+    assert AGENT_IMAGE == "swarm-agent:2"
 
 
 @pytest.mark.parametrize("agent", AGENTS)

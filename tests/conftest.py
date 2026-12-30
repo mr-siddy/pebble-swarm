@@ -104,7 +104,7 @@ def make_job(db, now):
     return _make
 
 
-TASK_IMAGE = "swarm-task-python:2"
+TASK_IMAGE = "swarm-task-python:3"
 
 
 @pytest.fixture(scope="session")

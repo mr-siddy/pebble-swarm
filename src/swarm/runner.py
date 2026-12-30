@@ -35,7 +35,8 @@ Transitions, first applicable wins (job state -> what `step` does):
             now >= deadline                      -> settling   (reason "deadline_passed")
             running explore attempt with no thread in this process -> fence ("untracked")
             release the remaining hold of finished explore attempts (settled reservations)
-            no baseline: run it in the background; apply it when done. 3 consecutive errors
+            no baseline: install what the project needs (swarm.environment) and run it, in the background;
+              apply it when done. 3 consecutive errors
                                                  -> settling   (reason "baseline_error")
             baseline not ok                      -> settling   (reason "baseline_failed")
             succeeded explore attempt, patch not screened for THIS job -> screen in the
@@ -92,8 +93,8 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import (agents, attached, bill, capacity, chats, crew, faults, findings, gate, jobs, leases, ledger, metering, orchestrator, receipts,
-                   requirements, scheduler, session, settlement, sources, store, strategies, strategy, talk, team)
+from swarm import (agents, attached, bill, capacity, chats, crew, environment, faults, findings, gate, jobs, leases, ledger, metering, orchestrator,
+                   receipts, requirements, scheduler, session, settlement, sources, store, strategies, strategy, talk, team)
 from swarm import grader as grader_mod
 from swarm.agents import AGENT_IMAGE
 from swarm.config import instance_id
@@ -251,6 +252,7 @@ class Runner:
         self._waiting: str | None = None       # why no further session starts now, as last logged
         self._project_bytes: dict[UUID, int] = {}
         self.instance = instance_id(config.home, config.database_url)
+        self.envs = environment.Environments(sandbox, config.database_url, self.instance, clock)
         self.conn = connect(config.database_url)
         self._lock_conn: psycopg.Connection | None = None
         self._closed = threading.Event()
@@ -361,7 +363,9 @@ class Runner:
 
     def _run_note(self, note: dict, task: Task) -> None:
         patch, repo = self.objects.get(note["patch"]) if note["patch"] else b"", grader_mod.repo_path(task)
-        ended = self.grader.run_again(task, patch, note["ran"], findings.RUN_S)
+        made = gate.build_candidate(repo, task.base_commit, patch, task.allowed_paths, task.protected)
+        env = self._agents_env(note["job_id"], task, made.archive) if made.ok else None
+        ended = self.grader.run_again(task, patch, note["ran"], findings.RUN_S, **({"env": env} if env else {}))
         files = chats.contents(repo, chats.commit_patch(repo, task.base_commit, patch) if patch.strip() else task.base_commit)
         if self._closed.is_set():
             return
@@ -634,7 +638,7 @@ class Runner:
     def _baseline_step(self, job_id: UUID, task: Task) -> bool:
         key = ("baseline", job_id)
         if key not in self._checks:
-            return self._submit_check(key, lambda: self._baseline(task))
+            return self._submit_check(key, lambda: self._baseline(task, job_id))
         c = self._done_check(key)
         if c is None:
             return False
@@ -666,10 +670,11 @@ class Runner:
                 continue
             rec = store.baseline(self.conn, job_id)
             base = (Baseline(rec.visible_tests, None, failed_ids=tuple(rec.detail.get("failed_ids") or ()),
-                             failed_total=rec.detail.get("failed_total") or 0)
+                             failed_total=rec.detail.get("failed_total") or 0, checks=tuple(rec.detail.get("checks") or ()),
+                             app=rec.detail.get("app"), generated=tuple(rec.detail.get("generated") or ()))
                     if rec is not None and rec.ok else None)
             patch = self.objects.get(digest)
-            if not self._submit_check(key, lambda p=patch, b=base: self.grader.grade(task, p, "screen", baseline=b),
+            if not self._submit_check(key, lambda p=patch, b=base: self.grader.grade(task, p, "screen", baseline=b, **self._envs(job_id, task, p)),
                                       digest=digest):
                 break   # no free check worker: wait (never decide on an unscreened patch)
             started = True
@@ -784,7 +789,8 @@ class Runner:
                 session_timeout_s=timeout_s,
                 idle_timeout_s=int(settings.get("idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)),
                 login_volume=sources.login_volume(self.instance, source.supplier) if login else None,
-                size=size, usage=usage, stop=stop, talk=self._conversation(member, job_id, d.attempt_id, resumed, order) if member else None)
+                size=size, usage=usage, stop=stop, env=(lambda tree: self._agents_env(job_id, task, tree)) if task.kind == "open" else None,
+                talk=self._conversation(member, job_id, d.attempt_id, resumed, order) if member else None)
         except Exception as e:  # noqa: BLE001 - a session that cannot start is a lost session
             log.exception("job %s: cannot start session", job_id)
             self._fail_attempt(self.conn, d.attempt_id, "session_error", e)
@@ -863,6 +869,10 @@ class Runner:
             self._record_shadow(conn, r, res)
         result = {"ended_by": res.ended_by, "cli_ok": res.cli.ok, "exit_code": res.exit_code,
                   "duration_s": round(res.duration_s, 3), "summary": res.cli.summary[:PLAN_CHARS if r.role == "route" else SUMMARY_CHARS]}
+        if res.left_out:
+            result["left_out"] = res.left_out
+        if res.environment:
+            result["environment"] = res.environment
         if r.usage.programs:
             result["programs_bytes"] = r.usage.programs      # what the next sessions are planned with
         if patch_digest is None and sources.refused_model(res.cli, res.ended_by, res.exit_code):
@@ -985,7 +995,34 @@ class Runner:
 
     # ---- baseline and screen ----
 
-    def _baseline(self, task: Task) -> BaselineRecord:
+    def _env(self, job_id: UUID, task: Task, tree: bytes | None = None, *, install: bool = True) -> environment.Env | None:
+        """The environment of an open task's project, or of `tree` made from it; None if it needs nothing beside its files.
+        For a thread that may wait: `install` False only takes what is there already."""
+        if task.kind != "open":
+            return None
+        base = gate.build_candidate(grader_mod.repo_path(task), task.base_commit, b"", ("**",), ())
+        with connect(self.config.database_url) as conn:
+            chat = conn.execute("SELECT chat_id FROM chat_messages WHERE job_id = %s", (job_id,)).fetchone()
+            chat_id = chat["chat_id"] if chat else None
+            start = environment.start_of(conn, chat_id)
+        recipe = environment.look(base.archive if tree is None else tree, environment.settings_of(base.archive), start)
+        return None if recipe.empty else self.envs.prepare(recipe, task.image, chat_id, install=install)
+
+    def _agents_env(self, job_id: UUID, task: Task, tree: bytes) -> environment.Env | None:
+        """What is installed for the tree a session starts from, or else for the project as the round began."""
+        env = self._env(job_id, task, tree, install=False)
+        return env if env is None or env.volume else self._env(job_id, task, install=False) or env
+
+    def _envs(self, job_id: UUID, task: Task, patch: bytes) -> dict[str, environment.Env]:
+        """What Grader.grade gets of them."""
+        base = self._env(job_id, task)
+        made = gate.build_candidate(grader_mod.repo_path(task), task.base_commit, patch, task.allowed_paths, task.protected) if task.kind == "open" else None
+        env = self._env(job_id, task, made.archive) if made and made.ok else None
+        if env is None and base is not None:
+            env = environment.Env(environment.Recipe())         # the patch took all of it out
+        return {k: e for k, e in (("env", env), ("base_env", base)) if e is not None}
+
+    def _baseline(self, task: Task, job_id: UUID) -> BaselineRecord:
         """Baseline: build + visible tests on the base tree, timed.
 
         ok iff the base tree builds and the visible suite produces a usable test report with an
@@ -994,13 +1031,17 @@ class Runner:
         on the base tree: an empty-patch screen grade (base vs base) must not come back
         baseline_failed. check_seconds is the wall time of the build + visible-tests run.
         """
+        if env := self._env(job_id, task):
+            self._clean_environments()
         t0 = time.monotonic()
-        b = self.grader.baseline(task, "screen")
+        b = self.grader.baseline(task, "screen", **({"env": env} if env else {}))
         check_seconds = time.monotonic() - t0
         detail: dict[str, Any] = {"reason": b.reason, "mode": "screen"}
         ok = b.ok and (b.visible is not None or task.kind == "open")
         if task.kind == "open":
             detail |= {"failed_ids": list(b.failed_ids), "failed_total": b.failed_total}
+        if env:
+            detail |= {"environment": env.facts(), "checks": list(b.checks), "app": b.app, "generated": list(b.generated)}
         if ok and task.kind == "perf":
             g = self.grader.grade(task, b"", "screen", baseline=b)
             perf = next((s.detail for s in g.stages if s.name == "perf"), None)
@@ -1011,6 +1052,12 @@ class Runner:
                 detail["reason"] = f"baseline bench did not run: {g.verdict}"
         return BaselineRecord(ok=ok, check_seconds=round(check_seconds, 3), visible_tests=b.visible,
                               detail=detail)
+
+    def _clean_environments(self) -> None:
+        try:
+            self.envs.clean()
+        except Exception:  # noqa: BLE001 - old volumes only take room
+            log.warning("unused environments could not be removed", exc_info=True)
 
     def _unscreened(self, job_id: UUID) -> list[str]:
         """Patch digests of this job's accepted sessions with no screen evidence for this job."""
@@ -1082,11 +1129,11 @@ class Runner:
             log.warning("job %s: grade dispatch refused (%s)", job_id, e.reason)
             return store.set_state(self.conn, job_id, "grading", "settling", reason=reason)
         patch = self.objects.get(frozen)
-        self._submit_check(key, lambda: self._grade_worker(task, patch, d.attempt_id),
+        self._submit_check(key, lambda: self._grade_worker(task, patch, d.attempt_id, job_id),
                            digest=frozen, attempt_id=d.attempt_id, epoch=d.epoch)
         return True
 
-    def _grade_worker(self, task: Task, patch: bytes, attempt_id: UUID) -> tuple[GradeResult, float]:
+    def _grade_worker(self, task: Task, patch: bytes, attempt_id: UUID, job_id: UUID) -> tuple[GradeResult, float]:
         """Run the final grade; renew the grade attempt's lease meanwhile."""
         stop = threading.Event()
         renewer = threading.Thread(target=self._renew_grade_lease, args=(attempt_id, stop),
@@ -1094,7 +1141,7 @@ class Runner:
         renewer.start()
         try:
             t0 = time.monotonic()
-            g = self.grader.grade(task, patch, "final")
+            g = self.grader.grade(task, patch, "final", **self._envs(job_id, task, patch))
             return g, time.monotonic() - t0
         finally:
             stop.set()

@@ -37,7 +37,7 @@ def test_materialize_all_then_every_task_loads():
     for repo in repos:
         task = load_task(repo.parent)
         assert task.kind == ("bugfix" if task.name in BUGFIX else "perf")
-        assert task.repo == "repo" and task.image == "swarm-task-python:2"
+        assert task.repo == "repo" and task.image == "swarm-task-python:3"
         assert (task.perf is not None) == (task.kind == "perf")
         if task.perf:
             assert "{hidden}" in task.perf.bench and "{hidden}" not in task.perf.screen_bench

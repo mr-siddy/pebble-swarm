@@ -2,7 +2,7 @@
 kind = "bugfix"
 repo = "repo"
 base_commit = "f6852b207e538a0a1534af21923453e5da79f58b"
-image = "swarm-task-python:2"
+image = "swarm-task-python:3"
 allowed_paths = ["invoicing/**"]
 protected = ["tests/**", "README.md"]
 

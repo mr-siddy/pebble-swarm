@@ -111,7 +111,7 @@ def test_concurrent_key_creation_agrees(tmp_path):
 
 @pytest.fixture
 def task(tmp_path):
-    return bugfix_task(tmp_path / "t", "swarm-task-python:2")[0]
+    return bugfix_task(tmp_path / "t", "swarm-task-python:3")[0]
 
 
 def make_bill(auth_mode="api", shadow=0) -> Bill:
@@ -157,7 +157,7 @@ def test_payload_fields(task):
     assert p["job_id"] == str(JOB_ID)
     assert p["task"]["name"] == "calc-fix" and p["task"]["digest"] == task.digest
     assert p["task"]["base_commit"] == task.base_commit
-    assert p["task"]["image"] == "swarm-task-python:2" and p["task"]["image_digest"] == "sha256:" + "ab" * 32
+    assert p["task"]["image"] == "swarm-task-python:3" and p["task"]["image_digest"] == "sha256:" + "ab" * 32
     assert p["candidate_patch_digest"] == hashlib.sha256(b"diff").hexdigest()
     assert p["evaluator_version"] == "ev" * 32
     assert p["verdict"] == "pass" and p["outcome"] == "accepted" and p["outcome_reason"] is None

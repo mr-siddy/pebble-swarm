@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from swarm import findings
+from swarm import environment, findings
 from tests.test_api import client, home, make_client, rate_file, task  # noqa: F401 - fixtures
 from tests.test_choosing import Passes, lab, says  # noqa: F401 - fixture
 from tests.test_runner import Clock, new_runner
@@ -19,10 +19,11 @@ class Runs(Passes):
 
     def __init__(self, codes=None, hold=None):
         super().__init__()
-        self.codes, self.hold, self.ran = codes or {}, hold, []
+        self.codes, self.hold, self.ran, self.envs = codes or {}, hold, [], []
 
-    def run_again(self, task, patch, command, timeout_s):  # noqa: F811
+    def run_again(self, task, patch, command, timeout_s, env=None):  # noqa: F811
         self.ran.append((command, patch))
+        self.envs.append(env)
         if self.hold is not None:
             assert self.hold.wait(20)
         code = self.codes.get(command, 0)
@@ -117,6 +118,14 @@ def test_proven_ends_when_the_project_becomes_another(lab, judge):  # noqa: F811
     (lab.folder / "app.py").write_text("x = 2\n")             # by the person, and what Opal made is in the project now
     play(lab, says(do="answer"))
     assert labels(lab) == {"all is well": "unproven"}
+
+
+def test_a_command_has_the_packages_that_its_agent_had(lab, judge, monkeypatch):  # noqa: F811
+    env, asked_for = environment.Env(environment.Recipe()), []
+    monkeypatch.setattr(lab.runner, "_agents_env", lambda job_id, task, tree: asked_for.append(tree) or env)
+    play(lab, gives("a"), {"Flint": lambda me: note(me, "The build works", ran="npm run build") or "ok"})
+    step_until(lab, lambda: labels(lab) == {"The build works": "proven"})
+    assert judge.envs == [env] and asked_for
 
 
 def test_no_round_waits_for_a_command_and_a_restart_goes_on(lab, judge, home, now):  # noqa: F811

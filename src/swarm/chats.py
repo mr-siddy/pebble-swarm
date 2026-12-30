@@ -58,7 +58,7 @@ from swarm.sandbox import FSIZE_LIMIT
 
 log = logging.getLogger("swarm.chats")
 
-IMAGE = "swarm-task-python:2"
+IMAGE = "swarm-task-python:3"
 MAX_TEXT = 20_000
 LARGE_FILE = 1_000_000                # only files above this are left out for their size
 TITLE_CHARS = 80

@@ -21,29 +21,48 @@ patch may add to:
     cannot run either passes untested. `tested` in the visible stage says which it was, and the
     UI must say so too.
 The final grade repeats this from scratch in new containers.
+
+With the project's environment (`env`, swarm.environment) an open task's project has its packages, and is also judged by what
+else it has, each compared with the base tree (stages `checks` and `app`):
+  - `npm run build` and `npm test`: one that worked on the base tree and fails now, twice, rejects the patch. If the patch
+    changed what that command does, it proves nothing, and `changed_by_patch` says so;
+  - the project is started: if it answered on the base tree and does not now, the patch is rejected.
+A patch that changes package files is judged with packages of its own. If those cannot be installed because the files are
+wrong, it is rejected; if only this computer cannot do it, nothing that fails counts against it: `inconclusive`.
 """
 from __future__ import annotations
 
 import hashlib
+import io
+import json
+import posixpath
 import random
 import secrets
 import shlex
+import tarfile
+import tempfile
+import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
+from urllib.parse import urlsplit
 
-from swarm import junit
+from swarm import environment, junit
+from swarm.environment import Check, Env, Start
 from swarm.gate import build_candidate, tree_archive
 from swarm.sandbox import BASELINE_UID, RUNNER_UID, DockerSandbox, ExecResult, SandboxSpec, dir_files, tar_bytes
 from swarm.stats import decide
 from swarm.tasks import HIDDEN_PLACEHOLDER, Task
 
 GRADER_VERSION = "2"
+OPEN_VERSION = "3"         # of how open tasks are judged
 COMMAND_TIMEOUT_S = 600
 BASE, CAND = "/work/base", "/work/cand"
 AGENTS_REPO = "/work/repo"             # session.REPO: commands of agents can have it in them
 LOG_TAIL = 2000
+APP_S = 60                 # how long a project may take until it answers
+APP_RESULT = "/work/.app/result.json"
 MODES = ("screen", "final")
 MAX_COMPILED = 500
 VERDICTS = ("pass", "inconclusive", "rejected:apply", "rejected:gate", "rejected:build",
@@ -82,6 +101,10 @@ class Baseline:
     private_log: str = ""
     failed_ids: tuple[str, ...] = ()   # open tasks: visible tests that already fail
     failed_total: int = 0              # may be more than the ids listed
+    # open tasks with an environment, as in the stages `checks` and `app`
+    checks: tuple[dict[str, Any], ...] = ()
+    app: dict[str, Any] | None = None
+    generated: tuple[str, ...] = ()    # folders whose tracked files `npm run build` all wrote anew or removed
 
     @property
     def ok(self) -> bool:
@@ -99,7 +122,8 @@ def source_archive(task: Task) -> bytes:
 
 
 def evaluator_version(task: Task, image_id: str) -> str:
-    return hashlib.sha256(f"{GRADER_VERSION}\n{task.digest}\n{image_id}".encode()).hexdigest()
+    version = OPEN_VERSION if task.kind == "open" else GRADER_VERSION
+    return hashlib.sha256(f"{version}\n{task.digest}\n{image_id}".encode()).hexdigest()
 
 
 def _exec_detail(r: ExecResult) -> dict[str, Any]:
@@ -157,6 +181,38 @@ def _judge_open(r: ExecResult, base: Baseline) -> tuple[str | None, str | None, 
     return f"{s['failures']} failed, {s['errors']} errors", "rejected:correctness", True
 
 
+def _same(entry: dict[str, Any], check: Check) -> bool:
+    return (entry["folder"], entry["name"]) == (check.folder, check.name)
+
+
+def _worse(entry: dict[str, Any]) -> bool:
+    return entry["before"] is True and not entry["ok"] and not entry["changed_by_patch"]
+
+
+def _started(base: Baseline, command: str) -> bool | None:
+    """None: it was not tried like this."""
+    return base.app["started"] if base.app and base.app["command"] == command else None
+
+
+def _generated(archive: bytes, before: bytes, after: bytes) -> tuple[str, ...]:
+    """The largest folders of which the build wrote every tracked file anew, or removed it; not a folder that has nothing
+    but another one, because that one says it better. `before`, `after`: what env_script's `seen` said."""
+    def seen(raw: bytes) -> dict[bytes, bytes]:
+        return {path: state for state, path in (rec.split(b"\t", 1) for rec in raw.split(b"\0") if rec)}
+    was, now = seen(before), seen(after)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        names = [m.name for m in tar if not m.isdir()]
+    touched: dict[str, bool] = {}
+    for name in names:
+        path, folders = name.encode("utf-8", "surrogateescape"), name.split("/")[:-1]
+        for i in range(1, len(folders) + 1):
+            at = "/".join(folders[:i])
+            touched[at] = touched.get(at, True) and was.get(path) != now.get(path)
+    whole = sorted(at for at, all_of_it in touched.items() if all_of_it)
+    tops = [at for at in whole if not any(at.startswith(top + "/") for top in whole)]
+    return tuple(posixpath.commonpath([posixpath.dirname(n) for n in names if n.startswith(top + "/")]) for top in tops)
+
+
 def _build_command(g: _Grade) -> str:
     """An open task's project may hold Python files that never compiled, so only the files the
     patch touched have to (the first MAX_COMPILED: the command line has a limit)."""
@@ -173,6 +229,7 @@ class _Grade:
     mode: str
     seed: int
     version: str
+    env: Env | None = None
     stages: list[Stage] = field(default_factory=list)
     log: list[str] = field(default_factory=list)
     private: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -190,10 +247,10 @@ class Grader:
     # --- containers -----------------------------------------------------------------------------
 
     @contextmanager
-    def _box(self, task: Task, role: str) -> Iterator[str]:
+    def _box(self, task: Task, role: str, env: Env | None = None) -> Iterator[str]:
         handle = self.sandbox.create(SandboxSpec(
             image=task.image, name=f"swarm-grade-{role}-{secrets.token_hex(6)}",
-            labels={"swarm.role": f"grade-{role}"}))
+            labels={"swarm.role": f"grade-{role}"}, mounts=env.mounts() if env else ()))
         try:
             yield handle
         finally:
@@ -205,8 +262,13 @@ class Grader:
         self.sandbox.put_tree(handle, path, tar_bytes(dir_files(task.root / "hidden"), uid=0), uid=0)
         return path
 
-    def _run(self, handle: str, cmd: str, uid: int, cwd: str, junit_report: bool = False) -> ExecResult:
-        return self.sandbox.exec(handle, cmd, self.timeout, cwd, uid=uid, junit=junit_report)
+    def _put(self, handle: str, archive: bytes, dest: str, uid: int, env: Env | None) -> None:
+        self.sandbox.put_tree(handle, dest, archive, uid=uid)
+        if env:
+            env.place(self.sandbox, handle, dest, uid)
+
+    def _run(self, handle: str, cmd: str, uid: int, cwd: str, junit_report: bool = False, env: Env | None = None) -> ExecResult:
+        return self.sandbox.exec(handle, cmd, self.timeout, cwd, uid=uid, junit=junit_report, env=env.variables(cwd) if env else None)
 
     def _tests(self, handle: str, task: Task, cmd: str, expected: int) -> tuple[str | None, list[ExecResult]]:
         """Run a candidate suite, rerunning only when every failure is a declared flaky test."""
@@ -224,13 +286,23 @@ class Grader:
 
     # --- baseline -------------------------------------------------------------------------------
 
-    def baseline(self, task: Task, mode: str) -> Baseline:
+    def baseline(self, task: Task, mode: str, env: Env | None = None) -> Baseline:
         """Executed-test counts of the visible (and, in final mode, hidden) suites on the base
-        tree, run as uid 1001 in a container no candidate code ever touches."""
+        tree, run as uid 1001 in a container no candidate code ever touches. With an environment also what else
+        the project has."""
+        env = env and env.there(self.sandbox)
+        archive = source_archive(task)
+        base = self._baseline(task, mode, archive, env)
+        if env is None or not base.ok:
+            return base
+        checks, app, generated = self._project(task, archive, env, env.recipe.checks, find_generated=True)
+        return replace(base, checks=tuple(checks), app=app, generated=generated)
+
+    def _baseline(self, task: Task, mode: str, archive: bytes, env: Env | None) -> Baseline:
         log: list[str] = []
-        with self._box(task, "baseline") as h:
-            self.sandbox.put_tree(h, BASE, source_archive(task), uid=BASELINE_UID)
-            r = self._run(h, task.checks.build, BASELINE_UID, BASE)
+        with self._box(task, "baseline", env) as h:
+            self._put(h, archive, BASE, BASELINE_UID, env)
+            r = self._run(h, task.checks.build, BASELINE_UID, BASE, env=env)
             log.append(_private("baseline build", r))
             if not r.ok:
                 return Baseline(None, None, "baseline build failed", "".join(log))
@@ -239,7 +311,7 @@ class Grader:
             if mode == "final":
                 suites["hidden"] = task.checks.hidden_tests.replace(HIDDEN_PLACEHOLDER, self._put_hidden(h, task))
             for name, cmd in suites.items():
-                r = self._run(h, cmd, BASELINE_UID, BASE, junit_report=True)
+                r = self._run(h, cmd, BASELINE_UID, BASE, junit_report=True, env=env)
                 log.append(_private(f"baseline {name}", r))
                 if task.kind == "open":
                     return _open_baseline(r, "".join(log))
@@ -251,11 +323,13 @@ class Grader:
     # --- grade ----------------------------------------------------------------------------------
 
     def grade(self, task: Task, patch: bytes, mode: str, seed: int | None = None,
-              baseline: Baseline | None = None) -> GradeResult:
+              baseline: Baseline | None = None, env: Env | None = None, base_env: Env | None = None) -> GradeResult:
+        """`env`: of an open task's project with the patch; `base_env`: of the project without it."""
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
+        env, base_env = env and env.there(self.sandbox), base_env and base_env.there(self.sandbox)
         g = _Grade(task, mode, secrets.randbits(32) if seed is None else seed,
-                   evaluator_version(task, self.sandbox.image_id(task.image)))
+                   evaluator_version(task, self.sandbox.image_id(task.image)), env)
 
         gate = build_candidate(repo_path(task), task.base_commit, patch, task.allowed_paths, task.protected)
         g.stages.append(Stage("gate", gate.ok, {
@@ -264,7 +338,12 @@ class Grader:
         if not gate.ok:
             return g.done(gate.verdict)
 
-        base = baseline or self.baseline(task, mode)
+        if env:
+            g.stages.append(Stage("environment", env.ok, env.facts()))
+            if env.fault and not (base_env and base_env.fault):
+                return g.done("rejected:build")
+
+        base = baseline or self.baseline(task, mode, **({"env": base_env} if base_env else {}))
         g.log.append(base.private_log)
         g.stages.append(Stage("baseline", base.ok, {"visible_tests": base.visible, "reason": base.reason}))
         if not base.ok:
@@ -275,11 +354,16 @@ class Grader:
             verdict = self._hidden(g, gate.archive, base)
         if verdict is None and task.perf is not None:
             verdict = self._perf(g, gate.archive)
+        if env and verdict != "rejected:build":
+            if verdict in (None, "inconclusive"):
+                verdict = self._other_checks(g, gate.archive, base) or verdict
+            if not env.ok and (base_env is None or base_env.ok):
+                verdict = "inconclusive"        # packages the patch needs are missing here: what fails may be fine elsewhere
         return g.done(verdict or "pass")
 
     def _build(self, g: _Grade, handle: str, archive: bytes, public: bool) -> str | None:
-        self.sandbox.put_tree(handle, CAND, archive, uid=RUNNER_UID)
-        r = self._run(handle, _build_command(g), RUNNER_UID, CAND)
+        self._put(handle, archive, CAND, RUNNER_UID, g.env)
+        r = self._run(handle, _build_command(g), RUNNER_UID, CAND, env=g.env)
         if public:
             g.stages.append(Stage("build", r.ok, {"reason": _run_reason(r), **_exec_detail(r), **_public_output(r)}))
         else:
@@ -287,7 +371,7 @@ class Grader:
         return None if r.ok else "rejected:build"
 
     def _visible(self, g: _Grade, archive: bytes, base: Baseline) -> str | None:
-        with self._box(g.task, "visible") as h:
+        with self._box(g.task, "visible", g.env) as h:
             if verdict := self._build(g, h, archive, public=True):
                 return verdict
             if g.task.kind == "open":
@@ -300,12 +384,127 @@ class Grader:
         return None if reason is None else "rejected:correctness"
 
     def _open_tests(self, g: _Grade, handle: str, base: Baseline) -> str | None:
-        r = self._run(handle, g.task.checks.visible_tests, RUNNER_UID, CAND, junit_report=True)
+        r = self._run(handle, g.task.checks.visible_tests, RUNNER_UID, CAND, junit_report=True, env=g.env)
         reason, verdict, tested = _judge_open(r, base)
         g.stages.append(Stage("visible", verdict is None, {
             "reason": reason, "runs": 1, "expected": base.visible, "tested": tested,
             **(r.junit or {}), **_exec_detail(r), **_public_output(r)}))
         return verdict
+
+    # --- what else a project has ------------------------------------------------------------------
+
+    def _other_checks(self, g: _Grade, archive: bytes, base: Baseline) -> str | None:
+        """The project's own checks and its start, compared with the base tree."""
+        checks, app, _ = self._project(g.task, archive, g.env, g.env.recipe.checks, before=base)
+        was = {(b["folder"], b["name"]): b for b in base.checks}
+        entries = []
+        for entry in checks:
+            b = was.get((entry["folder"], entry["name"]))
+            entries.append({**entry, "before": b and b["ok"], "changed_by_patch": b is None or b["text"] != entry["text"]})
+        entries += [{**b, "ok": False, "before": b["ok"], "changed_by_patch": True, "tail": "the patch took this command out"}
+                    for b in base.checks if not any(_same(b, c) for c in g.env.recipe.checks)]
+        worse = [e for e in entries if _worse(e)]
+        if entries:
+            g.stages.append(Stage("checks", not worse, {"list": [{k: v for k, v in e.items() if k != "text"} for e in entries]}))
+        gone = False
+        if app is not None:
+            before = _started(base, app["command"])
+            gone = before is True and not app["started"]
+            g.stages.append(Stage("app", not gone, {**app, "before": before}))
+        if any(e["kind"] == "build" for e in worse):
+            return "rejected:build"
+        return "rejected:correctness" if worse or gone else None
+
+    def _project(self, task: Task, archive: bytes, env: Env, checks: Sequence[Check], *, before: Baseline | None = None,
+                 find_generated: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any] | None, tuple[str, ...]]:
+        """(the checks, the start, the generated folders) of a tree, in one container of its own. `before`: how it
+        went on the base tree; what worked there gets a second try."""
+        found: list[dict[str, Any]] = []
+        app, generated = None, ()
+        if not checks and env.recipe.start is None:
+            return found, app, generated
+        with self._box(task, "checks", env) as h:
+            self._put(h, archive, CAND, RUNNER_UID, env)
+            first = environment.script(self.sandbox, h, "seen", CAND) if find_generated else b""
+            for check in checks:
+                was = next((b for b in (before.checks if before else ()) if _same(b, check)), None)
+                if was and was.get("timed_out"):
+                    found.append({**was, "text": check.text})        # it does not end by itself: not worth the wait again
+                    continue
+                for _ in range(2 if was and was["ok"] else 1):
+                    entry = self._check(h, check, env)
+                    if entry["ok"]:
+                        break
+                found.append(entry)
+            if find_generated and any(e["kind"] == "build" and e["ok"] for e in found):
+                generated = _generated(archive, first, environment.script(self.sandbox, h, "seen", CAND))
+            if env.recipe.start is not None:
+                for _ in range(2 if before and _started(before, env.recipe.start.command) else 1):
+                    app = self.start_app(h, env.recipe.start, env)
+                    if app["started"]:
+                        break
+        return found, app, generated
+
+    def _check(self, handle: str, check: Check, env: Env) -> dict[str, Any]:
+        r = self.sandbox.exec(handle, check.name, self.timeout, f"{CAND}/{check.folder}", uid=RUNNER_UID,
+                              env=env.variables(CAND) | ({"CI": "1"} if check.kind == "test" else {}))      # without CI some tests wait for changes
+        said = (r.stdout + ("\n" if r.stdout and r.stderr else "") + r.stderr).strip()
+        return {"name": check.name, "folder": check.folder, "kind": check.kind, "ok": r.ok, "timed_out": r.timed_out,
+                "tail": said[-LOG_TAIL:] or _run_reason(r) or "", "text": check.text}
+
+    def start_app(self, handle: str, start: Start, env: Env | None = None, *, keep: bool = False) -> dict[str, Any]:
+        """Start the project that is at CAND as uid 1000 and wait until it answers: {"command", "url", "started", "tail"}.
+        `keep`: leave it running if it did; `sandbox.kill_uid(handle, RUNNER_UID)` ends it."""
+        parts = urlsplit(start.url) if start.port else None
+        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "") if parts else "/"
+        self.sandbox.root(handle, ["mkdir", "-p", "-m", "700", APP_RESULT.rpartition("/")[0]])
+        ex = self.sandbox.spawn(handle, start.command, self.timeout, APP_RESULT, CAND, uid=RUNNER_UID,
+                                env=(env.variables(CAND) if env else {}) | {"PYTHONUNBUFFERED": "1", "NO_COLOR": "1"})
+        until, answer = time.monotonic() + APP_S, {}
+        while not answer and time.monotonic() < until and not self.sandbox.finished(ex):
+            time.sleep(0.3)
+            answer = json.loads(environment.script(self.sandbox, handle, "ask", str(start.port), path, str(RUNNER_UID)))
+        port = answer.get("port")
+        out = {"command": start.command, "url": start.url or (f"http://localhost:{port}" if port else ""), "started": bool(answer) and answer["status"] < 500}
+        if keep and out["started"]:
+            return out | {"tail": ""}
+        self.sandbox.kill_uid(handle, RUNNER_UID)
+        while not self.sandbox.finished(ex) and time.monotonic() < until + APP_S:
+            time.sleep(0.1)
+        r = self.sandbox.spawn_result(handle, APP_RESULT)
+        said = (r.stdout + "\n" + r.stderr).strip()[-LOG_TAIL:] if r else ""
+        return out | {"tail": f"it answered with status {answer['status']}\n{said}".strip() if answer and not out["started"] else said}
+
+    def starts(self, task: Task, patch: bytes, start: Start, env: Env | None = None) -> dict[str, Any]:
+        """Whether the project with `patch` can be started like this (as in the stage `app`). If so, keep it: environment.keep_start."""
+        gate = build_candidate(repo_path(task), task.base_commit, patch, task.allowed_paths, task.protected)
+        if not gate.ok:
+            raise ValueError(f"the patch does not apply: {gate.reason}")
+        env = env and env.there(self.sandbox)
+        with self._box(task, "app", env) as h:
+            self._put(h, gate.archive, CAND, RUNNER_UID, env)
+            for check in env.recipe.checks if env else ():
+                if check.kind == "build":
+                    self._check(h, check, env)          # some serve what the build made
+            return self.start_app(h, start, env)
+
+    def rebuild(self, task: Task, patch: bytes, folders: Sequence[str], env: Env) -> tuple[dict[str, bytes] | None, str]:
+        """Build the project with `patch` and read what is then in `folders` (`Baseline.generated`): ({path: content}, "").
+        (None, the end of what it printed) if the build fails. Those files take the place of all that `patch` has there."""
+        gate = build_candidate(repo_path(task), task.base_commit, patch, task.allowed_paths, task.protected)
+        if not gate.ok:
+            raise ValueError(f"the patch does not apply: {gate.reason}")
+        env = env.there(self.sandbox)
+        with self._box(task, "rebuild", env) as h:
+            self._put(h, gate.archive, CAND, RUNNER_UID, env)
+            for check in env.recipe.checks:
+                if check.kind == "build" and not (entry := self._check(h, check, env))["ok"]:
+                    return None, entry["tail"]
+            with tempfile.TemporaryFile() as out:
+                environment.script(self.sandbox, h, "read", CAND, *folders, out=out)
+                out.seek(0)
+                with tarfile.open(fileobj=out, mode="r|") as tar:
+                    return {m.name: tar.extractfile(m).read() for m in tar if m.isreg()}, ""
 
     def _hidden(self, g: _Grade, archive: bytes, base: Baseline) -> str | None:
         with self._box(g.task, "hidden") as h:
@@ -328,14 +527,14 @@ class Grader:
 
     # --- an agent's own command -----------------------------------------------------------------
 
-    def run_again(self, task: Task, patch: bytes, command: str, timeout_s: int) -> ExecResult:
+    def run_again(self, task: Task, patch: bytes, command: str, timeout_s: int, env: Env | None = None) -> ExecResult:
         """Run what an agent says shows something (swarm.findings), on its result and where the agent had it. This judges nothing."""
         tree = build_candidate(repo_path(task), task.base_commit, patch, task.allowed_paths, task.protected)
         if not tree.ok:
             raise ValueError(f"the patch cannot be used: {tree.reason}")
-        with self._box(task, "note") as h:
-            self.sandbox.put_tree(h, AGENTS_REPO, tree.archive, uid=RUNNER_UID)
-            return self.sandbox.exec(h, command, timeout_s, AGENTS_REPO, uid=RUNNER_UID)
+        with self._box(task, "note", env) as h:
+            self._put(h, tree.archive, AGENTS_REPO, RUNNER_UID, env)
+            return self.sandbox.exec(h, command, timeout_s, AGENTS_REPO, uid=RUNNER_UID, env=env.variables(AGENTS_REPO) if env else None)
 
     # --- performance ----------------------------------------------------------------------------
 

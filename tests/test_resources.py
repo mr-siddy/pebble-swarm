@@ -54,8 +54,8 @@ def test_a_missing_task_image_is_built_even_if_the_agent_image_exists():
     assert not daemon.ensure_agent_image(client, "agent", "base")
 
 
-TASK_IMAGE = "swarm-task-python:2"
-TASK_IMAGE_FILES = "files:ac1d1ddd8475"
+TASK_IMAGE = "swarm-task-python:3"
+TASK_IMAGE_FILES = "files:5a30cfe3a861"
 
 
 def test_the_task_image_gets_a_new_number_when_its_files_change():

@@ -19,7 +19,7 @@ from swarm.views import BaselineRecord
 from tests.conftest import TEST_DATABASE_URL
 from tests.task_factory import bugfix_task
 
-TASK_IMAGE = "swarm-task-python:2"
+TASK_IMAGE = "swarm-task-python:3"
 
 
 @pytest.fixture
@@ -161,8 +161,8 @@ def test_submit_refuses_api_mode_without_supplier_key(make_client, db, task):
 def test_submit_refuses_missing_images(make_client, db, task):
     r = make_client(images={TASK_IMAGE}).post("/jobs", json=body(task))
     assert r.status_code == 400 and TASK_IMAGE in r.json()["detail"]
-    r = make_client(images={"swarm-agent:1"}).post("/jobs", json=body(task))
-    assert r.status_code == 400 and "swarm-agent:1" in r.json()["detail"]
+    r = make_client(images={"swarm-agent:2"}).post("/jobs", json=body(task))
+    assert r.status_code == 400 and "swarm-agent:2" in r.json()["detail"]
     assert job_count(db) == 0
 
 

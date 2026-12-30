@@ -40,9 +40,9 @@ that and the task repo's base commit, in a scratch index and object directory (t
 modified). The patch is relative to the BASE commit (so
 it contains the parent patch plus the agent's changes), is `git diff --binary` (binary, new,
 deleted and mode changes included), and leaves out `HANDOFF.md`, which is returned separately.
-Caches that python and pytest write by themselves (`__pycache__/`, `.pytest_cache/`) and installed packages
-(`node_modules/`, `.venv/`) are left out unless the base commit tracks them: trying the project must not make
-a good patch fail the gate.
+New files that the project's `.gitignore` ignores, and those in folders that are never copied in (`chats.SKIP_DIRS`: caches,
+installed packages, version control) are left out: trying the project must not make a good patch fail the gate. What was in
+the base commit or in the parent patch always counts. `SessionResult.left_out` says how many files that were.
 Paths outside `allowed_paths` are collected too: the grader's gate rejects them later.
 """
 from __future__ import annotations
@@ -62,12 +62,14 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Collection
+from typing import Any, BinaryIO, Callable, Collection, Iterable
 from uuid import UUID
 
 from swarm import activity, attached, capacity, db, findings, leases, talk, vitals
 from swarm.agents import (AGENT_IMAGE, CODEX_HOME, INBOX, LOGIN_DIR, OUTPUT_PATHS, TALK_DIR, TALK_SCRIPT, AgentRun, CliResult,
                           parse_cli_output)
+from swarm.chats import SKIP_DIRS
+from swarm.environment import PATH, Env
 from swarm.gate import _git, build_candidate, entries, write_blob
 from swarm.grader import repo_path
 from swarm.money import Usage
@@ -94,11 +96,13 @@ MAX_HANDOFF_BYTES = 256 * 1024
 BASE = f"{STATE}/base"
 AGENT_SANDBOX = dict(pids_limit=1024, tmp_size="1g", home_size="1g", home_exec=True, background=True)
 COLLECT = Path(__file__).with_name("collect_script.py").read_text()
+LEFT_OUT = SKIP_DIRS | CACHE_DIRS     # made by tools, never by the agent
+COLLECT_HOW = json.dumps({"skip": sorted(LEFT_OUT), "quiet": sorted(CACHE_DIRS | {".mypy_cache", ".ruff_cache"}), "keep": [HANDOFF]})
 TALK = Path(__file__).with_name("talk_script.py").read_text()
 MAX_TALK_BYTES = 128 * 1024 * 1024    # of a conversation; a larger one is not kept
 OUTBOX = f"{WORK}/outbox"              # what the agent writes to others
 BIN = f"{WORK}/bin"
-PATHS = f"{BIN}:/usr/local/bin:/usr/bin:/bin"
+PATHS = f"{BIN}:{PATH}"
 LOG = f"{WORK}/log"                    # where swarm-find looks: beside BIN
 SAY, NOTE, FIND = (Path(__file__).with_name(f"{n}_script.py").read_text() for n in ("say", "note", "find"))
 QUIET_S = 60.0                        # how long the words of another agent wait for a longer command to end
@@ -174,6 +178,7 @@ class SessionSpec:
     usage: capacity.Usage = field(default_factory=capacity.Usage)    # written while it runs
     talk: Conversation | None = None
     stop: threading.Event = field(default_factory=threading.Event)   # set: end it, and keep only its conversation
+    env: Callable[[bytes], Env | None] | None = None     # what the project needs, for the tree it starts from (swarm.environment)
 
 
 @dataclass(frozen=True)
@@ -185,6 +190,8 @@ class SessionResult:
     ended_by: str                   # completed | timeout | idle | lease_lost | stopped | error
     duration_s: float
     kept: bool = False              # its conversation was saved
+    left_out: int = 0               # new files that git ignores, or installed packages: not in the patch
+    environment: str = ""           # hash of the installed packages it had
 
 
 def run_session(sandbox: DockerSandbox, db_url: str, spec: SessionSpec,
@@ -205,27 +212,33 @@ def run_session(sandbox: DockerSandbox, db_url: str, spec: SessionSpec,
     conn = db.connect(db_url)
     try:
         sandbox.destroy(handle)   # a leftover from a crashed run of this attempt
+        env = spec.env(base.archive) if spec.env else None
+        env = env and env.there(sandbox)
         mounts = (Mount(Path(spec.login_volume), LOGIN_DIR, read_only=False),) if spec.login_volume else ()
+        mounts += env.mounts() if env else ()
         sandbox.create(SandboxSpec(image=image, name=handle, network=spec.network, mounts=mounts,
                                    labels={"swarm.attempt": str(spec.attempt_id)}, cpus=spec.size.cpus,
                                    memory=spec.size.memory, work_size=spec.size.work, **AGENT_SANDBOX))
-        _prepare(sandbox, handle, base.archive, spec)
+        _prepare(sandbox, handle, base.archive, spec, [c.path for c in base.changes if c.status == "A"], env)
         del base            # as large as the project, and the session can take an hour
         if leases.renew(conn, spec.attempt_id, clock()):
-            ended_by, exit_code = _run_and_watch(sandbox, handle, conn, spec, clock, poll_s, image)
+            ended_by, exit_code = _run_and_watch(sandbox, handle, conn, spec, clock, poll_s, image, _variables(spec, env))
         else:
             ended_by, exit_code = "lease_lost", -1
         kept = spec.talk is not None and ended_by != "error" and _save(sandbox, handle, spec.talk.file)
-        patch, handoff = b"", ""
+        patch, handoff, left = b"", "", 0
         if ended_by != "stopped":
             with tempfile.TemporaryFile() as changed:
-                sandbox.root(handle, ["python3", "-I", "-c", COLLECT, REPO, BASE], out=changed)
+                sandbox.root(handle, ["python3", "-I", "-c", COLLECT, REPO, BASE, COLLECT_HOW], out=changed)
+                changed.seek(0)
+                left = left_out(changed)
                 changed.seek(0)
                 patch, handoff = workspace_patch(repo, spec.task.base_commit, changed)
         agent, model = _agent_and_model(spec.run)
         cli = parse_cli_output(agent, sandbox.read_file(handle, spec.run.output_path), model=model,
                                before=spec.talk.before if spec.talk else None)
-        return SessionResult(patch, handoff, cli, exit_code, ended_by, time.monotonic() - start, kept)
+        return SessionResult(patch, handoff, cli, exit_code, ended_by, time.monotonic() - start, kept, left,
+                             env.digest or "" if env else "")
     finally:
         try:
             sandbox.destroy(handle)
@@ -246,7 +259,13 @@ def _check(spec: SessionSpec) -> None:
         raise ValueError("session_timeout_s and idle_timeout_s must be positive")
 
 
-def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: SessionSpec) -> None:
+def _variables(spec: SessionSpec, env: Env | None) -> dict[str, str]:
+    """For the agent's commands, beside its own."""
+    path = PATHS if spec.talk and spec.talk.commands() else PATH
+    return ({"PATH": path} if path == PATHS else {}) | (env.variables(REPO, path) if env else {})
+
+
+def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: SessionSpec, added: list[str], env: Env | None = None) -> None:
     sandbox.put_tree(handle, REPO, base_archive, RUNNER_UID, {HANDOFF: spec.handoff.encode()} if spec.handoff else None)
     name, email = GIT_IDENTITY
     init = sandbox.exec(handle, (
@@ -255,6 +274,10 @@ def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: Ses
         + " && git add -A && git commit -q --no-verify --allow-empty -m base"), SETUP_TIMEOUT_S, workdir=REPO)
     if not init.ok:
         raise SandboxError(f"git init in the workspace failed: {init.stderr[-500:]}")
+    if env and env.volume:
+        env.place(sandbox, handle, REPO)
+        # `node_modules/` in a .gitignore does not mean a link
+        sandbox.root(handle, ["sh", "-c", 'echo node_modules >> "$1"', "sh", f"{REPO}/.git/info/exclude"])
     # After the git step: the runner clears uid-1000 files from HOME when a command ends.
     if spec.run.files:
         sandbox.root(handle, ["tar", "-x", "--numeric-owner", "--no-overwrite-dir", "-C", HOME, "-f", "-"],
@@ -269,8 +292,8 @@ def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: Ses
             sandbox.put_tree(handle, BIN, tar_bytes(commands, 0, frozenset(n for n in commands if not n.endswith(".json"))), 0)
             sandbox.root(handle, ["mkdir", "-m", "755", LOG])
             sandbox.root(handle, ["install", "-d", "-o", str(RUNNER_UID), "-g", str(RUNNER_UID), "-m", "700", OUTBOX])
-            # Codex uses a login shell, and that sets PATH anew
-            sandbox.root(handle, ["sh", "-c", 'cat > "$1" && chmod 644 "$1"', "sh", f"{HOME}/.profile"], stdin=f"export PATH={PATHS}\n".encode())
+    if path := _variables(spec, env).get("PATH"):       # Codex uses a login shell, and that sets PATH anew
+        sandbox.root(handle, ["sh", "-c", 'cat > "$1" && chmod 644 "$1"', "sh", f"{HOME}/.profile"], stdin=f"export PATH={path}\n".encode())
     for path, target in spec.run.links.items():
         sandbox.root(handle, ["install", "-d", "-o", str(RUNNER_UID), "-g", str(RUNNER_UID), "-m", "700", os.path.dirname(path)])
         sandbox.root(handle, ["ln", "-s", target, path])
@@ -281,16 +304,16 @@ def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: Ses
     sandbox.root(handle, ["touch", MARKER])
     # now, not at the end: the agent could have filled /tmp by then
     sandbox.root(handle, ["sh", "-c", 'cat > "$1"', "sh", BASE],
-                 stdin=manifest(repo_path(spec.task), spec.task.base_commit))
+                 stdin=manifest(repo_path(spec.task), spec.task.base_commit, added))
 
 
 def _run_and_watch(sandbox: DockerSandbox, handle: str, conn, spec: SessionSpec,
-                   clock: Callable[[], datetime], poll_s: float, image: str) -> tuple[str, int]:
+                   clock: Callable[[], datetime], poll_s: float, image: str, variables: dict[str, str]) -> tuple[str, int]:
     found = _Log(sandbox, handle, conn, spec)
     found.look()                          # before the agent can ask for it
     cmd = shlex.join(spec.run.argv) + " >" + shlex.quote(spec.run.output_path)
     ex = sandbox.spawn(handle, cmd, spec.session_timeout_s + RUNNER_GRACE_S, RESULT, workdir=REPO,
-                       env=spec.run.env | ({"PATH": PATHS} if spec.talk and spec.talk.commands() else {}))
+                       env=variables | spec.run.env)
     seen = _last_progress(conn, spec.attempt_id)
     t0 = last_progress = next_check = time.monotonic()
     next_check += poll_s
@@ -640,10 +663,11 @@ def _tar(files: dict[str, bytes], mode: int) -> bytes:
 # --- collection ------------------------------------------------------------------------------
 
 
-def manifest(repo: Path, base: str) -> bytes:
-    """The base commit's files, for `collect_script`. Without HANDOFF.md, so that it is always sent."""
-    return b"".join(f"{mode} {sha}\t".encode() + os.fsencode(path) + b"\0"
-                    for mode, sha, path, _ in entries(repo, base) if path != HANDOFF)
+def manifest(repo: Path, base: str, added: Iterable[str] = ()) -> bytes:
+    """The base commit's files, for `collect_script`. Without HANDOFF.md, so that it is always sent. `added`: files of the
+    parent patch, which count like those of the base; nothing is like them, so they are sent if they are still there."""
+    found = [(mode, sha, path) for mode, sha, path, _ in entries(repo, base)] + [("000000", "0" * 40, path) for path in added]
+    return b"".join(f"{mode} {sha}\t".encode() + os.fsencode(path) + b"\0" for mode, sha, path in found if path != HANDOFF)
 
 
 def _clean_name(name: str) -> str | None:
@@ -653,18 +677,20 @@ def _clean_name(name: str) -> str | None:
     return "/".join(parts)
 
 
-# made by tools, never by the agent: left out unless the base commit tracks them
-LEFT_OUT = CACHE_DIRS | {"node_modules", ".venv"}
+def left_out(changed: BinaryIO) -> int:
+    """How many new files `collect_script` left out."""
+    with tarfile.open(fileobj=changed, mode="r|") as tar:
+        return int(tar.next().pax_headers.get("swarm.left_out", 0))
 
 
 def _changes(changed: BinaryIO, tracked: set[bytes], objects: Path) -> tuple[bytes, str]:
     """(lines for `git update-index --index-info`, handoff) from what `collect_script` wrote. Contents go into
-    `objects`. Files in LEFT_OUT directories count only if the base commit tracks them."""
+    `objects`."""
     gone, new, handoff = [], [], ""
     with tarfile.open(fileobj=changed, mode="r|") as tar:
         for nth, m in enumerate(tar):
             if nth == 0:
-                gone = [p for p in tar.extractfile(m).read().split(b"\0") if p]
+                gone = [p for p in tar.extractfile(m).read().split(b"\0") if p in tracked]
                 continue
             name = _clean_name(m.name)
             if name is None or not (m.isreg() or m.issym()):
@@ -673,8 +699,6 @@ def _changes(changed: BinaryIO, tracked: set[bytes], objects: Path) -> tuple[byt
                 handoff = tar.extractfile(m).read(MAX_HANDOFF_BYTES).decode("utf-8", "replace") if m.isreg() else ""
                 continue
             path = os.fsencode(name)
-            if path not in tracked and LEFT_OUT.intersection(name.split("/")[:-1]):
-                continue
             mode = "120000" if m.issym() else "100755" if m.mode & 0o111 else "100644"
             data = os.fsencode(m.linkname) if m.issym() else tar.extractfile(m).read()
             new.append(f"{mode} {write_blob(objects, data)}\t".encode() + path + b"\0")

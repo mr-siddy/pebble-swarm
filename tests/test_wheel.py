@@ -56,7 +56,7 @@ def test_wheel(tmp_path):
             assert z.read(f"pebble_swarm-0.1.0.dist-info/licenses/{f}") == (ROOT / f).read_bytes()
         assert "License-Expression: Apache-2.0" in z.read("pebble_swarm-0.1.0.dist-info/METADATA").decode()
     # Claude Code, Codex and the base images are fetched on the user's computer: only our build files are inside
-    assert {n.split("/")[3] for n in names if n.startswith("swarm/_bundle/images/")} == {"agent", "gateway", "task-python"}
+    assert {n.split("/")[3] for n in names if n.startswith("swarm/_bundle/images/")} == {"agent", "gateway", "task-python", "web"}
     assert all(n.endswith("/Dockerfile") for n in names if n.startswith("swarm/_bundle/images/"))
     assert not any("junk" in n or "__pycache__" in n for n in names)
 

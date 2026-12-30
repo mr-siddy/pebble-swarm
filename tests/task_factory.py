@@ -5,6 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from swarm import chats
 from swarm.tasks import Task, load_task
 
 GIT_ENV = {
@@ -131,3 +132,18 @@ mem_ratio_max = 1.5
         "corpus.txt": f"{HIDDEN_MARKER} corpus\n",
     }
     return write_task(task_root, toml, hidden), repo
+
+
+def project(tmp_path: Path, files: dict[str, str]) -> tuple[Task, Path]:
+    """(an open task, its repository), as a chat makes them of a folder with these files."""
+    src = tmp_path / "src"
+    src.mkdir()
+    for name, text in files.items():
+        (src / name).parent.mkdir(parents=True, exist_ok=True)
+        (src / name).write_text(text)
+    repo = tmp_path / "c" / "repo"
+    chats.make_repo(repo, src)
+    git(repo, "reset", "-q", "--hard")          # diff_for needs a work tree; a chat's repository has none
+    root = tmp_path / "c" / "tasks" / "1" / "typed"
+    chats.write_task(root, git(repo, "rev-parse", "HEAD"), "Do it")
+    return load_task(root), repo

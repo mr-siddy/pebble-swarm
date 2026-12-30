@@ -34,7 +34,7 @@ from swarm.money import Usage
 
 AGENTS = ("claude", "codex")
 AUTH_MODES = ("api", "owner_subscription")
-AGENT_IMAGE = "swarm-agent:1"   # images/agent, built FROM a task image (build arg BASE_IMAGE)
+AGENT_IMAGE = "swarm-agent:2"   # images/agent, built FROM a task image (build arg BASE_IMAGE)
 
 HOME = "/home/runner"
 CODEX_HOME = f"{HOME}/.codex"   # must not be under /tmp (codex refuses to set up its helpers there)

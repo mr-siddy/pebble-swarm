@@ -194,6 +194,7 @@ def run(spec: dict) -> dict:
         raise ValueError("untrusted commands never run as root")
     scratch = private_dir(f"/tmp/swarm-{secrets.token_hex(16)}", 0, 0o711)
     env = {"PATH": PATH, "LANG": "C.UTF-8", "PYTHONNOUSERSITE": "1",
+           **{k: os.environ[k] for k in ("PLAYWRIGHT_BROWSERS_PATH",) if k in os.environ},      # set by images/web
            "HOME": private_dir(f"{scratch}/home", uid, 0o700),
            "TMPDIR": private_dir(f"{scratch}/tmp", uid, 0o700), **spec.get("env", {})}
     report = None

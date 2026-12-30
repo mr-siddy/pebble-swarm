@@ -74,6 +74,7 @@ class SandboxSpec:
     work_size: str | int = "1g"
     home_size: str = "64m"          # /home/runner tmpfs
     background: bool = False        # lets everything else have the processors first
+    largest_file: int = FSIZE_LIMIT
     home_exec: bool = False         # agent CLIs (codex) run helper binaries from their HOME
     env: dict[str, str] = field(default_factory=dict)
     labels: dict[str, str] = field(default_factory=dict)
@@ -206,7 +207,7 @@ class DockerSandbox:
             cpu_shares=CPU_SHARES if spec.background else None, oom_score_adj=OOM_SCORE,
             pids_limit=spec.pids_limit, sysctls=NO_IPC_SYSCTLS, shm_size=SHM_SIZE,
             ulimits=[Ulimit(name="nofile", soft=NOFILE_LIMIT, hard=NOFILE_LIMIT),
-                     Ulimit(name="fsize", soft=FSIZE_LIMIT, hard=FSIZE_LIMIT)],
+                     Ulimit(name="fsize", soft=spec.largest_file, hard=spec.largest_file)],
             tmpfs={"/tmp": f"size={spec.tmp_size},mode=1777,exec",
                    "/work": f"size={spec.work_size},mode=755,exec",
                    "/home/runner": f"size={spec.home_size},mode=700" + (",exec" if spec.home_exec else "")},
