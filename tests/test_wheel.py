@@ -51,10 +51,11 @@ def test_wheel(tmp_path):
               "tasks/first-check/hidden/test_hidden_temperature.py", "tasks/invoice-rounding/task.toml", "tasks/invoice-rounding/source/invoicing/invoice.py"):
         assert f"swarm/_bundle/{f}" in names
     assert "swarm/schema.sql" in names
+    info = "-".join(wheel.name.split("-")[:2]) + ".dist-info"
     with zipfile.ZipFile(wheel) as z:
         for f in LICENCES:
-            assert z.read(f"pebble_swarm-0.1.0.dist-info/licenses/{f}") == (ROOT / f).read_bytes()
-        assert "License-Expression: Apache-2.0" in z.read("pebble_swarm-0.1.0.dist-info/METADATA").decode()
+            assert z.read(f"{info}/licenses/{f}") == (ROOT / f).read_bytes()
+        assert "License-Expression: Apache-2.0" in z.read(f"{info}/METADATA").decode()
     # Claude Code, Codex and the base images are fetched on the user's computer: only our build files are inside
     assert {n.split("/")[3] for n in names if n.startswith("swarm/_bundle/images/")} == {"agent", "gateway", "task-python", "web"}
     assert all(n.endswith("/Dockerfile") for n in names if n.startswith("swarm/_bundle/images/"))

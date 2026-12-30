@@ -195,6 +195,7 @@ export function readCheck(e: Evidence | undefined, open: boolean): Check {
     case 'inconclusive': return { status: 'flat', label: 'Too close to call', ...out };
     case 'rejected:perf': return ratio === undefined ? { status: 'bad', label: 'Benchmark failed', ...out } : { status: 'flat', label: 'Below target', ...out };
     case 'rejected:proof': return { status: 'bad', label: LACKS, ...out };
+    case 'rejected:parts': return { status: 'bad', label: 'Only a part of the work', ...out };
     case 'rejected:correctness': return { status: 'bad', label: 'Fails tests', ...out };
     case 'rejected:build': return { status: 'bad', label: 'Does not build', ...out };
     case 'rejected:gate': return { status: 'bad', label: 'Breaks the rules', ...out };

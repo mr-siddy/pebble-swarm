@@ -294,6 +294,8 @@ class Agents(View):
             self.app.project = next((s for s in reversed(swarms) if s["state"] != "closed"), swarms[-1])["id"]
         if s := self.swarm():
             await self.app.load_swarm(s["id"])
+            if not self.in_front():             # it was left meanwhile: its boxes are gone, and the choice is another view's
+                return
             now, beside, old = self.parts()
             if s["agents"] and self.app.agent not in [a["id"] for a in now + beside + (old if self.query_one(Earlier).open else [])]:
                 self.app.agent = self.usual()

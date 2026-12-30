@@ -489,6 +489,8 @@ class SwarmApp(App[None]):
     async def send(self, text: str, mid: str, to: str | None, files: list[dict]) -> None:
         body = {"text": text, "strategy": MODES[self.mode][0], "sources": self.chosen or None, "message_id": mid, "to": to, **({"files": files} if files else {})}
         if self.started:
+            if any(t.job in self.kept.untold() for t in self.turns):
+                await self.tell_folder()
             r = await self.client.post(f"/chats/{self.chat}/messages", body)
         else:
             r = await self.client.post("/chats", body | {"id": self.chat, "folder": None if self.whole_disk else str(self.folder)} | ({"picks": [
@@ -602,11 +604,15 @@ class SwarmApp(App[None]):
         return True
 
     async def tell_folder(self) -> None:
-        """The swarm looks at the folder again, so it knows which results are in it."""
+        """The swarm looks at the folder again, and hears which results were put in or taken out since it was told last."""
+        mine = {t.job for t in self.turns if t.job}
+        said = {job: there for job, there in self.kept.untold().items() if job in mine}
         try:
-            await self.client.post(f"/chats/{self.chat}/folder")
-        except ApiError:
-            pass            # it looks again before the next round
+            await self.client.post(f"/chats/{self.chat}/folder", {"applied": [j for j, there in said.items() if there],
+                                                                  "undone": [j for j, there in said.items() if not there]})
+            self.kept.told(said)
+        except (ApiError, OSError):
+            pass            # it looks again before the next round, and hears it then
 
     def remember(self, turns: list[Turn], applied: bool) -> None:
         try:

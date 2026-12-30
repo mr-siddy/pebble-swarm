@@ -1,5 +1,5 @@
 """What the terminal app remembers between two starts: whether results go into the folder by themselves, and
-which are there. A file that is missing or broken is an empty memory."""
+which are there, also what of that swarmd was not told yet. A file that is missing or broken is an empty memory."""
 from __future__ import annotations
 
 import json
@@ -44,4 +44,13 @@ class Kept:
 
     def mark(self, jobs: list[str], applied: bool) -> None:
         rest = [j for j in self.applied() if j not in jobs]
-        self._write(applied=(rest + jobs if applied else rest)[-MOST:])
+        self._write(applied=(rest + jobs if applied else rest)[-MOST:], untold=dict(list((self.untold() | dict.fromkeys(jobs, applied)).items())[-MOST:]))
+
+    def untold(self) -> dict[str, bool]:
+        """The results put in or taken out of which swarmd does not know."""
+        got = self._read().get("untold")
+        return {j: there for j, there in got.items() if isinstance(there, bool)} if isinstance(got, dict) else {}
+
+    def told(self, said: dict[str, bool]) -> None:
+        if said:
+            self._write(untold={j: there for j, there in self.untold().items() if said.get(j) is not there})

@@ -176,6 +176,21 @@ def test_deleting_an_allowed_file_is_fine(repo):
     assert r.ok and "src/calc.py" not in members(r.archive)
 
 
+@pytest.mark.parametrize("name", ["a\tb.py", "a\r.py", "a\u2028b.py", "a\u202eyp.b", "a\x7f.py", "a\u2066.py"])
+def test_a_new_name_with_signs_nobody_sees(repo, name, tmp_path):
+    r = gate(repo, diff_for(repo[0], {f"src/{name}": "x\n"}))
+    assert r.verdict == "rejected:gate" and "signs that nobody can see" in r.reason and r.reason.isprintable()
+    # a project that has such a name keeps it, can change it, move it and add files beside it
+    root = tmp_path / "old"
+    old = root, make_repo(root, {f"src/{name}/x.py": "1\n", "src/b.py": "1\n"})
+    assert gate(old, diff_for(root, {f"src/{name}/x.py": "2\n", f"src/{name}/new.py": "1\n", f"src/there/{name}": "1\n"})).ok
+
+
+@pytest.mark.parametrize("name", ["ж.py", "a b (1).py", "字.py", "👩\u200d💻.md", "می\u200cشود.py", "e\u0301.py", "it's `one`.py"])
+def test_names_in_any_language_are_fine(repo, name):
+    assert gate(repo, diff_for(repo[0], {f"src/{name}": "x\n"})).ok
+
+
 def test_agents_that_start_together_share_one_tree(repo, monkeypatch):
     built, real = [], gate_mod._build_candidate
     monkeypatch.setattr(gate_mod, "_build_candidate", lambda *a: built.append(a) or time.sleep(0.05) or real(*a))

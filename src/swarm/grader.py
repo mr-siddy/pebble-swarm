@@ -28,7 +28,8 @@ else it has, each compared with the base tree (stages `checks` and `app`):
     changed what that command does, it proves nothing, and `changed_by_patch` says so;
   - the project is started: if it answered on the base tree and does not now, the patch is rejected.
 A patch that changes package files is judged with packages of its own. If those cannot be installed because the files are
-wrong, it is rejected; if only this computer cannot do it, nothing that fails counts against it: `inconclusive`.
+wrong, it is rejected. If only this computer cannot do it, a failure for want of a package does not count against it, any
+other one does, and the result is at most `inconclusive`.
 
 Hidden tests of what was asked (`prove`, swarm.proof) run after all of this, each time in a container of their own without a
 network. The project runs as uid 1000, the tests as uid 1001, from a root-owned folder with a random name that only root and
@@ -84,6 +85,7 @@ MAX_COMPILED = 500
 HANDS = "/work/.hands"     # who acts for the hidden tests in the project, as its user
 PROVE_S, TEST_S = 600, 90  # for all hidden tests of a result; for those of one requirement
 MAX_SHOT = 4 * 1024 * 1024
+# and in a round of a swarm also "rejected:proof", and "rejected:parts": it is not the whole work (orchestrator.open_ends)
 VERDICTS = ("pass", "inconclusive", "rejected:apply", "rejected:gate", "rejected:build",
             "rejected:correctness", "rejected:perf", "rejected:proof", "baseline_failed")
 
@@ -200,6 +202,15 @@ def _judge_open(r: ExecResult, base: Baseline) -> tuple[str | None, str | None, 
     return f"{s['failures']} failed, {s['errors']} errors", "rejected:correctness", True
 
 
+def _only_lacks(r: ExecResult, base: Baseline, own: set[str]) -> bool:
+    """Whether each test that fails, and did not before, could not import a package: not a module of the project."""
+    s = r.junit
+    if s is None or "error" in s or s["ids_truncated"] or not s["collection_errors"] and base.visible is not None and s["executed"] < base.visible:
+        return False
+    missing = s.get("missing_modules") or {}
+    return all(i in missing and missing[i].split(".")[0] not in own for i in set(s["failed_ids"]) - set(base.failed_ids))
+
+
 def _same(entry: dict[str, Any], check: Check) -> bool:
     return (entry["folder"], entry["name"]) == (check.folder, check.name)
 
@@ -249,6 +260,7 @@ class _Grade:
     seed: int
     version: str
     env: Env | None = None
+    lacks: tuple[bool, frozenset[str]] = (False, frozenset())     # packages that could not be installed for the patch (Env.lacks)
     stages: list[Stage] = field(default_factory=list)
     log: list[str] = field(default_factory=list)
     private: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -348,7 +360,7 @@ class Grader:
             raise ValueError(f"mode must be one of {MODES}")
         env, base_env = env and env.there(self.sandbox), base_env and base_env.there(self.sandbox)
         g = _Grade(task, mode, secrets.randbits(32) if seed is None else seed,
-                   evaluator_version(task, self.sandbox.image_id(task.image)), env)
+                   evaluator_version(task, self.sandbox.image_id(task.image)), env, env.lacks(base_env) if env else (False, frozenset()))
 
         gate = build_candidate(repo_path(task), task.base_commit, patch, task.allowed_paths, task.protected)
         g.stages.append(Stage("gate", gate.ok, {
@@ -376,8 +388,8 @@ class Grader:
         if env and verdict != "rejected:build":
             if verdict in (None, "inconclusive"):
                 verdict = self._other_checks(g, gate.archive, base) or verdict
-            if not env.ok and (base_env is None or base_env.ok):
-                verdict = "inconclusive"        # packages the patch needs are missing here: what fails may be fine elsewhere
+            if verdict is None and any(g.lacks):
+                verdict = "inconclusive"        # what was not seen to work here for want of them may still fail
         return g.done(verdict or "pass")
 
     def _build(self, g: _Grade, handle: str, archive: bytes, public: bool) -> str | None:
@@ -394,7 +406,7 @@ class Grader:
             if verdict := self._build(g, h, archive, public=True):
                 return verdict
             if g.task.kind == "open":
-                return self._open_tests(g, h, base)
+                return self._open_tests(g, h, archive, base)
             reason, runs = self._tests(h, g.task, g.task.checks.visible_tests, base.visible)
         last = runs[-1]
         g.stages.append(Stage("visible", reason is None, {
@@ -402,12 +414,19 @@ class Grader:
             **_exec_detail(last), **_public_output(last)}))
         return None if reason is None else "rejected:correctness"
 
-    def _open_tests(self, g: _Grade, handle: str, base: Baseline) -> str | None:
+    def _open_tests(self, g: _Grade, handle: str, archive: bytes, base: Baseline) -> str | None:
         r = self._run(handle, g.task.checks.visible_tests, RUNNER_UID, CAND, junit_report=True, env=g.env)
         reason, verdict, tested = _judge_open(r, base)
+        lacking = {}                    # said wherever a failure is excused
+        if verdict == "rejected:correctness" and g.lacks[0] and r.junit and r.junit.get("missing_modules"):
+            if r.junit["collection_errors"]:        # the tests that can be loaded did not run
+                r = self.sandbox.exec(handle, g.task.checks.visible_tests, self.timeout, CAND, uid=RUNNER_UID, junit=True,
+                                      env=g.env.variables(CAND) | {"PYTEST_ADDOPTS": "--continue-on-collection-errors"})
+            if _only_lacks(r, base, environment.own_modules(source_archive(g.task), archive)):
+                reason, verdict, lacking = f"{reason}: packages are missing here", "inconclusive", {"lacking": True}
         g.stages.append(Stage("visible", verdict is None, {
             "reason": reason, "runs": 1, "expected": base.visible, "tested": tested,
-            **(r.junit or {}), **_exec_detail(r), **_public_output(r)}))
+            **lacking, **(r.junit or {}), **_exec_detail(r), **_public_output(r)}))
         return verdict
 
     # --- what else a project has ------------------------------------------------------------------
@@ -422,17 +441,28 @@ class Grader:
             entries.append({**entry, "before": b and b["ok"], "changed_by_patch": b is None or b["text"] != entry["text"]})
         entries += [{**b, "ok": False, "before": b["ok"], "changed_by_patch": True, "tail": "the patch took this command out"}
                     for b in base.checks if not any(_same(b, c) for c in g.env.recipe.checks)]
-        worse = [e for e in entries if _worse(e)]
+        python, folders = g.lacks
+        own = environment.own_modules(source_archive(g.task), archive) if python else set()
+
+        def excused(said: str, *at: str) -> bool:
+            npm = bool(folders if "." in at else folders.intersection(at))          # one at the top can be about any folder
+            return environment.for_lack(said, (python, npm), own)
+        lost = [e for e in entries if _worse(e) and excused(e["tail"], e["folder"])]
+        worse = [e for e in entries if _worse(e) and e not in lost]
+        for e in lost:
+            e["lacking"] = True
         if entries:
             g.stages.append(Stage("checks", not worse, {"list": [{k: v for k, v in e.items() if k != "text"} for e in entries]}))
         gone = False
         if app is not None:
             before = _started(base, app["command"])
             gone = before is True and not app["started"]
+            if gone and excused(app["tail"], "."):
+                gone, lost, app = False, [*lost, app], app | {"lacking": True}
             g.stages.append(Stage("app", not gone, {**app, "before": before}))
         if any(e["kind"] == "build" for e in worse):
             return "rejected:build"
-        return "rejected:correctness" if worse or gone else None
+        return "rejected:correctness" if worse or gone else "inconclusive" if lost else None
 
     def _project(self, task: Task, archive: bytes, env: Env, checks: Sequence[Check], *, before: Baseline | None = None,
                  find_generated: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any] | None, tuple[str, ...]]:
@@ -571,7 +601,7 @@ class Grader:
 
     def _prove_once(self, task: Task, archive: bytes, files: dict[int, bytes], env: Env | None, shot: bool,
                     until: float) -> tuple[bool | None, dict[int, proof.Run], bytes | None]:
-        late = proof.Run("slow", said="All tests together took too long.")
+        late = proof.Run("unable", said="All tests together took too long.")        # it did not get its own time: that says nothing
         if time.monotonic() >= until:
             return None, dict.fromkeys(files, late), None
         box = replace(task, image=self._web_image(task)) if shot or proof.uses_page(files) else task
@@ -597,6 +627,8 @@ class Grader:
             for n in files:
                 left = until - time.monotonic()
                 out[n] = self._judge(h, at, n, url, min(TEST_S, int(left) + 1)) if left > 0 else late
+                if out[n].kind == "slow" and left < TEST_S:
+                    out[n] = late
             return started, out, self._shot(h, at, url) if shot and url else None
 
     def _judge(self, handle: str, at: str, n: int, url: str | None, timeout_s: int) -> proof.Run:

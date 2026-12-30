@@ -77,6 +77,9 @@ class RoundView:
     told: tuple[tuple[str, str], ...] = ()     # who was told what meanwhile
     ended: str = ""
     questions: tuple[str, ...] = ()  # the round ended with these, from the orchestrator to the person
+    id: str = ""
+    out: bool = False                # the person took its result out of the project again
+    outs: frozenset[str] = frozenset()         # the rounds of which that was so when this one began
 
 
 @dataclass(frozen=True)
@@ -162,6 +165,7 @@ class JobView:
     swarm: SwarmView | None = None   # None: the job belongs to no project
     width: int = 2                   # agents in a wave of adaptive_swarm
     waiting: frozenset[tuple[int, int]] = frozenset()     # (wave, lane) that cannot start now: their login is busy
+    given_up: frozenset[tuple[int, int]] = frozenset()    # those of them that waited as long as they may, and are not needed
     asked: tuple[QuestionView, ...] = ()       # oldest first
     held: frozenset[UUID] = frozenset()        # agents that cannot be woken now: their login is busy
     answering: frozenset[UUID] = frozenset()   # agents that are in a reply (set by swarm.orchestrator)
@@ -199,6 +203,7 @@ class WorkOrder:
     requirements: tuple[int, ...] = ()         # what it has to meet
     after: tuple[int, ...] = ()      # lanes it waited for
     log: str = ""                    # the project's log (swarm.findings): "" none of it | read | write, which is both
+    findings: tuple[int, ...] = ()   # the entries of the log that are in its prompt
     about: tuple[str, ...] = ()      # the files its task is about: it hears at once what others find to fail there
     proofs: tuple[int, ...] = ()     # role check: requirements whose hidden tests it may see, because they failed twice
 

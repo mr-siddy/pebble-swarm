@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import replace
+from datetime import timedelta
 from uuid import UUID
 
 import pytest
 
-from swarm import chats, checking, environment, faults, ledger, orchestrator, proof, store
+from swarm import chats, checking, environment, faults, ledger, metering, orchestrator, proof, store
 from swarm.grader import Baseline
 from tests.test_api import client, home, make_client, rate_file, task  # noqa: F401 - fixtures
-from tests.test_choosing import lab  # noqa: F401 - fixture
+from tests.test_choosing import lab, says  # noqa: F401 - fixture
 from tests.test_requirements import Tests, Work, gives, part, swarm  # noqa: F401 - fixture
 from tests.test_runner import Clock, new_runner, run
 
@@ -109,15 +110,37 @@ def test_the_owner_of_a_file_settles_two_versions_of_it(swarm):  # noqa: F811
     assert swarm.files(d) == {"app.py": "x = 1\n", "same": "1\n", "a": "a\n"} and swarm.merged["conflicts"] == ["same"]
 
 
-def test_what_nobody_settles_is_never_good(swarm):  # noqa: F811
-    d = swarm.round("Make a shop", gives(part("one"), part("two")), does={**SAME, "settle each one": {"b": "b\n"}, "not accepted yet": {}, "It is not right yet": {"b": "c\n"}}, outcome=None)
-    assert d["outcome"] in ("rejected", "no_candidate")
+NOBODY = {"settle each one": {"b": "b\n"}, "not accepted yet": {}, "It is not right yet": {"b": "c\n"}}
+
+
+def test_what_nobody_settles_is_never_good_but_there_is_something_to_look_at(swarm):  # noqa: F811
+    two = [{"id": 1, "words": "Make a shop", "proof": "test", "expect": "it works"}, {"id": 2, "words": "shop", "proof": "test", "expect": "it sells"}]
+    d = swarm.round("Make a shop", gives(part("one"), part("two", requirements=[2]), part("three"), requirements=two),
+                    does={**SAME, "Do the three.": {"c": "c\n"}, **NOBODY}, outcome="rejected")
     seen = [e for e in d["evidence"] if e["verdict"] == "rejected:gate"]
     assert seen and "somebody has to choose, in same" in json.dumps(seen)
+    # the two that fit together, and it says what is missing
+    assert swarm.files(d) == {"app.py": "x = 1\n", "same": "1\n", "a": "a\n", "c": "c\n"} and d["reason"] == "rejected:parts"
+    card = d["card"]
+    assert card["tag"] == "failed" and card["requirements"][1]["why"] == "the part for this does not fit to the rest, and is not in this result"
+    assert card["known"] == 1 and "only a part of the work" in card["risks"][0] and "Do the two." in card["risks"][0] and "same" in card["risks"][0]
+    assert store.swarm_view(swarm.db, UUID(swarm.job)) and swarm.now().changed == ()               # the project did not get it
+
+
+def test_of_two_that_do_not_fit_one_is_left(swarm):  # noqa: F811
+    d = swarm.round("Make a shop", gives(part("one"), part("two")), does={**SAME, **NOBODY}, outcome="rejected")
+    assert swarm.files(d) == {"app.py": "x = 1\n", "same": "1\n", "a": "a\n"} and (d["reason"], d["card"]["tag"]) == ("rejected:parts", "failed")
+
+
+def test_a_part_that_had_nothing_to_change_costs_no_turn_and_is_not_blamed(swarm):  # noqa: F811
+    swarm.work.empty = {"Do the text."}
+    d = swarm.round("Make a shop", gives(part("back"), part("text")), does={"Do the back.": {"a.py": "1\n"}})
+    assert swarm.who().count("Opal") == 1 and d["card"]["requirements"][0]["why"] == proof.LEFT_OUT
 
 
 def test_three_that_build_on_each_other_and_one_of_them_left_nothing(swarm):  # noqa: F811
-    plan = gives(part("back"), part("front", after=["back"]), part("text"))
+    two = [{"id": 1, "words": "Make a shop", "proof": "test", "expect": "it works"}, {"id": 2, "words": "shop", "proof": "test", "expect": "it sells"}]
+    plan = gives(part("back"), part("front", after=["back"]), part("text", requirements=[2]), requirements=two)
     swarm.work.empty = {"Do the text."}
     d = swarm.round("Make a shop", plan, does={"Do the back.": {"app.py": "x = 2\n"}, "Do the front.": {"app.py": "x = 3\n"}, "The other parts are done": {}, "All the other parts are done": {"README.md": "Hi\n"}})
     [late] = [x for x in swarm.work.seen if x["wave"] == 3]
@@ -247,12 +270,56 @@ def test_what_the_checker_shows_and_nobody_repairs_is_a_failure(swarm):  # noqa:
     assert "SECRET" not in json.dumps([d["card"], d["evidence"]])
 
 
-@pytest.mark.parametrize("kinds,doubt", [(("passed",) * 3, False), (("failed", "passed", "failed"), True), (("error",) * 3, True), (("slow",) * 3, True)])
+@pytest.mark.parametrize("kinds,doubt", [(("passed",) * 3, False), (("failed", "passed", "failed"), True), (("error",) * 3, True), (("slow",) * 3, True),
+                                         (("unable",) * 3, True), (("failed", "failed", "unable"), True)])
 def test_a_test_that_shows_no_problem_stops_nothing(swarm, kinds, doubt):  # noqa: F811
     judged(swarm, Judge(own=lambda patch: ("passed" if patch else "failed",) * 3, check=lambda patch: kinds), finds({".proof/test_r1.py": ASKS}, risks=["No tax."]))
     d = swarm.round("Make a shop", gives(*TWO), does=MADE)
     assert d["card"]["tag"] == "proven" and swarm.who().count("Checker") == 1 and len(proof.of_round(swarm.db, UUID(swarm.job))) == 1
     assert d["card"]["risks"] == [*[checking.doubt("Make a shop")] * doubt, "No tax."]
+
+
+PAGE = "SECRET-PAGE def test_tax(app): assert get(app)"
+
+
+def started(swarm, *works):  # noqa: F811
+    """The project has an older way to be started, and the plan gives another. `works(command, patch)`"""
+    environment.keep_start(swarm.db, UUID(swarm.lab.id), environment.Start("make old", "http://localhost:1"))
+    grader, prove, tried = swarm.lab.runner.grader, swarm.lab.runner.grader.prove, []
+    grader.starts = lambda task, patch, start, env=None: {"command": start.command, "url": start.url, "started": works[0](start.command, patch), "tail": ""}
+
+    def noted(task, patch, tests, wanted, env=None, **kw):  # noqa: F811
+        tried.append((env.recipe.start.command, PAGE.encode() in tests))
+        return prove(task, patch, tests, wanted, env, **kw)
+    grader.prove = noted
+    return tried
+
+
+RUNS_AT = {"command": "make run", "url": "http://localhost:1"}
+
+
+def test_something_that_no_longer_works_is_a_failure_if_the_checker_shows_it_on_the_running_project(swarm):  # noqa: F811
+    judged(swarm, Judge(own=always("passed"), page=always("failed")), finds({".proof/test_r1.py": PAGE}))
+    d = swarm.round("Make a shop", gives(*TWO, requirements=[{"id": 1, "words": "Make a shop", "proof": "keeps", "expect": "it works"}], start=RUNS_AT), does=MADE,
+                    outcome="rejected")
+    assert (d["reason"], d["card"]["tag"]) == ("rejected:proof", "failed")
+
+
+def test_a_problem_that_was_seen_with_one_start_is_not_gone_with_another(swarm):  # noqa: F811
+    """The first result can be started in the old way, the repaired one only as the plan says."""
+    judged(swarm, Judge(own=lambda patch: ("passed" if patch else "failed",) * 3, page=lambda patch: ("passed" if b"+tax" in patch else "failed",) * 3),
+           finds({".proof/test_r1.py": PAGE}))
+    swarm.round("What is it?", says(do="answer"), outcome="no_candidate")
+    tried = started(swarm, lambda command, patch: command == "make run" or b"+tax" not in patch)
+    d = swarm.round("Make a shop", gives(*TWO, start=RUNS_AT), does={**MADE, "The parts of all agents are put together now": {"a/cart.py": "tax\n"}})
+    assert {("make old", True), ("make run", True)} <= set(tried) and d["card"]["tag"] == "unproven"
+
+
+def test_a_problem_that_was_seen_on_the_running_project_can_be_repaired(swarm):  # noqa: F811
+    """What the checker's test shows then counts, although the writer had no test."""
+    judged(swarm, Judge(page=lambda patch: ("passed" if b"+tax" in patch else "failed",) * 3), finds({".proof/test_r1.py": PAGE}), tests=(None, None, None))
+    d = swarm.round("Make a shop", gives(*TWO, start=RUNS_AT), does={**MADE, "The parts of all agents are put together now": {"a/cart.py": "tax\n"}})
+    assert d["card"]["tag"] == "proven"
 
 
 def test_a_test_with_a_name_that_nobody_agreed_on_shows_nothing():
@@ -268,6 +335,91 @@ def test_a_proof_that_failed_twice_is_judged(swarm):  # noqa: F811
     assert check["found"]["hidden_r1.py"] == b"SECRET-OWN" and "`.proof/hidden_r1*.py`" in check["prompt"] and "conftest.py" in check["found"]
     assert (d["outcome"], d["card"]["tag"], swarm.wishes[0]["why"]) == ("accepted", "unproven", proof.WITHDRAWN)
     assert not any("SECRET" in x["prompt"] for x in swarm.work.seen)
+
+
+def test_right_work_is_not_lost_because_its_maker_changes_nothing(swarm):  # noqa: F811
+    judged(swarm, Judge(own=always("failed")), finds(wrong=[1]))
+    d = swarm.round("Make a shop", gives(part("cart")), does={"Do the cart.": {"cart.py": "1\n"}, "Your result was tested": {}})
+    assert swarm.who() == ["Orchestrator", "Flint", "Flint", "Checker"] and swarm.wishes[0]["why"] == proof.WITHDRAWN
+
+
+@pytest.mark.parametrize("role", ["check", "tests"])
+def test_finished_work_waits_only_a_while_for_an_extra(swarm, home, role):  # noqa: F811
+    """All logins reach their limit once the parts are put together; or the only one is in use elsewhere when the tests are to be written."""
+    one, (work, again) = swarm.lab, (("merge", "check") if role == "check" else ("work", "proof"))
+    play = one.runner.session_fn
+    play.route, play.seen, play.does, play.says = [gives(*(TWO if role == "check" else [part("cart")]))], [], MADE, {}
+    job, began, at_once = swarm.lab.say("Make a shop"), None, one.runner._sessions_by_source
+    if role == "tests":
+        names = [s["name"] for s in swarm.db.execute("SELECT name FROM sources").fetchall()]
+        swarm.db.execute("UPDATE sources SET max_parallel = 1")
+        one.runner._source_for, usual = (lambda job, view, order, *a: None if order.role in ("proof", "check") else usual(job, view, order, *a)), one.runner._source_for
+        assert names
+    restarted = False
+    for _ in range(6000):
+        moved = one.runner.step()
+        if store.job_row(swarm.db, UUID(job))["state"] != "open":
+            break
+        if began is None and swarm.db.execute("SELECT 1 FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.job_id = %s AND t.role = %s AND a.state = 'succeeded'", (job, work)).fetchone():
+            began = one.runner.clock()
+            if role == "check":
+                for r in swarm.db.execute("SELECT name, agent FROM sources").fetchall():
+                    metering.record_throttle(swarm.db, f"subscription:{r['agent']}" + (f":{r['name']}" if r["name"] != r["agent"] else ""), began + timedelta(hours=9), None)
+        if not moved:
+            one.runner._wake.wait(0.02)
+            one.runner._wake.clear()
+            if began and not one.runner._checks and not one.runner._sessions:
+                one.runner.clock.advance(60)
+                if role == "check" and not restarted and one.runner.clock() - began > timedelta(minutes=5):          # a restart does not begin anew
+                    one.runner.close()
+                    one.runner, restarted = new_runner(home, Clock(one.runner.clock()), one.runner.grader, play), True
+                    one.runner.recover()
+    waited = one.runner.clock() - began
+    run(swarm.db, one.runner, job, max_steps=2000)
+    d = one.client.get(f"/jobs/{job}/detail").json()
+    assert d["outcome"] == "accepted" and timedelta(minutes=9) < waited < timedelta(minutes=14 if role == "check" else 26), waited
+    assert not [a for a in d["attempts"] if a["role"] == again] and "Nobody checked the whole result: no agent was free for it." in d["card"]["risks"]
+    assert role == "check" or d["card"]["requirements"][0]["why"] == proof.NO_AGENT
+
+
+def test_a_withdrawal_cancels_only_what_was_there_before_it(swarm):  # noqa: F811
+    """The hidden test guesses a name, and the work is wrong, too: the checker says both, and code sees its test fail."""
+    judged(swarm, Judge(own=always("failed"), check=lambda patch: ("passed" if b"+tax" in patch else "failed",) * 3), finds({".proof/test_r1.py": ASKS}, wrong=[1]))
+    does = {"Do the cart.": {"cart.py": "1\n"}, "Your result was tested": {"cart.py": "2\n"}}
+    d = swarm.round("Make a shop", gives(part("cart")), does=does, outcome="rejected")
+    assert (d["reason"], d["card"]["tag"], swarm.wishes[0]["why"]) == ("rejected:proof", "failed", "it works")
+    # and what is put right after that is proven: by a test that code has seen fail
+    judged(swarm, Judge(own=always("failed"), check=lambda patch: ("passed" if b"+tax" in patch else "failed",) * 3), finds({".proof/test_r1.py": ASKS}, wrong=[1]))
+    d = swarm.round("Make a shop", gives(part("cart")), does=does | {"What was tried before": {"cart.py": "tax\n"}})
+    assert d["card"]["tag"] == "proven" and swarm.files(d)["cart.py"] == "tax\n"
+
+
+BOTH_WISHES = [{"id": 1, "words": "Make a shop", "proof": "test", "expect": "it works"}, {"id": 2, "words": "shop", "proof": "test", "expect": "tax"}]
+
+
+def test_an_older_result_is_judged_again_once_a_proof_is_taken_back(swarm):  # noqa: F811
+    """The first result is right and the test for 1 is wrong. The checker says so, and shows what the repair broke."""
+    judged(swarm, Judge(one=always("failed"), two=lambda patch: ("passed" if patch else "failed",) * 3, check=lambda patch: ("failed" if b"+broke" in patch else "passed",) * 3),
+           finds({".proof/test_r2.py": ASKS}, wrong=[1]), tests=[{"test_r1.py": "SECRET-ONE", "test_r2.py": "SECRET-TWO"}])
+    d = swarm.round("Make a shop", gives(part("cart", requirements=[1, 2]), requirements=BOTH_WISHES),
+                    does={"Do the cart.": {"cart.py": "good\n"}, "Your result was tested": {"cart.py": "broke\n"}, "What was tried before": {"cart.py": "WRONG\n"}})
+    assert swarm.files(d)["cart.py"] == "good\n" and [(r["state"], r["why"]) for r in d["card"]["requirements"]] == [("unproven", proof.WITHDRAWN), ("proven", "")]
+
+
+def test_no_verdict_rests_on_a_proof_that_was_taken_back(swarm):  # noqa: F811
+    """The time ends with the turn of the checker: nothing can be judged again before the final check."""
+    runner, over = swarm.lab.runner, []
+    step = runner._step_open
+
+    def late(job, *a):
+        if not over and swarm.db.execute("SELECT 1 FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE t.role = 'check' AND a.state = 'succeeded'").fetchone():
+            over.append(1)
+            runner.clock.advance((job["deadline"] - runner.clock()).total_seconds() - 100)
+        return step(job, *a)
+    runner._step_open = late
+    judged(swarm, Judge(own=always("failed")), finds(wrong=[1]))
+    d = swarm.round("Make a shop", gives(part("cart")), does={"Do the cart.": {"cart.py": "1\n"}, "Your result was tested": {"cart.py": "2\n"}})
+    assert over and swarm.wishes[0]["why"] == proof.WITHDRAWN and d["card"]["tag"] == "unproven"
 
 
 def test_a_checker_that_was_shown_no_proof_takes_none_away(swarm):  # noqa: F811
@@ -314,18 +466,21 @@ def test_the_final_check_does_not_wait_for_a_check_that_no_longer_counts(swarm):
     assert (d["outcome"], d["card"]["tag"], d["card"]["risks"]) == ("accepted", "proven", [checking.LATE]) and one.runner.errors == []
 
 
-def test_a_crash_at_any_place_of_a_merge_and_a_check_changes_nothing(swarm, monkeypatch):  # noqa: F811
-    left, real, one = [0], faults.point, swarm.lab
+@pytest.mark.parametrize("first", range(1, 5))
+def test_a_crash_at_any_place_after_the_parts_changes_nothing(swarm, monkeypatch, first):  # noqa: F811
+    """From the merge on; before that: tests/test_proof_rounds.py. In four pieces, because each round takes seconds."""
+    left, whole, real, one = [0], [False], faults.point, swarm.lab
     play, grader = one.runner.session_fn, one.runner.grader
 
     def point(name):
-        left[0] -= 1
-        if left[0] == 0:
+        whole[0] |= name == "merge"
+        left[0] -= whole[0]
+        if whole[0] and left[0] == 0:
             raise faults.FaultInjected(name)
         real(name)
     monkeypatch.setattr(faults, "point", point)
     seen = 0
-    for nth in range(1, 150):
+    for nth in range(first, 150, 4):
         judged(swarm, Judge(own=lambda patch: ("passed" if patch else "failed",) * 3, check=lambda patch: ("passed" if b"+tax" in patch else "failed",) * 3),
                *[finds({".proof/test_r1.py": ASKS}, risks=["No tax."])] * 6, tests=[OWN] * 4)
         play.route, play.seen, play.says = [gives(*TWO)] * 3, [], {}
@@ -333,7 +488,7 @@ def test_a_crash_at_any_place_of_a_merge_and_a_check_changes_nothing(swarm, monk
                      "Their work is put together": {"a/cart.py": f"tax {nth}\n"}}
         left[0] = 10_000
         job = swarm.job = one.say("Make a shop")
-        left[0], crashed = nth, True
+        left[0], whole[0], crashed = nth, False, True
         try:
             run(swarm.db, one.runner, job, max_steps=3000)
             crashed = left[0] <= 0
@@ -353,4 +508,28 @@ def test_a_crash_at_any_place_of_a_merge_and_a_check_changes_nothing(swarm, monk
         seen += crashed
         if not crashed:
             break
-    assert 20 < seen < 149
+    assert 4 < seen < 30
+
+
+@pytest.mark.parametrize("when", ["parts", "merge", "check"])
+def test_a_new_baseline_holds_up_nothing(built, when):
+    """The packages can be installed from some moment of the round on, and there is one place for checks."""
+    runner, env = built.lab.runner, built.lab.runner._env()
+    runner.config = replace(runner.config, check_workers=1)
+    made = []
+
+    class Late(Builds):
+        def baseline(self, task, mode, env=None):  # noqa: F811
+            made.append(env.ok)
+            return self.base
+    runner.grader = grader = Late()
+    judge = judged(built, Judge(own=lambda patch: ("passed" if patch else "failed",) * 3, check=lambda patch: ("passed" if b"+tax" in patch else "failed",) * 3),
+                   finds({".proof/test_r1.py": ASKS}))
+
+    def now(*_a, **_kw):
+        there = made and {"parts": True, "merge": bool(grader.built), "check": any(patch and runs for patch, _, runs in judge.calls)}[when]
+        return replace(env, key="k", ok=bool(there), failed=not there)
+    runner._env = now
+    d = built.round("Make a shop", gives(*BOTH), does={**MAKES, "The parts of all agents are put together now": {"web/one/a.ts": "tax\n"}})
+    assert made[0] is False and made[1:] and all(made[1:]) and store.baseline(built.db, UUID(built.job)).detail["environment"]["ok"]
+    assert built.who()[3:].count("Checker") == 2 and d["card"]["tag"] == "proven" and built.files(d)["web/one/a.ts"] == "tax\n"

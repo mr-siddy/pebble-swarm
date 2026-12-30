@@ -380,6 +380,27 @@ def test_a_result_goes_into_the_folder_and_can_be_taken_back(swarmd, tmp_path):
     assert p1 == "/chats" and b1 == {"id": app.chat, "text": "Set x to 2", "folder": str(tmp_path), "strategy": "orchestrated", "sources": None, "to": None}
     assert p2 == f"/chats/{app.chat}/messages" and b2 == {"text": "Now y", "strategy": "orchestrated", "sources": ["spare"], "to": None}
     assert swarmd.did("POST", "/folder") >= 3               # after each change of the folder the swarm looks at it again
+    assert [b for m, p, b in swarmd.asked if p.endswith("/folder")] == [{"applied": ["j0"], "undone": []}, {"applied": [], "undone": ["j0"]}, {"applied": ["j0"], "undone": []},
+                                                                      {"applied": ["j1"], "undone": []}][:swarmd.did("POST", "/folder")]
+
+
+def test_swarmd_hears_later_what_it_missed(swarmd, tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+
+    async def script(app, pilot, type_):
+        await type_("Set x to 2")
+        assert app.kept.untold() == {}
+        swarmd.down = True
+        await type_("/undo")
+        assert (tmp_path / "a.py").read_text() == "x = 1\n" and app.kept.untold() == {"j0": False} and "as it was before that result" in screen(app)
+        swarmd.down = False
+        app.kept.mark(["of-another-chat"], True)
+        await type_("Now y")
+        assert app.kept.untold() == {"of-another-chat": True}
+    drive(swarmd, tmp_path, script)
+    asked = [(p.rsplit("/", 1)[1], b) for m, p, b in swarmd.asked if m == "POST"]
+    said = next(i for i, (_, b) in enumerate(asked) if b.get("text") == "Now y")
+    assert asked[said - 1] == ("folder", {"applied": [], "undone": ["j0"]})
 
 
 def test_results_wait_if_the_user_wants_to_be_asked(swarmd, tmp_path):
@@ -594,9 +615,11 @@ def test_a_card_with_everything_on_it():
     out = "\n".join(on_card(120, card=full, outcome="rejected", reason="rejected:proof", files=[(f"chessapp/{i}.py", 1, 1) for i in range(3)] + [("frontend/src/ui/a.tsx", 5, 0)]))
     for want in ("● 1 of 3 failed", "Changed   4 files in chessapp and frontend/src +8 −3 · 2,237 ignored files left out",
                  "Failed    1  show the likely moves (expected: three moves come back)", "Unproven  2  good looking (see the screenshot: /shots)",
-                 "Proven    3  the old settings stay (still as before)", "Assumed   three moves are enough", "Risk      slow on small computers (the checker says so",
+                 "Proven    3  the old settings stay (still as before)", "Assumed   three moves are enough", "Risk      slow on small computers (the checker thinks so",
                  "Not in your folder, because it failed · /diff shows the changes · /apply puts it in anyway"):
         assert want in out, out
+    known = "\n".join(on_card(120, card=full | {"risks": ["Nobody checked it.", "slow"], "known": 1}))
+    assert "Risk      Nobody checked it.\n" in known and "slow (the checker thinks so" in known
 
 
 def test_the_card_never_says_more_than_is_known():
@@ -626,15 +649,16 @@ def test_the_proof_writer_and_the_checker_say_what_they_do():
     flint = agent("Flint", "succeeded", patch_digest="d1")
     proof, checker, merge = agent("Proof writer", role="proof"), agent("Checker", role="check", parent_digest="d1"), agent("Put together", kind="merge", role="merge", source=None)
     says = lambda *a, **over: words(feed.swarm(job(attempts=a, **over)))  # noqa: E731
-    assert "Proof writer  Claude Code · spare · writes the proofs" in says(proof)
+    assert "Proof writer  Claude Code · spare · writes hidden tests" in says(proof)
     assert "checks Flint's result" in says(flint, checker) and "puts the parts together" in says(flint, merge)
+    assert "Checker  Claude Code · spare · checks the joined result" in says(flint, merge | {"patch_digest": "d2"}, checker | {"parent_digest": "d2"})      # code joined it, nobody's
     ended = says(flint, proof | {"state": "succeeded", "ended_at": T0, "steps": [step("run", "ls")]}, checker | {"state": "succeeded", "ended_at": T0})
-    assert "wrote the proofs" in ended and "checked Flint's result" in ended and ended.count("steps") + ended.count("1 step") == 1
+    assert "worked on the hidden tests" in ended and "checked Flint's result" in ended and ended.count("steps") + ended.count("1 step") == 1
     now = lambda *a: feed.orchestrator(job(attempts=a))  # noqa: E731
     seen = {"evidence": [{"digest": "d1", "stage": "screen", "verdict": "pass", "stages": {}}]}
     assert now(proof) == "waits for the proofs" and now(proof, agent()) == "waits for Flint" and now(proof, agent(), agent("Opal")) == "waits for 2 agents"
     assert feed.orchestrator(job(attempts=[flint, checker], **seen)) == "checking the result" and feed.orchestrator(job(attempts=[flint, merge], **seen)) == "putting the parts together"
-    assert [feed.verdict({}, a)[0] for a in (proof, checker)] == ["writes the proofs", "checks the result"]
+    assert [feed.verdict({}, a)[0] for a in (proof, checker)] == ["writes hidden tests", "checks the result"]
 
 
 def test_they_are_not_counted_and_what_code_put_together_has_the_words_of_all():
@@ -2215,3 +2239,48 @@ def test_the_readme_lists_every_command():
     table = readme.split("### Commands in the terminal app")[1].split("\n### ")[0]
     first = " ".join(line.split("|")[1] for line in table.splitlines() if line.startswith("|"))
     assert set(re.findall(r"`/([a-z]+)`", first)) == set(COMMANDS)
+
+
+@pytest.mark.parametrize("view", [Agents, Graph, Panel])
+@pytest.mark.parametrize("late", ["load_world", "load_swarm", "load_agent"])
+def test_a_view_that_is_left_while_it_waits_for_an_answer(swarmd, tmp_path, monkeypatch, view, late):
+    """Its boxes are gone then, and asking for one ended the whole app."""
+    with_team(swarmd)
+    real, left = getattr(SwarmApp, late), []
+
+    async def slow(self, *a, **k):
+        await real(self, *a, **k)
+        if left:                                # the answer comes just when its boxes are gone, and before its end
+            while left[0].query("*"):
+                await asyncio.sleep(0)
+    monkeypatch.setattr(SwarmApp, late, slow)
+
+    async def script(app, pilot, type_):
+        await pilot.press("tab", *{Agents: [], Graph: ["tab"], Panel: ["enter"]}[view])
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, view)
+        left.append(app.screen)
+        app.screen.wake.set()
+        await pilot.pause(0.1)
+        app.show("chat")
+        await pilot.pause(0.5)
+        assert app.is_running and app._exception is None
+    app_drive(swarmd, tmp_path, script)
+
+
+def test_an_agent_that_broke_off_is_not_said_to_have_finished():
+    """Its budget or the provider ended it: the CLI came back with an error, and there is nothing to show."""
+    a = {"role": "work", "state": "succeeded", "patch_digest": None, "ended_by": "completed"}
+    assert feed.verdict({}, a | {"cli_ok": False}) == ("broke off, no changes", feed.AMBER)
+    assert feed.verdict({}, a | {"cli_ok": True})[0] == feed.verdict({}, a)[0] == "finished, no changes"
+
+
+def test_who_goes_on_from_a_result_that_a_hidden_test_refused_repairs_it():
+    """The project's own tests passed first, and then the hidden one failed: the last word counts."""
+    seen = [{"digest": d, "stage": "screen", "verdict": v, "stages": {}} for d in ("d1", "d2") for v in ("pass", "rejected:proof")]
+    flint, merge = agent("Flint", "succeeded", patch_digest="d1"), agent("Put together", "succeeded", kind="merge", role="merge", source=None, patch_digest="d2")
+    says = lambda *a: words(feed.swarm(job(attempts=a, evidence=seen)))  # noqa: E731
+    again = says(flint, agent("Flint", parent_digest="d1", wave=2))
+    assert "repairs its result" in again and "checks" not in again
+    assert "repairs the joined result" in says(flint, merge, agent("Opal", parent_digest="d2", wave=3))
+    assert "repairs Flint's result" in says(flint, agent("Opal", parent_digest="d1", wave=2))

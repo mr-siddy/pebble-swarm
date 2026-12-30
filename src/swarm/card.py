@@ -20,6 +20,7 @@ WORDS_CHARS, WHY_CHARS = 1_200, 300
 RISKS_SHOWN = 10
 PNG = b"\x89PNG\r\n\x1a\n"
 UNDONE = "the part for this was not done"
+APART = "the part for this does not fit to the rest, and is not in this result"
 NOT_TRIED = {"look": "only you can tell", "test": "no proof was tried", "keeps": "no proof was tried"}
 
 
@@ -34,11 +35,11 @@ def of_job(conn: psycopg.Connection, job: dict) -> dict[str, Any] | None:
     grade = _checked(conn, jid, digest, "final")
     last = grade or _checked(conn, jid, digest, "screen") or {}
     seen = last.get("metrics") or {}
-    asked = _requirements(conn, jid, seen.get("proof") or {})
+    asked, (risks, known) = _requirements(conn, jid, seen.get("proof") or {}), _risks(conn, jid)
     paths = [c["path"] for c in (seen.get("gate") or {}).get("changes") or []]
     return {"tag": _tag(asked, grade and grade["verdict"]),
             "changed": {"files": len(paths), "paths": paths[:PATHS_SHOWN]},
-            "requirements": asked, "assumed": _assumed(conn, jid), "risks": _risks(conn, jid), "checks": _checks(seen, last.get("verdict")),
+            "requirements": asked, "assumed": _assumed(conn, jid), "risks": risks, "known": known, "checks": _checks(seen, last.get("verdict")),
             "shots": _shots(conn, jid, seen.get("proof") or {}), "left_out": _left_out(conn, jid)}
 
 
@@ -88,7 +89,7 @@ def _assumed(conn: psycopg.Connection, job_id: UUID) -> list[str]:
 
 def _requirements(conn: psycopg.Connection, job_id: UUID, proof: dict) -> list[dict]:
     seen, out = proof.get("requirements") or {}, []
-    undone = (requirements.agreed(conn, job_id).get("ends") or {}).get("undone") or ()
+    ends = requirements.agreed(conn, job_id).get("ends") or {}
     for r in conn.execute("SELECT * FROM requirements WHERE job_id = %s ORDER BY number", (job_id,)).fetchall():
         own = seen.get(str(r["number"])) or {}
         state, why, later = r["state"], r["why"], r["settled_by"] not in (None, job_id)
@@ -96,20 +97,24 @@ def _requirements(conn: psycopg.Connection, job_id: UUID, proof: dict) -> list[d
             state, why = own.get("state") or UNPROVEN, own.get("why") or ""
         elif later:
             why = "a later message settled it" if state == PROVEN else "a later message took it up"
-        if state == UNPROVEN and r["number"] in undone:
-            why = UNDONE
+        if state == UNPROVEN and (open_ := next((w for k, w in (("apart", APART), ("undone", UNDONE)) if r["number"] in (ends.get(k) or ())), None)):
+            why = open_
         if state == UNPROVEN and not why:
             why = NOT_TRIED[r["proof"]]
+        if state == FAILED and why in (r["expect"], r["words"]):         # that is what should be there, not what is
+            why = f"expected: {r['expect']}" if r["expect"] else ""
         out.append({"n": r["number"], "words": _clip(r["words"], WORDS_CHARS), "proof": r["proof"], "expect": _clip(r["expect"], WORDS_CHARS),
                     "state": state, "why": _clip(why, WHY_CHARS)})
     return out
 
 
-def _risks(conn: psycopg.Connection, job_id: UUID) -> list[str]:
-    rows = conn.execute("SELECT a.result->'risks' AS said FROM attempts a JOIN tasks t ON t.id = a.task_id "
+def _risks(conn: psycopg.Connection, job_id: UUID) -> tuple[list[str], int]:
+    """The risks, and how many of them, from the first on, are not an opinion: what was not done or not checked, as code saw it."""
+    rows = conn.execute("SELECT a.result->'limits' AS known, a.result->'risks' AS said FROM attempts a JOIN tasks t ON t.id = a.task_id "
                         "WHERE a.job_id = %s AND t.role = 'check' AND a.state = 'succeeded' ORDER BY a.created_at, a.id", (job_id,)).fetchall()
-    ends = _texts((requirements.agreed(conn, job_id).get("ends") or {}).get("risks"))       # first: these are certain
-    return list(dict.fromkeys([*ends, *(x for r in rows for x in _texts(r["said"]))]))[:RISKS_SHOWN]
+    ends = _texts((requirements.agreed(conn, job_id).get("ends") or {}).get("risks"))
+    known = list(dict.fromkeys([*ends, *(x for r in rows for x in _texts(r["known"]))]))[:RISKS_SHOWN]
+    return list(dict.fromkeys([*known, *(x for r in rows for x in _texts(r["said"]))]))[:RISKS_SHOWN], len(known)
 
 
 def _left_out(conn: psycopg.Connection, job_id: UUID) -> int:
@@ -139,6 +144,8 @@ def _checks(seen: dict, verdict: str | None) -> list[dict]:
     for c in (seen.get("checks") or {}).get("list") or []:
         if c.get("changed_by_patch"):
             add(c["name"], None, f"{'ok' if c['ok'] else 'fails'}, but this result changed the command itself")
+        elif c.get("lacking"):
+            add(c["name"], None, "fails: packages are missing here")
         elif c["ok"]:
             add(c["name"], True, "ok" if c.get("before", True) else "ok, failed before")
         else:
@@ -148,7 +155,9 @@ def _checks(seen: dict, verdict: str | None) -> list[dict]:
     if (tests := seen.get("visible")) is not None:
         bad, ran, reason = (tests.get("failures") or 0) + (tests.get("errors") or 0), tests.get("executed") or 0, tests.get("reason")
         before = verdict == "inconclusive" or "as in the original code" in (reason or "")
-        if bad and ran:
+        if tests.get("lacking"):
+            add("tests", None, reason)
+        elif bad and ran:
             add("tests", None if before else False, f"{bad} of {ran} fail" + (", as before" if before else ""))
         elif reason and (tests.get("tested") is not False or verdict == "rejected:correctness"):
             add("tests", False, reason)
@@ -161,7 +170,8 @@ def _checks(seen: dict, verdict: str | None) -> list[dict]:
     if (perf := seen.get("perf")) is not None and perf.get("outcome"):
         add("speed", perf["outcome"] == "pass", "good enough" if perf["outcome"] == "pass" else str(perf["outcome"]))
     if (started := (seen.get("app") or {}).get("started")) is not None:
-        add("app", started, "starts" if started else "does not start")
+        lacking = seen["app"].get("lacking")
+        add("app", None if lacking else started, "starts" if started else "does not start" + (": packages are missing here" if lacking else ""))
     return out
 
 

@@ -150,7 +150,7 @@ def test_what_can_prove_something():
     assert tried(TEST, failed, failed, ok) == tried(KEEPS, ok, ok, failed) == (proof.FLAKY, True)
     for bad in (Run("error", said="KeyError: 'x'"), Run("slow"), Run("unable")):
         assert tried(TEST, bad, bad, bad) == (proof.USELESS, True)
-    assert tried(TEST) == (proof.USELESS, True)
+    assert tried(TEST) == tried(KEEPS, ok, Run("unable")) == tried(TEST, failed, Run("unable")) == (proof.USELESS, True)
     assert proof.tried([TEST], ProofRun(), [], "", True) == ({1: proof.LEFT_OUT}, {})
 
 
@@ -185,7 +185,27 @@ def test_what_a_result_is_worth():
     assert judged(TEST, states={1: proof.FLAKY}) == ("unproven", proof.FLAKY) and judged(TEST, states={9: ""}) == ("unproven", proof.NOBODY)
     # with one of a checker beside it the worse one counts, and what only a person can tell is never proven
     assert judged(TEST, ok, F3)[0] == "failed" and judged(TEST, ok, ok)[0] == "proven" and judged(LOOK, ok) == ("unproven", "") and judged(LOOK, F3)[0] == "failed"
-    assert judged(TEST, F3, withdrawn=[1]) == judged(TEST, ok, withdrawn=[1]) == ("unproven", proof.WITHDRAWN)
+    # one that was taken back is not run any more; what a checker leaves after that counts
+    assert judged(TEST, withdrawn=[1]) == ("unproven", proof.WITHDRAWN) and judged(TEST, F3, withdrawn=[1])[0] == "failed"
+
+
+def test_two_ways_to_start_a_project():
+    def both(r, a, b):
+        return proof.together([r], [({r.id: x}, {} if x == READY else {r.id: x}) for x in (a, b)])
+    assert both(TEST, READY, READY) == ({1: READY}, {}) and both(TEST, READY, proof.BEFORE) == ({1: proof.BEFORE}, {1: proof.BEFORE}) == both(TEST, proof.BEFORE, READY)
+    assert both(KEEPS, proof.BROKEN_BEFORE, READY) == ({2: READY}, {}) == both(KEEPS, READY, proof.BROKEN_BEFORE) and both(KEEPS, *[proof.BROKEN_BEFORE] * 2)[1]
+    assert proof.together([TEST], [({1: proof.FLAKY}, {1: "x"}), ({}, {})]) == ({1: proof.FLAKY}, {1: "x"})
+
+
+def test_what_a_test_shows_when_the_project_is_started_in_another_way():
+    ok, bad, stuck = (Run("passed"),), F3, (Run("unable", app=True),) * 3
+    old, new = ["make old", 80], ["make run", 81]
+
+    def counts(r, runs, start, ways, text=b"def test_a(app): pass"):
+        return proof.counted(ProofRun({r.id: runs}), [r], {r.id: text}, start, ways).runs[r.id] == runs
+    assert counts(TEST, ok, new, {1: [old, new]}) and counts(TEST, ok, ["make run", 0], {1: [new]}) and counts(TEST, ok, None, {}, b"def test_a(call): pass")
+    assert not counts(TEST, ok, new, {1: [old]}) and not counts(TEST, ok, new, {}) and not counts(TEST, ok, ["make run", 82], {1: [new]})
+    assert counts(TEST, bad, new, {1: [old]}) and counts(KEEPS, ok, new, {2: [old]}) and counts(KEEPS, stuck, new, {2: [old]}) and not counts(KEEPS, bad, new, {2: [old]})
 
 
 def test_the_verdict():
@@ -279,7 +299,9 @@ def test_the_builder_hears_the_number_and_what_can_be_seen():
     d = decide(v(plan(), x))
     assert d.role == "work" and d.parent_digest == "p2" and "Requirement 1 is not met: it sells" in d.prompt and "d1" not in d.prompt and "Requirement 2" not in d.prompt
     second, third = (replace(x, attempt_id=uid(n), patch_digest=f"p{n}", wave=n - 1) for n in (3, 4))
-    assert decide(v(plan(), x, second)).role == "work" and isinstance(decide(v(plan(), x, second, third)), Freeze)          # heard twice
+    looked = replace(s(9, None, wave=9, lane=orchestrator.CHECK, patch=False, parent="p3", agent=None), role="check")
+    assert decide(v(plan(), x, second)).role == "check" and decide(v(plan(), x, second, looked)).role == "work"          # is the test itself wrong?
+    assert isinstance(decide(v(plan(), x, second, looked, replace(third, wave=10), replace(looked, attempt_id=uid(10), parent_digest="p4", wave=11))), Freeze)          # heard twice
 
 
 def test_the_best_that_failed_is_there_to_be_taken():

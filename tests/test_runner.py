@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -355,6 +355,32 @@ def test_a_round_goes_on_without_packages(db, make, home, tmp_path, monkeypatch)
     assert_closed(db, job, runner, "accepted", home)
     detail = store.baseline(db, job).detail
     assert detail["environment"] == {"key": "k", "ok": False, "reason": "E401", "digest": None} and store.baseline(db, job).ok
+
+
+def test_the_baseline_is_made_again_when_the_packages_come_later(db, make, home, tmp_path, monkeypatch):
+    job, runner, grader, _, _ = _project(make, tmp_path, monkeypatch, PACKAGES, {"a.txt": "x"})
+    online = []
+
+    def prepare(recipe, image, chat_id=None, *, install=True):  # noqa: ARG001
+        return environment.Env(recipe, key="k", ok=bool(online), reason="" if online else "ENOTFOUND", failed=not online)
+    monkeypatch.setattr(runner.envs, "prepare", prepare)
+    first = grader.base
+    screen = grader.grade
+
+    def grade(task, patch, mode, seed=None, baseline=None, env=None, base_env=None):
+        if mode == "screen":
+            assert baseline.failed_ids == ("known",)
+        return screen(task, patch, mode, seed, baseline, env, base_env)
+    grader.grade = grade
+    _baseline_of(db, runner, job)
+    assert not store.baseline(db, job).detail["environment"]["ok"]
+    online.append(True)
+    grader.base = replace(first, visible=2, failed_ids=("known",), failed_total=1)
+    run(db, runner, job)
+    assert_closed(db, job, runner, "accepted", home)
+    assert [m for m, _ in grader.calls] == ["baseline", "baseline", "screen", "final"]
+    now = store.baseline(db, job)
+    assert now.detail["environment"]["ok"] and now.detail["failed_ids"] == ["known"] and now.visible_tests == 2
 
 
 def test_a_project_without_packages_is_judged_as_before(db, make, home, tmp_path, monkeypatch):

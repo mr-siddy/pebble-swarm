@@ -84,8 +84,9 @@ export interface Card {
   /** None for a round of before there were any, and for a prepared task. */
   requirements: { n: number; words: string; proof: string; expect: string; state: 'proven' | 'unproven' | 'failed'; why: string }[];
   assumed: string[];
-  /** The checker's words, which nothing shows. */
+  /** The checker's words, which nothing shows; but the first `known` of them are what code saw was not done or not checked. */
   risks: string[];
+  known?: number;
   /** ok is null if it says nothing about the result. */
   checks: { name: string; ok: boolean | null; text: string }[];
   /** Screenshots, each of a requirement. */

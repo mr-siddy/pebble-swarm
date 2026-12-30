@@ -173,6 +173,19 @@ def test_payload_fields(task):
     receipts.canonical_json(p)  # JSON-safe
 
 
+def test_payload_of_a_round_says_how_much_is_proven_and_what_it_ran_with(task):
+    from dataclasses import replace
+
+    from swarm.grader import Stage
+    grade = make_grade()
+    had = replace(grade, stages=(*grade.stages, Stage("environment", True, {"key": "k", "digest": "abc", "ok": True, "reason": ""})))
+    asked = [{"n": n, "words": "x", "proof": "test", "state": s, "why": ""} for n, s in enumerate(("proven", "unproven", "proven"), 1)]
+    p = payload_for(task, grade=had, asked=asked)
+    assert p["proven"] == {"proven": 2, "of": 3} and p["environment"] == "abc" and "packages that the project names" in receipts.render_replay(p)
+    old = payload_for(task, grade=grade)
+    assert not {"proven", "environment", "requirements"} & set(old) and "note:" not in receipts.render_replay(old)          # as it always was
+
+
 def test_payload_never_contains_private_log(task):
     data = receipts.canonical_json(payload_for(task, grade=make_grade(perf=True))).decode()
     assert PRIVATE_LOG_MARKER not in data and HIDDEN_MARKER not in data

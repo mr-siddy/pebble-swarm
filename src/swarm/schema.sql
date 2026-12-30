@@ -493,6 +493,11 @@ CREATE TABLE IF NOT EXISTS environments (
 -- how the project is started, once that has worked in a container: {"command", "url"}
 ALTER TABLE chats ADD COLUMN IF NOT EXISTS starts JSONB NOT NULL DEFAULT '{}';
 
+-- Whether the person has this round's result in the folder, as their terminal app says; NULL: it did not say
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS in_folder BOOLEAN;
+-- What was known of the rounds before when this one began, so that it stays the same while it runs: {"folder", "open"}
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS known JSONB;
+
 -- What the orchestrator decided beside the requirements, from when the plan is taken: {"assumed", "interfaces", "start", "url", "owners"}
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS plan JSONB;
 -- What the person asked for in a round, one by one (swarm.requirements)

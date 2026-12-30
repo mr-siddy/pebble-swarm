@@ -56,8 +56,10 @@ test('the card has every part of what was asked, and always what is unproven and
   assert.ok(one.includes('|Proven|x is 2|Unproven|nothing|Assumed|nothing|Checks|tests: 4 pass|'), one);
   const many = shown(card('failed', [wish(1, 'show the likely moves', 'failed', { expect: 'three moves' }), wish(2, 'good looking', 'unproven', { proof: 'look', why: 'only you can tell' }), wish(3, 'old settings', 'proven', { proof: 'keeps' })],
     { assumed: ['three are enough'], risks: ['slow'], shots: [{ n: 2, digest: 'd' }], left_out: 2237 }), { chat: true });
+  const known = shown(card('unproven', [wish(1, 'x')], { risks: ['Nobody checked it.', 'slow'], known: 1 }));
+  assert.ok(known.includes('|Nobody checked it.|slow |(the checker thinks so'), known);
   for (const want of ['|Failed|1|show the likely moves| (expected: three moves)|', '|Unproven|2|good looking| (only you can tell, see the screenshot)|', '|Proven|3|old settings| (still as before)|', '|Assumed|three are enough|',
-    '|Risk|slow |(the checker says so, it is not shown)|', '2,237 files that git ignores were left out', 'The next message starts without this result.']) assert.ok(many.includes(want), `${want}\n${many}`);
+    '|Risk|slow |(the checker thinks so, no test shows it)|', '2,237 files that git ignores were left out', 'The next message starts without this result.']) assert.ok(many.includes(want), `${want}\n${many}`);
 });
 
 test('the sample card is labelled, and shows no real thing', () => {

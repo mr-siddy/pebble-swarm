@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
+from swarm import prompts
 from swarm.crew import Want
 from swarm.plans import Interface, Requirement, alone, before, is_quote, problems, questions, read, whole, without_plan
 from tests.test_orchestrator import FLINT, OPAL, block
@@ -123,3 +126,10 @@ def test_all_for_one():
     assert not plan.check and plan.checker == Want() and problems(plan, MESSAGE, TEAM) == ()
     one = alone(read(block(do="compete", task="x"), ()))
     assert one.do == "work" and [p.task for p in one.parts] == ["x"] and alone(read(block(do="answer"), ())).do == "answer"
+
+
+def test_no_example_with_one_agent_asks_for_a_checker():
+    """Models copy the examples, and a small change is not worth one."""
+    examples = [json.loads(x) for x in re.findall(r"```swarm\n(.*?)\n```", Path(prompts.__file__).read_text(), re.S)]
+    single = [e for e in examples if e["do"] == "work" and len(e["agents"]) == 1]
+    assert single and not any(e.get("check") for e in single)

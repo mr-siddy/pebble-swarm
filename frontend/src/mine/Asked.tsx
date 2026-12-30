@@ -36,7 +36,7 @@ export function Asked({ card: c, job, sample, chat }: { card: Card; job?: string
           return <Row key={state} name={name} tone={state}><ul>{those.map(words)}</ul></Row>;
         })}
         {asked && <Row name="Assumed">{c.assumed.length ? <ul>{c.assumed.map((x) => <li key={x}>{x}</li>)}</ul> : nothing}</Row>}
-        {c.risks.length > 0 && <Row name="Risk" tone="unproven"><ul>{c.risks.map((x) => <li key={x}><span>{x} <small>(the checker says so, it is not shown)</small></span></li>)}</ul></Row>}
+        {c.risks.length > 0 && <Row name="Risk" tone="unproven"><ul>{c.risks.map((x, n) => <li key={x}><span>{x}{n >= (c.known ?? 0) && <>{' '}<small>(the checker thinks so, no test shows it)</small></>}</span></li>)}</ul></Row>}
         {c.checks.length > 0 && (asked || bad) && <Row name="Checks"><ul className="checks">{c.checks.map((x) => <li key={x.name} className={x.ok === false ? 't-failed' : x.ok === null ? 'quiet' : undefined}>{x.name}: {x.text}</li>)}</ul></Row>}
       </dl>
       {job && c.shots.map((s) => <Shot key={s.n + s.digest} job={job} digest={s.digest} of={c.requirements.find((r) => r.n === s.n)?.words ?? 'the app'} />)}
