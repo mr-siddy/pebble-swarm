@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import random
 from dataclasses import replace
 from datetime import timedelta
 
@@ -383,3 +384,224 @@ def test_the_orchestrator_is_told_enough_to_choose_and_it_fits():
     crowd = tuple(replace(flint, id=uid(100 + i), name=f"N{i}", tasks=("t" * 200,) * 3, said="s" * 4_000, files=tuple(f"{'d' * 80}/{j}.py" for j in range(30))) for i in range(40))
     p = decide(v(swarm=SwarmView("x", None, BOSS, crowd))).prompt
     assert len(p) < 45_000 and all(f"- N{i} (" in p for i in range(10, 40)) and "29 more" in p
+
+
+# ---- a plan that is checked ----
+
+def parts(*agents, words="Make a shop", between=None, **more) -> str:
+    return block(**{"do": "work", "requirements": [{"id": 1, "words": words, "proof": "test", "expect": "a page"}],
+                    "interfaces": [{"name": "cart", "between": between or [], "spec": "POST /cart {id}"}],
+                    "agents": [{"task": f"do {a['part']}", "requirements": [1], **a} for a in agents], **more})
+
+
+BACK, FRONT = {"part": "back", "name": "Flint", "area": ["server/**"]}, {"part": "front", "name": "new", "area": ["web/**"]}
+BAD = route(parts(BACK, words="Make a bank"))
+
+
+def test_a_plan_that_cannot_be_carried_out_goes_back_once():
+    d = decide(v(BAD))
+    assert (d.role, d.agent, d.brief) == ("route", BOSS.id, "put the plan right")
+    assert '"Make a bank"' in d.again and "Make a shop" not in d.again and '"Make a bank"' in d.prompt and "The person writes now:\n\nMake a shop" in d.prompt
+    good = decide(v(BAD, route(parts(BACK), 2)))
+    assert (good.role, good.agent, good.task) == ("work", FLINT.id, "do back")
+    for second in (route(parts(BACK, words="Make a bank"), 2), route("Sorry", 2)):
+        d = decide(v(BAD, second))
+        assert (d.role, d.agent, d.task) == ("work", None, "Make a shop")
+    assert decide(v(BAD, route(ANSWER, 2))) == Stop("answered")
+
+
+def test_lost_turns_before_and_after_that():
+    lost = [route("", n, lost=True) for n in (5, 6, 7)]
+    assert decide(v(lost[0], BAD)).brief == "put the plan right"
+    assert decide(v(lost[0], BAD, lost[1])).brief == "put the plan right"
+    assert decide(v(lost[0], BAD, lost[1], lost[2])).role == "work"
+    # nobody asks for another plan once somebody works
+    assert decide(v(BAD, running=[RunningSession("work", 0, 1)])) == Wait()
+    assert decide(v(BAD, s(2))) == Freeze("p2")
+
+
+def test_it_does_not_go_back_without_time_or_money_for_the_work():
+    assert decide(v(BAD, deadline=NOW + timedelta(seconds=600 + 300 + 60))).role == "work"
+    assert decide(v(BAD, committed_micros=5 * USD - 150_000)).role == "work"
+
+
+# ---- questions ----
+
+ASK = block(do="ask", questions=["Which colour?", "For whom?"])
+
+
+def test_questions_end_the_round_but_not_twice_in_a_row():
+    assert decide(v(route(ASK))) == Stop("answered") == decide(v(route(ASK), baseline=None))
+    answered = SwarmView("Blue", None, BOSS, (FLINT,), rounds=(RoundView("Make a shop", "", (("Orchestrator", "Which colour?"),), questions=("Which colour?", "For whom?")),))
+    d = decide(v(swarm=answered))
+    assert "- For whom?" in d.prompt and "- For whom?" in d.again and "Do not ask again now" in d.again
+    d = decide(v(route(ASK), swarm=answered))
+    assert d.role == "route" and "do not ask again" in d.again and decide(v(route(ASK), route(ASK, 2), swarm=answered)).role == "work"
+    # the words can be from before the questions, too
+    assert decide(v(route(parts(BACK)), swarm=answered)).role == "work" and decide(v(route(parts(BACK, words="blue")), swarm=answered)).task == "do back"
+    assert decide(v(route(parts(BACK)), swarm=replace(answered, rounds=(RoundView("Make a shop"),)))).role == "route"
+
+
+def test_what_is_not_proven_can_be_asked_for_again():
+    swarm = SwarmView("Is it done?", None, BOSS, (FLINT,), unproven=(("pay by card", "no test"),))
+    assert '- "pay by card": no test' in decide(v(swarm=swarm)).prompt and decide(v(route(parts(BACK, words="Pay by card")), swarm=swarm)).task == "do back"
+
+
+# ---- whose files they are ----
+
+HERS = replace(FLINT, area=("server/**",), files=("server/api.py",), task="The cart", said="Cart done.", notes="Use cents", tasks=("The cart",))
+HIS = replace(OPAL, files=("web/a.ts", "web/b.ts"))
+
+
+def order(*agents, team=(HERS, HIS), n=0, sessions=(), **kw):
+    d = decide(v(route(parts(*agents)), *sessions, swarm=SwarmView("Make a shop", None, BOSS, team, **kw)))
+    assert isinstance(d, WorkOrder), d
+    return d
+
+
+def test_a_part_for_a_new_agent_goes_to_the_one_whose_files_they_are():
+    d = order({**BACK, "name": "new", "why": "a fresh look"})
+    assert (d.agent, d.fresh, d.area, d.requirements) == (FLINT.id, False, ("server/**",), (1,))
+    assert d.why == 'Flint has worked on these files (the orchestrator wanted a new agent: "a fresh look")'
+    assert order(FRONT).agent == OPAL.id                                        # it only changed files there
+    assert order({**FRONT, "area": ["docs/**"]}).agent is None and order({**FRONT, "area": ["**"]}).agent is None      # half is not most
+    assert order({"part": "x", "name": "new"}).agent is None                    # nobody knows which files
+    assert order({**BACK, "name": "new"}, team=(replace(HERS, goes_on=False), HIS)).agent is None
+
+
+def test_who_is_named_has_the_part_it_is_named_for():
+    d = order({**FRONT, "name": "Flint"})
+    assert (d.agent, d.why) == (FLINT.id, "")
+    first = s(2, agent=OPAL.id)
+    d = order({**BACK, "name": "Opal"}, {**FRONT, "after": []}, sessions=[first])
+    assert (d.lane, d.agent) == (1, None)                                       # its files, but Opal has another part
+    d = order({**BACK, "name": "new"}, {**BACK, "part": "more", "name": "new", "area": ["server2/**"]}, sessions=[first])
+    assert d.agent is None
+
+
+def test_a_full_memory_keeps_its_name_and_starts_anew():
+    for name in ("new", "Flint"):
+        d = order({**BACK, "name": name}, team=(replace(HERS, full=85), HIS))
+        assert (d.agent, d.fresh) == (FLINT.id, True) and "85% full" in d.why
+        for left in ("You are Flint", "Its last task: The cart", "It said at the end: Cart done.", "server/api.py", "Use cents"):
+            assert left in d.prompt
+    both = (replace(HERS, full=85), replace(HIS, area=("server/**",)))
+    assert order({**BACK, "name": "new"}, team=both).agent == OPAL.id           # who has room comes first
+    d = decide(v(swarm=SwarmView("Use tabs", replace(HERS, full=80), BOSS, (HERS,))))
+    assert (d.agent, d.fresh) == (FLINT.id, True)
+
+
+def test_who_does_what_stays_as_it_was_decided():
+    kept = ((FLINT.id, "so it was", True), (None, "", False))
+    d = order({**BACK, "name": "new"}, FRONT, team=(OPAL, HERS), owners=kept)
+    assert (d.agent, d.fresh, d.why) == (FLINT.id, True, "so it was")
+    d = order({**BACK, "name": "new"}, FRONT, team=(HIS, HERS), owners=kept, sessions=[s(2, agent=FLINT.id)])
+    assert (d.lane, d.agent) == (1, None)
+
+
+# ---- the second repair ----
+
+def test_the_second_repair_starts_anew_and_hears_what_was_tried():
+    one = s(2, RCOR, agent=FLINT.id, said="Tried a loop.")
+    d = decide(v(ONE, one))
+    assert not d.fresh and "What was tried" not in d.prompt
+    d = decide(v(ONE, one, s(3, RCOR, wave=2, agent=FLINT.id, said="Tried a map.")))
+    assert d.fresh and d.agent == FLINT.id and "What was tried before" in d.prompt and "Tried a loop." in d.prompt and "Tried a map." in d.prompt
+    assert not decide(v(ONE, one, s(3, None, patch=False, lost=True, wave=2, agent=FLINT.id))).fresh
+
+
+# ---- after ----
+
+LATER = {**FRONT, "after": ["back"]}
+CHAIN = route(parts(BACK, LATER))
+TWO = SwarmView("Make a shop", None, BOSS, (FLINT, OPAL), first_new=2)
+
+
+def test_a_part_waits_for_what_it_needs_and_starts_from_it():
+    d = decide(v(CHAIN, swarm=TWO))
+    assert (d.lane, d.agent) == (0, FLINT.id) and "These start when you are done, from your work." in d.prompt and "Jasper (front): do front" in d.prompt
+    assert "Your files: server/**" in d.prompt and "POST /cart {id} (you and Jasper)" in d.prompt and "It is met when: a page" in d.prompt and "tested against what was asked" in d.prompt
+    assert decide(v(CHAIN, running=[RunningSession("work", 0, 1)])) == Wait()
+    d = decide(v(CHAIN, s(2, said="Back done.")))
+    assert (d.lane, d.wave, d.parent_digest, d.join, d.after) == (1, 1, "p2", (), (0,))
+    assert "They are done" in d.prompt and "Back done." in d.prompt and "{conflicts}" not in d.prompt
+    # the last one has it all, but the whole is still put together and looked at once more, with each change once
+    d = decide(v(CHAIN, s(2), s(3, lane=1, parent="p2")))
+    assert (d.lane, d.wave, d.join, d.starts) == (JOIN, 2, ("p2", "p3"), (None, "p2"))
+    # without money for that, the last one is the result, because all is in it
+    assert decide(v(CHAIN, s(2), s(3, lane=1, parent="p2"), committed_micros=5 * USD)) == Freeze("p3")
+
+
+def test_what_is_needed_is_repaired_first():
+    d = decide(v(CHAIN, s(2, RCOR, agent=FLINT.id)))
+    assert (d.lane, d.wave, d.parent_digest, d.agent, d.fresh) == (0, 1, "p2", FLINT.id, False) and d.brief.startswith("repair it")
+    d = decide(v(CHAIN, s(2, RCOR, agent=FLINT.id), s(3, RCOR, agent=FLINT.id, parent="p2")))
+    assert (d.lane, d.parent_digest, d.fresh) == (0, "p3", True)
+    d = decide(v(CHAIN, s(2, RCOR), s(3, PASS, parent="p2")))
+    assert (d.lane, d.parent_digest) == (1, "p3") and "They are done" in d.prompt
+    # it stays wrong: the other starts all the same, and knows
+    d = decide(v(CHAIN, s(2, RCOR), s(3, RCOR, parent="p2"), s(4, RCOR, parent="p3")))
+    assert (d.lane, d.parent_digest) == (1, "p4") and "This is not right yet" in d.prompt
+    lost = [s(n, None, patch=False, lost=True) for n in (2, 3)]
+    d = decide(v(CHAIN, *lost))
+    assert (d.lane, d.parent_digest) == (1, None) and "It ended without a result." in d.prompt
+    # a part that nobody waits for is repaired with the whole, as ever
+    assert decide(v(CHAIN, s(2), s(3, RCOR, lane=1, parent="p2"))).lane == JOIN
+
+
+def test_a_part_that_needs_two_starts_from_both():
+    three = route(parts(BACK, FRONT, {"part": "all", "name": "new", "area": ["docs/**"], "after": ["back", "front"]}))
+    assert decide(v(three, s(2), running=[RunningSession("work", 1, 1)])) == Wait()
+    d = decide(v(three, s(2), s(3, lane=1)))
+    assert (d.lane, d.parent_digest, d.join, d.starts) == (2, None, ("p2", "p3"), (None, None)) and "{conflicts}" in d.prompt and "{conflicts}" in d.again
+    d = decide(v(three, s(2), s(3, lane=1), s(4, lane=2, parent="joined")))
+    assert (d.join, d.starts) == (("p2", "p3", "p4"), (None, None, "joined"))
+
+
+def test_a_part_waits_for_what_waits_for_a_login():
+    assert decide(v(CHAIN, waiting=frozenset({(1, 0)}))) == Wait()
+
+
+# ---- small models ----
+
+def test_only_a_model_server_gets_one_part():
+    small = kinds([build(kind="endpoint", agent="codex", name="box", base_url="http://127.0.0.1:11434", model="m")])
+    swarm = SwarmView("Make a shop", None, BOSS, (), kinds=small)
+    assert "give all the work to one agent" in decide(v(swarm=swarm)).prompt
+    d = decide(v(route(parts(BACK, LATER, check=True)), swarm=swarm))
+    assert (d.lane, d.after, d.area) == (0, (), ("server/**", "web/**")) and d.task == "do back\n\ndo front"
+    assert decide(v(route(parts(BACK, LATER, check=True)), s(2), swarm=swarm)) == Freeze("p2")
+    assert decide(v(route(block(do="compete", task="x")), swarm=swarm)).wave == 1
+
+
+def test_every_round_comes_to_an_end():
+    """Plans of up to five parts that wait for each other, with turns that end in any way and in any order."""
+    from swarm import plans
+    for seed in range(400):
+        x = random.Random(seed)
+        some = [{"part": f"p{n}", "name": x.choice(["new", "Flint", "Opal"]), "area": [f"d{n}/**"], "after": [f"p{m}" for m in range(n) if x.random() < 0.4]}
+                for n in range(x.randint(1, 5))]
+        x.shuffle(some)
+        plan = plans.read(parts(*some), (FLINT, OPAL))
+        assert plans.problems(plan, "Make a shop", (FLINT, OPAL)) == ()
+        done, running, n = [route(parts(*some))], [], 1
+        for _ in range(200):
+            d = decide(v(*done, running=[RunningSession(o.role, o.lane, o.wave, agent=o.agent) for _, o in running], swarm=TWO))
+            if isinstance(d, WorkOrder):
+                n += 1
+                if d.wave == 1 and not d.brief.startswith("repair"):
+                    need = plans.before(plan.parts)[d.lane]
+                    assert not any(o.wave == 1 and o.lane in need for _, o in running) and need <= {t.lane for t in done if t.role == "work"}
+                    assert len(d.join) == len(d.starts) and (d.join or d.parent_digest or not any(t.patch_digest for t in done if t.role == "work" and t.lane in need))
+                for i, start in enumerate(d.starts):              # what one began with is there before it
+                    assert start is None or start in d.join[:i] or start.startswith("joined")
+                running.append((n, d))
+            elif isinstance(d, Wait):
+                assert running, (seed, some)
+                k, o = running.pop(x.randrange(len(running)))
+                how = x.choice(["pass", "pass", "wrong", "wrong", "lost", "empty"])
+                done.append(s(k, None if how in ("lost", "empty") else PASS if how == "pass" else RCOR, lane=o.lane, wave=o.wave, agent=o.agent or uid(100 + k),
+                              patch=how in ("pass", "wrong"), lost=how == "lost", parent=o.parent_digest or (f"joined{k}" if o.join else None)))
+            else:
+                break
+        assert isinstance(d, (Freeze, Stop)) and not running, (seed, d)

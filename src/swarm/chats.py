@@ -381,13 +381,20 @@ def same_files(repo: Path, a: str, b: str) -> bool:
     return _rev(repo, f"{a}^{{tree}}") == _rev(repo, f"{b}^{{tree}}")
 
 
-def merged_patch(repo: Path, base: str, patches: list[bytes]) -> tuple[bytes, list[str]]:
+def merged_patch(repo: Path, base: str, patches: list[bytes], starts: Sequence[bytes | None] = ()) -> tuple[bytes, list[str]]:
     """Several results of the same base as one patch, and the files in which they do not fit together: those have both
-    versions in them, with git's marks."""
-    ours, conflicts = commit_patch(repo, base, patches[0]), []
-    for p in patches[1:]:
-        theirs = commit_patch(repo, base, p)
-        tree, found = merge(repo, base, ours, theirs)
+    versions in them, with git's marks.
+
+    `starts`: for each result the patch its work began with, if it did not begin with `base`. A patch is always the whole
+    difference to `base`, so it has that in it, too; only what was changed since is taken from it, and nothing comes in twice.
+    So what one began with has to come before it."""
+    ours, conflicts = base, []
+    for p, start in zip(patches, starts or [None] * len(patches), strict=True):
+        theirs, began = commit_patch(repo, base, p), commit_patch(repo, base, start) if start else base
+        if same_files(repo, ours, began):
+            ours = theirs
+            continue
+        tree, found = merge(repo, began, ours, theirs)
         conflicts += found
         ours = _commit(repo, tree, [ours, theirs], "Put together")
     patch = gate._git(repo, "diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", base, ours).stdout

@@ -23,6 +23,8 @@ pytestmark = pytest.mark.docker
 ROUTE, FIRST, NEXT, DIRECT, TOLD = ("The person writes now:\n\n", "Your task, from the swarm's orchestrator:\n\n", "Your next task, from the orchestrator:\n\n",
                                     "The person writes to you:\n\n", "The person writes to you while you work:\n\n")
 
+ROUTE_JSON = json.dumps(ROUTE)[1:-1]
+
 
 def plan(says: str, **block) -> list[dict]:
     return [{"text": f"{says}\n\n```swarm\n{json.dumps(block)}\n```", "input_tokens": 300, "output_tokens": 30}]
@@ -216,6 +218,38 @@ def test_several_agents_do_parts_that_are_put_together(swarmd, fake_stack, tmp_p
     d = s.end(s.say("What is here?")["job_id"], "no_candidate")
     assert "Make a site" not in fake_stack.requests()[-1]["body"]
     assert s.http.post(f"/chats/{s.id}/folder").json() == {"looked": True}
+
+
+def test_questions_then_parts_that_build_on_each_other(swarmd, fake_stack, tmp_path):  # noqa: F811
+    folder = tmp_path / "shop"
+    folder.mkdir()
+    (folder / "README.md").write_text("# Shop\n")
+    s = Swarm(swarmd, fake_stack, folder, ("claude", "main"))
+    s.routes("Make a shop", "I need to know one thing.", do="ask", questions=["Which money?", "For whom?"])
+    d = s.end(s.say("Make a shop")["job_id"], "no_candidate")
+    assert d["reason"] == "answered" and [(a["name"], a["summary"]) for a in team(d)] == [("Orchestrator", "I need to know one thing.\n\n1. Which money?\n2. For whom?")]
+
+    # the answer: what was asked for before counts too. The first plan has a mistake, so it goes back into the same conversation
+    good = {"do": "work", "requirements": [{"id": 1, "words": "make a shop", "proof": "test", "expect": "cart.py has a cart"}, {"id": 2, "words": "in euros", "proof": "look"}],
+            "assumed": ["one cart for each visitor"], "interfaces": [{"name": "cart", "between": ["cart", "page"], "spec": "cart.py: total(items)"}],
+            "agents": [{"part": "page", "name": "new", "area": ["page.py"], "requirements": [2], "after": ["cart"], "task": "Write the page"},
+                       {"part": "cart", "name": "new", "area": ["cart.py"], "requirements": [1], "task": "Write the cart"}]}
+    s.routes("In euros", "Two do it.", **{**good, "interfaces": []})
+    s.cases.insert(0, {"when": "Your plan cannot be carried out like this", "turns": plan("One does the cart, then one the page.", **good)})
+    s.does(FIRST + "Write the cart", "echo 'def total(items): return 0' > cart.py", says="The cart is there.")
+    s.does(FIRST + "Write the page", "sed 's/total/show/' cart.py > page.py; echo '# euros' >> cart.py", says="The page is there.")
+    s.does("make one whole of it", "cat cart.py page.py > seen.txt", says="A shop in euros.")
+    d = s.end(s.say("In euros, for me")["job_id"])
+    assert [a["name"] for a in team(d)] == ["Orchestrator", "Orchestrator", "Opal", "Flint", "Jasper"]          # who is needed first starts first
+    assert (s.file(d, "cart.py"), s.file(d, "page.py")) == ("def total(items): return 0\n# euros\n", "def show(items): return 0\n")
+    assert s.file(d, "seen.txt") == s.file(d, "cart.py") + s.file(d, "page.py")
+    asked = [q["body"] for q in fake_stack.requests()]
+    [routed, *_] = [b for b in asked if ROUTE_JSON + "In euros" in b]
+    assert "- Which money?" in routed and "I need to know one thing." in routed
+    [back, *_] = [b for b in asked if "Your plan cannot be carried out like this" in b]
+    assert "no interface says what they agree on" in back and "- Which money?" in back
+    [page, *_] = [b for b in asked if "Your part builds on these" in b]
+    assert "cart.py: total(items) (you and Opal)" in page and "The cart is there." in page and "one cart for each visitor" in page and "{conflicts}" not in page
 
 
 def test_the_terminal_app_has_one_swarm_for_its_folder(swarmd, fake_stack, tmp_path, monkeypatch):  # noqa: F811

@@ -104,6 +104,24 @@ def test_merging_all_kinds_of_changes(repo, project):
     assert chats.merged_patch(repo, base, [one])[1] == []
 
 
+def test_putting_together_what_was_made_one_after_the_other(repo, project):
+    base = chats._rev(repo, "refs/heads/main")
+
+    def patch(changes):
+        git(repo, "checkout", "-q", "-f", "--detach", base)
+        return diff_for(repo, changes)
+    one = patch({"app.py": "ONE\ntwo\nthree\nfour\nfive\n", "gone.py": "g\n"})
+    # it started from `one`, changed the same line again, and took a file away: its patch holds both
+    two = patch({"app.py": "1\ntwo\nthree\nfour\nfive\n", "two.py": "2\n"})
+    three = patch({"app.py": "one\ntwo\nthree\nfour\nFIVE\n"})
+    assert chats.merged_patch(repo, base, [one, two])[1] == ["app.py"]                      # as if they had not known each other
+    for patches, starts in (([one, two, three], [None, one, None]), ([three, one, two], [None, None, one]), ([one, three, two], [None, None, one])):
+        got, conflicts = chats.merged_patch(repo, base, patches, starts)
+        c = chats.commit_patch(repo, base, got)
+        assert conflicts == [] and text(repo, "app.py", c) == "1\ntwo\nthree\nfour\nFIVE\n" and files(repo, c) == {"app.py", "old.py", "two.py"}
+    assert chats.merged_patch(repo, base, [one, two], [None, one])[0] == two
+
+
 # ---- messages ----
 
 def say(client, cid, words, **kw):  # noqa: F811
