@@ -29,6 +29,19 @@ else it has, each compared with the base tree (stages `checks` and `app`):
   - the project is started: if it answered on the base tree and does not now, the patch is rejected.
 A patch that changes package files is judged with packages of its own. If those cannot be installed because the files are
 wrong, it is rejected; if only this computer cannot do it, nothing that fails counts against it: `inconclusive`.
+
+Hidden tests of what was asked (`prove`, swarm.proof) run after all of this, each time in a container of their own without a
+network. The project runs as uid 1000, the tests as uid 1001, from a root-owned folder with a random name that only root and
+uid 1001 can open. The process that decides loads nothing of the project: it starts isolated (-I) outside of the project, with
+pytest and its plugins from the read-only image, no conftest, no settings and no variable of the project's environment. It asks
+a helper that runs as uid 1000 to call the project's code, and gets back data; it reads the app over HTTP. Its report lies in a
+folder that only uid 1001 can open. So a patch cannot read a test, stop it or write its report. What it can do:
+  - see what a test asks of it (a request, a command, a function and its arguments) and answer to please it, without doing the
+    work. A test only shows that what it tried came out right;
+  - keep a test from running, by using up the memory or the time. Then it is failed or unproven, never proven;
+  - attack Chromium with a page. The browser runs as uid 1001 and without a sandbox of its own, so a hole in it is a way to
+    the tests and to the report, though not out of the container.
+Why a test failed is for who wrote it (`Run.said`). Nothing else gets it.
 """
 from __future__ import annotations
 
@@ -48,15 +61,18 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 from urllib.parse import urlsplit
 
-from swarm import environment, junit
+from docker.errors import ImageNotFound
+
+from swarm import environment, junit, proof
 from swarm.environment import Check, Env, Start
 from swarm.gate import build_candidate, tree_archive
-from swarm.sandbox import BASELINE_UID, RUNNER_UID, DockerSandbox, ExecResult, SandboxSpec, dir_files, tar_bytes
+from swarm.plans import Requirement
+from swarm.sandbox import BASELINE_UID, RUNNER_UID, DockerSandbox, ExecResult, SandboxError, SandboxSpec, dir_files, tar_bytes
 from swarm.stats import decide
 from swarm.tasks import HIDDEN_PLACEHOLDER, Task
 
 GRADER_VERSION = "2"
-OPEN_VERSION = "3"         # of how open tasks are judged
+OPEN_VERSION = "4"         # of how open tasks are judged
 COMMAND_TIMEOUT_S = 600
 BASE, CAND = "/work/base", "/work/cand"
 AGENTS_REPO = "/work/repo"             # session.REPO: commands of agents can have it in them
@@ -65,8 +81,11 @@ APP_S = 60                 # how long a project may take until it answers
 APP_RESULT = "/work/.app/result.json"
 MODES = ("screen", "final")
 MAX_COMPILED = 500
+HANDS = "/work/.hands"     # who acts for the hidden tests in the project, as its user
+PROVE_S, TEST_S = 600, 90  # for all hidden tests of a result; for those of one requirement
+MAX_SHOT = 4 * 1024 * 1024
 VERDICTS = ("pass", "inconclusive", "rejected:apply", "rejected:gate", "rejected:build",
-            "rejected:correctness", "rejected:perf", "baseline_failed")
+            "rejected:correctness", "rejected:perf", "rejected:proof", "baseline_failed")
 
 
 @dataclass(frozen=True)
@@ -524,6 +543,89 @@ class Grader:
             **_exec_detail(runs[-1])}
         g.stages.append(Stage("hidden", reason is None, {"passed": reason is None}))
         return None if reason is None else "rejected:correctness"
+
+    # --- hidden tests of what was asked ---------------------------------------------------------
+
+    def prove(self, task: Task, patch: bytes, tests: bytes, wanted: Sequence[Requirement], env: Env | None = None, *, runs: int = 1,
+              shot: bool = False) -> proof.ProofRun:
+        """Run the hidden tests (an archive of proof.pack) of the requirements in `wanted` on the project with `patch`: each `runs` times,
+        and one that does not pass three times, unless it then does. `env.recipe.start` is how the project is started. `shot`: also take
+        a picture of its start page. Pages need environment.ensure_web_images: without them there is no browser."""
+        gate = build_candidate(repo_path(task), task.base_commit, patch, task.allowed_paths, task.protected)
+        if not gate.ok:
+            raise ValueError(f"the patch does not apply: {gate.reason}")
+        env = env and env.there(self.sandbox)
+        there = proof.unpack(tests) if tests else {}
+        files = {r.id: there[r.id] for r in wanted if r.id in there}
+        found: dict[int, list[proof.Run]] = {n: [] for n in files}
+        started, picture, until = None, None, time.monotonic() + PROVE_S
+        for nth in range(proof.RUNS):
+            now = {n: t for n, t in files.items() if nth < runs or found[n][-1].kind != "passed"}
+            if not now and not (shot and nth == 0):
+                break
+            app, one, taken = self._prove_once(task, gate.archive, now, env, shot and nth == 0, until)
+            for n, run in one.items():
+                found[n].append(run)
+            started, picture = started or app, picture or taken
+        return proof.ProofRun({n: tuple(x) for n, x in found.items()}, started, picture)
+
+    def _prove_once(self, task: Task, archive: bytes, files: dict[int, bytes], env: Env | None, shot: bool,
+                    until: float) -> tuple[bool | None, dict[int, proof.Run], bytes | None]:
+        late = proof.Run("slow", said="All tests together took too long.")
+        if time.monotonic() >= until:
+            return None, dict.fromkeys(files, late), None
+        box = replace(task, image=self._web_image(task)) if shot or proof.uses_page(files) else task
+        with self._box(box, "proof", env) as h:
+            at, harness, me = f"/work/p{secrets.token_hex(8)}", proof.SCRIPT.encode(), str(BASELINE_UID)
+            # before anything of the project is there to look
+            self.sandbox.put_files(h, at, {"harness.py": harness, **{proof.name(n): t for n, t in files.items()}}, uid=0)
+            self.sandbox.root(h, ["sh", "-c", 'chgrp -R "$2" "$1" && chmod 750 "$1" && mkdir -m 700 "$1/out" && chown "$2:$2" "$1/out"', "sh", at, me])
+            self.sandbox.put_files(h, HANDS, {"hands.py": harness}, uid=0)
+            self.sandbox.root(h, ["sh", "-c", 'mkdir "$1/at" && chown "$2:$2" "$1/at"', "sh", HANDS, str(RUNNER_UID)])
+            self._put(h, archive, CAND, RUNNER_UID, env)
+            started, url = None, None
+            if env and env.recipe.start and (shot or proof.uses_app(files)):
+                for check in env.recipe.checks:
+                    if check.kind == "build":
+                        self._check(h, check, env)              # some serve what the build made
+                app = self.start_app(h, env.recipe.start, env, keep=True)
+                started, url = app["started"], app["url"] if app["started"] else None
+            if files:       # after the start, which ends everything of this user if it fails
+                self.sandbox.spawn(h, f"exec python3 -I {HANDS}/hands.py hands {HANDS}/at/socket {CAND}", self.timeout + PROVE_S,
+                                   f"{HANDS}/result.json", CAND, uid=RUNNER_UID, env=env.variables(CAND) if env else None)
+            out = {}
+            for n in files:
+                left = until - time.monotonic()
+                out[n] = self._judge(h, at, n, url, min(TEST_S, int(left) + 1)) if left > 0 else late
+            return started, out, self._shot(h, at, url) if shot and url else None
+
+    def _judge(self, handle: str, at: str, n: int, url: str | None, timeout_s: int) -> proof.Run:
+        config, report = f"{at}/{n}.json", f"{at}/out/{n}.json"
+        self.sandbox.root(handle, ["sh", "-c", 'umask 027 && cat > "$1" && chgrp "$2" "$1"', "sh", config, str(BASELINE_UID)], stdin=json.dumps({
+            "tests": f"{at}/{proof.name(n)}", "report": report, "app": url, "hands": f"{HANDS}/at/socket", "browser": list(environment.CHROMIUM_ARGS)}).encode())
+        r = self.sandbox.exec(handle, f"exec python3 -I {at}/harness.py judge {config}", timeout_s, "/", uid=BASELINE_UID)
+        return proof.read_report(self._left(handle, report, 1 << 20), slow=r.timed_out)
+
+    def _shot(self, handle: str, at: str, url: str) -> bytes | None:
+        path = f"{at}/out/shot.png"
+        self.sandbox.exec(handle, f"exec python3 -I {at}/harness.py shot {shlex.quote(url)} {path}", TEST_S, "/", uid=BASELINE_UID)
+        picture = self._left(handle, path, MAX_SHOT + 1)
+        return picture if picture and proof.is_picture(picture, MAX_SHOT) else None
+
+    def _left(self, handle: str, path: str, most: int) -> bytes | None:
+        """A plain file that uid 1001 made, or None."""
+        try:
+            return self.sandbox.root(handle, ["sh", "-c", 'test -f "$1" && ! test -L "$1" && head -c "$2" "$1"', "sh", path, str(most)])
+        except SandboxError:
+            return None
+
+    def _web_image(self, task: Task) -> str:
+        web, _ = environment.images(True, task.image, "")
+        try:
+            self.sandbox.image_id(web)
+        except ImageNotFound:
+            return task.image
+        return web
 
     # --- an agent's own command -----------------------------------------------------------------
 

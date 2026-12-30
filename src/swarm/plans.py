@@ -280,6 +280,11 @@ def _letters(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum() or unicodedata.category(c)[0] == "M")
 
 
+def key(words: str) -> str:
+    """The same for the same words, however they are written."""
+    return _letters(words) or "".join(words.split())
+
+
 def _short(text: str) -> str:
     return text if len(text) <= 120 else text[:119].rstrip() + "…"
 

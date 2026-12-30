@@ -32,7 +32,13 @@ each change once (chats.merged_patch).
 
 Who checks a result or puts parts together is one that is there, too, if one fits (`_helper`), else a new one.
 
-A result that fails its tests goes back to its maker, at most REPAIRS times, the second time with a new conversation.
+A result that fails its tests goes back to its maker, at most REPAIRS times, the second time with a new conversation. If none
+passes, the best that failed is frozen all the same: the round fails, but the person sees what there is and can take it.
+
+Together with the builders starts one that builds nothing, role `proof`: it writes hidden tests of what the person asked for
+(`_proof`; swarm.proof says what counts). It is no agent of the project, and everything else here is decided as if it were not
+there. Only a `whole` result is held against them, and until they are there it counts as one that is still being made
+(`held`). `proofs` says when nothing more will come: its turn was lost twice, or there is no money, time or login for it.
 
 Work sessions carry wave 1 and their part as lane, also when they repair a part that others wait for; later ones a higher wave,
 and as lane what they are for.
@@ -47,25 +53,25 @@ from __future__ import annotations
 from dataclasses import replace
 from uuid import UUID
 
-from swarm import areas, plans
+from swarm import areas, plans, proof
 from swarm.attached import without
 from swarm.crew import Want
 from swarm.names import agent_name
 from swarm.plans import Part, Plan, questions, read, without_plan  # noqa: F401 - used through this module
-from swarm.prompts import (_brief, _others, back_prompt, check_prompt, compete_prompt, join_prompt, repair_prompt, reply_prompt,  # noqa: F401
+from swarm.prompts import (_brief, _others, back_prompt, check_prompt, compete_prompt, join_prompt, proof_prompt, repair_prompt, reply_prompt,  # noqa: F401
                            route_prompt, task_prompt, with_conflicts, with_log)
-from swarm.strategy import CANDIDATE_VERDICTS, best_candidate, deadline_guard, failure
-from swarm.views import AgentView, Decision, Freeze, JobView, SessionRecord, Stop, Wait, WorkOrder
+from swarm.strategy import CANDIDATE_VERDICTS, best_candidate, best_failed, deadline_guard, failure
+from swarm.views import AgentView, Decision, Freeze, JobView, ProofView, RunningSession, SessionRecord, Stop, Wait, WorkOrder
 
 ORCHESTRATED = "orchestrated"
 REFUSED = "model_refused"         # ended_by where the login may not use the model that the person chose, or its own
 TRIES = 2                        # at a turn; only a lost one is repeated
 REPAIRS = 2
 REPAIR, CHECK, JOIN = 0, 1, 2    # lanes of the waves after the first
-ROUTE_TIMEOUT_S, REPLY_TIMEOUT_S = 900, 300
+ROUTE_TIMEOUT_S, REPLY_TIMEOUT_S, PROOF_TIMEOUT_S = 900, 300, 600
 # Of the budget above the grading reserve. Held while a turn runs, and what it did not use comes back. The orchestrator runs alone,
 # so holding more for it takes nothing from others; with 10 percent of $3, Codex could not send its first long request
-ROUTE_PERCENT, WORK_PERCENT, LATER_PERCENT, REPLY_PERCENT = 15, 45, 25, 15
+ROUTE_PERCENT, WORK_PERCENT, LATER_PERCENT, REPLY_PERCENT, PROOF_PERCENT = 15, 45, 25, 15, 10
 NEARLY_FULL = 80                 # percent of an agent's memory: from here on it starts anew, and gets no work that anybody can do
 MOST = 0.5                       # of a part's files: who has more owns them
 
@@ -122,10 +128,18 @@ def _wrong(view: JobView, plan: Plan) -> tuple[str, ...]:
 
 def without_replies(view: JobView) -> JobView:
     """The round's own work."""
-    running = tuple(r for r in view.running if r.role != "reply")
-    return replace(view, sessions=tuple(s for s in view.sessions if s.role != "reply"), running=running,
-                   running_attempts=view.running_attempts - len(view.running) + len(running),
-                   answering=view.answering | {r.agent for r in view.running if r.role == "reply" and r.agent})
+    return replace(_without(view, "reply"), answering=view.answering | {r.agent for r in view.running if r.role == "reply" and r.agent})
+
+
+def _without(view: JobView, role: str) -> JobView:
+    running = tuple(r for r in view.running if r.role != role)
+    return replace(view, sessions=tuple(s for s in view.sessions if s.role != role), running=running,
+                   running_attempts=view.running_attempts - len(view.running) + len(running))
+
+
+def building(view: JobView) -> JobView:
+    """Without those who only answer or write tests."""
+    return _without(without_replies(view), "proof")
 
 
 def decide(view: JobView, compete, *, grade_margin_s: int, min_hold_micros: int) -> Decision:
@@ -168,14 +182,108 @@ def _decide(view: JobView, compete, *, grade_margin_s: int, min_hold_micros: int
     if view.baseline is None or not view.baseline.ok:
         return Wait()
     plan = _team(view, plan)
+    if order := _proof(view, plan, margin, least):
+        return order
+    view = _without(view, "proof")
     if plan.do == "compete":
         routes = sum(s.role == "route" for s in view.sessions)
         wide = len(plan.parts)
         order = compete(replace(view, sessions=tuple(s for s in view.sessions if s.role != "route"), width=wide,
                                 max_sessions=min(max(2, view.max_sessions - routes), 4 * wide), prompt=compete_prompt(view, plan)))
+        if isinstance(order, Stop) and order.reason == "no_candidate":
+            return _best(view, [s for s in view.sessions if s.role == "work"])
         return replace(order, want=plan.parts[order.lane].want) if isinstance(order, WorkOrder) and order.wave == 0 else order
     order = _work(view, plan, margin, least)
     return with_log(view, plan.parts, replace(order, names=_others(view, plan.parts))) if isinstance(order, WorkOrder) else order
+
+
+# ---------------------------------------------------------------- hidden tests (swarm.proof)
+
+def whole(view: JobView, s: SessionRecord) -> bool:
+    """Whether this is a result for all that was asked, and not for one part of it. `view` with all its sessions."""
+    if s.role not in ("work", "merge") or not s.patch_digest:
+        return False
+    plan = plan_of(view)
+    return s.wave > 1 or plan is not None and (plan.do == "compete" or len(plan.parts) == 1)
+
+
+def _proof(view: JobView, plan: Plan, margin: int, least: int) -> WorkOrder | None:
+    """The next turn of the one who writes the tests, once somebody builds: it is better somebody of another kind."""
+    asked = proof.testable(plan.requirements)
+    builders = [x.source for x in (*view.running, *view.sessions) if x.role == "work"]
+    if not asked or not builders and not view.waiting or view.writer or any(r.role == "proof" for r in view.running):
+        return None
+    lost, done = _written(view)
+    if lost >= TRIES or len(done) >= 2 or _untried(view, done):
+        return None
+    wrong = dict(view.proof.wrong) if done and view.proof else {}
+    if done and not wrong:
+        return None
+    hold, takes = _share(view, PROOF_PERCENT, 1, least), min(PROOF_TIMEOUT_S, view.session_timeout_s)
+    if not hold or _full(replace(view, session_timeout_s=takes), margin):
+        return None
+    return WorkOrder(parent_digest=None, prompt=proof_prompt(view, plan, asked, wrong or None), handoff="", hold_micros=hold, role="proof", wave=1,
+                     session_timeout_s=takes, other_than=next(filter(None, builders), None), requirements=tuple(r.id for r in asked),
+                     brief="put the hidden tests right" if wrong else "write hidden tests of what was asked")
+
+
+def writer(view: JobView, margin: int, least: int) -> WorkOrder | None:
+    """Who would write the tests now, if there is a login for it."""
+    plan = plan_of(view)
+    if plan is None or plan.do not in ("work", "compete") or view.cancel_requested or view.baseline is None or not view.baseline.ok:
+        return None
+    return _proof(view, plan, margin, least)
+
+
+def _written(view: JobView) -> tuple[int, list[SessionRecord]]:
+    """(turns that came to nothing, those that ended). One that says there is nothing to test has ended, too."""
+    turns = [s for s in view.sessions if s.role == "proof"]
+    done = [s for s in turns if not s.lost and (s.proof_digest or s.cli_ok)]
+    return len(turns) - len(done), done
+
+
+def _untried(view: JobView, done: list[SessionRecord]) -> bool:
+    newest = next((s.proof_digest for s in reversed(done) if s.proof_digest), None)
+    return newest is not None and (view.proof is None or view.proof.digest != newest)
+
+
+def proofs(view: JobView, margin: int, least: int) -> ProofView | None:
+    """What can be proven in this round. None: that is not known yet, because somebody writes or tries the tests or will."""
+    plan = plan_of(view)
+    asked = proof.testable(plan.requirements) if plan is not None and plan.do in ("work", "compete") else ()
+    if not asked:
+        return ProofView(None)
+    late = out_of_time(view, margin)
+    lost, done = _written(view)
+    if not late and view.writer != "blocked" and (any(r.role == "proof" for r in view.running) or _untried(view, done)
+                                                  or view.writer or _proof(view, plan, margin, least)):
+        return None
+    if view.proof is not None:
+        return view.proof
+    why = (proof.LEFT_OUT if done and not _untried(view, done) else proof.NOBODY if lost >= TRIES else proof.NO_AGENT if view.writer == "blocked"
+           else proof.NO_TIME if late or _full(replace(view, session_timeout_s=min(PROOF_TIMEOUT_S, view.session_timeout_s)), margin) else proof.NO_MONEY)
+    return ProofView(None, {r.id: why for r in asked})
+
+
+def out_of_time(view: JobView, margin: int) -> bool:
+    """Nothing may wait for the tests any more: there is just enough time left for the final check, which runs them, too."""
+    return deadline_guard(replace(view, session_timeout_s=0), margin)
+
+
+def held(view: JobView, digests) -> JobView:
+    """These results wait for the tests. Until then they count as still being made, so that nothing is built on them."""
+    wait = [s for s in view.sessions if s.patch_digest in digests]
+    return replace(view, sessions=tuple(s for s in view.sessions if s not in wait), running_attempts=view.running_attempts + len(wait), running=(
+        *view.running, *(RunningSession(s.role, s.lane, s.wave, s.parent_digest, view.now, None, s.attempt_id, s.source) for s in wait)))
+
+
+def agreed_on(view: JobView) -> str:
+    """All that names something: the tests may use that, and nothing that somebody only guesses."""
+    plan = plan_of(view)
+    said = [r.text for r in view.swarm.rounds[-1:] if r.questions] + [view.swarm.message]
+    if plan is not None:
+        said += [x for r in plan.requirements for x in (r.words, r.expect)] + [x for i in plan.interfaces for x in (i.name, i.spec)] + [plan.start]
+    return "\n".join(said)
 
 
 def _share(view: JobView, percent: int, ways: int, least: int) -> int:
@@ -381,7 +489,8 @@ def _agent(view: JobView, who: UUID | None) -> AgentView | None:
 
 
 def _best(view: JobView, sessions: list[SessionRecord]) -> Decision:
-    best = best_candidate(replace(view, sessions=tuple(sessions)))
+    """The best there is, also if it failed: the outcome is then a failure, but the person can look at it and take it."""
+    best = best_candidate(replace(view, sessions=tuple(sessions))) or best_failed(sessions)
     return Freeze(best.patch_digest) if best is not None else Stop("no_candidate")
 
 

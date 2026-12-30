@@ -7,7 +7,7 @@ The runner, with the job in `settling`:
      case; live ones are left to settle themselves, so reconcile reports `waiting_on`;
   3. release_all(job): releases every remaining hold, the grading reserve included;
   4. builds and signs the receipt, then close(job, outcome, reason, receipt): one transaction
-     that checks the invariants, inserts the receipt and closes the job.
+     that checks the invariants, inserts the receipt, settles the requirements and closes the job.
 Every step is safe to repeat after a crash.
 
 The receipt is duck-typed so this module does not import swarm.receipts: any object with
@@ -25,7 +25,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import ledger, metering, outbox
+from swarm import ledger, metering, outbox, requirements
 
 STALE_AFTER_S = 660
 OUTCOMES = ("accepted", "rejected", "inconclusive", "no_candidate", "baseline_failed", "cancelled")
@@ -122,8 +122,8 @@ def close(conn: psycopg.Connection, job_id: UUID, outcome: str, reason: str | No
           receipt: Receipt | None, *, candidate_digest: str | None = None) -> bool:
     """In ONE transaction: check the books (check_invariants(settled=True), no running attempt,
     no unsettled reservation) else raise NotSettled; insert the receipt (if any); set
-    state 'closed', outcome and outcome_reason (reason, or the one set_state stored); emit
-    `job.closed`. Idempotent: returns False, changing nothing, if the job is already closed
+    state 'closed', outcome and outcome_reason (reason, or the one set_state stored), and what became of
+    each requirement; emit `job.closed`. Idempotent: returns False, changing nothing, if the job is already closed
     (concurrent closes serialise on the job row: exactly one wins).
     Raises ValueError for an unknown outcome or a job that is not settling."""
     if outcome not in OUTCOMES:
@@ -150,5 +150,6 @@ def close(conn: psycopg.Connection, job_id: UUID, outcome: str, reason: str | No
             "WHERE id = %s",
             (outcome, reason, job_id),
         )
+        requirements.settle(conn, job_id, outcome)
         outbox.emit(conn, "job.closed", {"job_id": str(job_id), "outcome": outcome, "reason": reason})
         return True

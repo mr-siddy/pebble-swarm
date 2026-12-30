@@ -54,6 +54,9 @@ Task roots. If SWARM_TASK_ROOTS is set (colon-separated directories), task_path 
 (realpath, so a symlink cannot escape) under one of them. Unset: any absolute task folder the
 swarmd user can read is accepted, so anyone holding the API token can make swarmd read it.
 
+Hidden tests of what was asked for (swarm.proof) never leave through a patch, file, result or list. Only the steps of the turn that
+wrote them, in /jobs/{id}/detail, show them to the person. The verdict of a result that fails one is `rejected:proof`.
+
 Every request opens its own short-lived database connection.
 """
 from __future__ import annotations

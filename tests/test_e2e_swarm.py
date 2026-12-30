@@ -240,7 +240,7 @@ def test_questions_then_parts_that_build_on_each_other(swarmd, fake_stack, tmp_p
     s.does(FIRST + "Write the page", "sed 's/total/show/' cart.py > page.py; echo '# euros' >> cart.py", says="The page is there.")
     s.does("make one whole of it", "cat cart.py page.py > seen.txt", says="A shop in euros.")
     d = s.end(s.say("In euros, for me")["job_id"])
-    assert [a["name"] for a in team(d)] == ["Orchestrator", "Orchestrator", "Opal", "Flint", "Jasper"]          # who is needed first starts first
+    assert [a["name"] for a in team(d) if a["role"] != "proof"] == ["Orchestrator", "Orchestrator", "Opal", "Flint", "Jasper"]          # who is needed first starts first
     assert (s.file(d, "cart.py"), s.file(d, "page.py")) == ("def total(items): return 0\n# euros\n", "def show(items): return 0\n")
     assert s.file(d, "seen.txt") == s.file(d, "cart.py") + s.file(d, "page.py")
     asked = [q["body"] for q in fake_stack.requests()]
@@ -291,7 +291,7 @@ def test_the_terminal_app_has_one_swarm_for_its_folder(swarmd, fake_stack, tmp_p
     async def first(app, pilot, until, write) -> None:
         await until("the orchestrator decides")
         await write("Make a shop")
-        await until("Flint makes it.", "Made shop.py.", "In your folder · ")
+        await until("Flint makes it.", "Made shop.py.", "In your folder, 1 thing unproven · ")
         assert (folder / "shop.py").read_text() == "x = 1\n"
         await write("Add tax")
         await until("Running sleep 60")

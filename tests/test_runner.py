@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from swarm import capacity, environment, faults, ledger, leases, metering, receipts, store
+from swarm import capacity, environment, faults, ledger, leases, metering, proof, receipts, store
 from swarm.agents import CliResult
 from swarm.db import connect
 from swarm.grader import Baseline, GradeResult, Stage
@@ -72,11 +72,24 @@ class FakeGrader:
         self.final_errors = final_errors
         self.on_final = on_final
         self.calls: list[tuple[str, bytes]] = []
+        self.start, self.started = True, []          # whether the project can be started, and the commands that were tried
+        self.shot = None                    # a picture of the start page
+        self.proofs = None                  # (patch, {requirement: its test}, runs) -> {requirement: kinds of its runs}
+
+    def starts(self, task, patch, start, env=None):
+        self.started.append(start.command)
+        return {"command": start.command, "url": start.url, "started": self.start, "tail": ""}
+
+    def prove(self, task, patch, tests, wanted, env=None, *, runs=1, shot=False):
+        there, start = proof.unpack(tests) if tests else {}, env.recipe.start if env else None
+        found = self.proofs(patch, {r.id: there[r.id] for r in wanted if r.id in there}, runs) if self.proofs else {}
+        return proof.ProofRun({n: tuple(k if isinstance(k, proof.Run) else proof.Run(k) for k in kinds) for n, kinds in found.items()},
+                              self.start if start and (shot or proof.uses_app(there)) else None, self.shot if start and shot else None)
 
     def image_id(self, image):
         return "sha256:" + "ab" * 32
 
-    def baseline(self, task, mode):
+    def baseline(self, task, mode, **_):
         self.calls.append(("baseline", b""))
         return self.base
 

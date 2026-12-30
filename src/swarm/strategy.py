@@ -8,8 +8,8 @@ money, containers, the database or the clock (`view.now` is the only time it kno
 convenience, a flat perf detail (``{"median_ratio": ...}``) is accepted too.
 
 Ranking (best first): screened, not lost, with a patch; tiers by verdict
-``pass < inconclusive < rejected:perf < rejected:correctness < rejected:build < rejected:gate
-< rejected:apply < other rejected:*``; within a tier the lowest screen ``median_ratio`` (a missing
+``pass < inconclusive < rejected:proof < rejected:perf < rejected:correctness < rejected:build
+< rejected:gate < rejected:apply < other rejected:*``; within a tier the lowest screen ``median_ratio`` (a missing
 or non-finite ratio ranks after any measured one); ties go to the earliest session.
 ``baseline_failed`` and unscreened sessions are not ranked (they say nothing about the candidate).
 
@@ -36,9 +36,9 @@ HANDOFF_MAX_BYTES = 16 * 1024
 GRADE_MARGIN_S = 120
 MIN_HOLD_MICROS = 50_000
 
-_TIERS = {"pass": 0, "inconclusive": 1, "rejected:perf": 2, "rejected:correctness": 3,
-          "rejected:build": 4, "rejected:gate": 5, "rejected:apply": 6}
-_OTHER_REJECTED_TIER = 7
+_TIERS = {"pass": 0, "inconclusive": 1, "rejected:proof": 2, "rejected:perf": 3, "rejected:correctness": 4,
+          "rejected:build": 5, "rejected:gate": 6, "rejected:apply": 7}
+_OTHER_REJECTED_TIER = 8
 CANDIDATE_VERDICTS = frozenset({"pass", "inconclusive", "rejected:perf"})
 
 _REASON_CHARS = 300
@@ -93,6 +93,11 @@ def _best(sessions: tuple[SessionRecord, ...] | list[SessionRecord]) -> SessionR
 def best_candidate(view: JobView) -> SessionRecord | None:
     """The best screened session whose correctness screen passed, or None."""
     return _best([s for s in view.sessions if s.screen_verdict in CANDIDATE_VERDICTS])
+
+
+def best_failed(sessions) -> SessionRecord | None:
+    """The best one that did not pass but whose patch can be put into a folder: it applies and keeps to the rules."""
+    return _best([s for s in sessions if s.screen_verdict in _TIERS and s.screen_verdict not in ("rejected:gate", "rejected:apply")])
 
 
 def _improvements(view: JobView) -> list[bool]:
@@ -272,6 +277,9 @@ def _why(s: SessionRecord) -> list[str]:
     if s.screen_verdict is None:
         return ["the patch was not screened"]
     m = s.screen_metrics
+    if s.screen_verdict == "rejected:proof":        # nothing else about a hidden test may get to whoever builds
+        found = ((m.get("proof") or {}).get("requirements") or {}).items()
+        return [f"Requirement {n} is not met: {_clip(x['why'], _REASON_CHARS)}" for n, x in found if x["state"] == "failed"]
     if (worse := _project_worse(m)) and s.screen_verdict in ("rejected:build", "rejected:correctness"):
         return worse
     stage = {"rejected:apply": "gate", "rejected:gate": "gate", "rejected:build": "build",

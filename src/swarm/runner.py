@@ -43,6 +43,11 @@ Transitions, first applicable wins (job state -> what `step` does):
               background, then record_evidence("screen") while the job is still open. A screen
               error is retried twice; the third error is stored as verdict "error:screen".
               While a screen is pending the strategy is not consulted.
+            hidden tests (swarm.proof) that were not tried -> run them on the unchanged project in the
+              background, then record_evidence("proof")
+            a whole result that passed its screen, and what can be proven is known -> hold it against them in the
+              background: evidence "screen" again, complete. Until then it counts as one that is still being made, so
+              everything else goes on. Tried again after an error like a screen; then nothing is proven.
             strategies.decide (the job's strategy; may ask for several sessions, one per step):
               Wait                               -> nothing
               Stop(r)                            -> settling   (reason r: no_candidate|cancelled)
@@ -56,6 +61,7 @@ Transitions, first applicable wins (job state -> what `step` does):
                                                     another agent, swarm.capacity: else nothing,
                                                     ask again next step)
   grading   cancel requested                     -> settling   (reason "cancelled")
+            a finalist that failed its screen (there was none better) keeps that verdict, also if it passes now
             final grade finished in the background -> in ONE transaction (job row locked first,
               then the grading charge): finish_session (grade persisted in attempts.result),
               record_evidence("final"), settling (reason = the final verdict). A grade error is a
@@ -94,7 +100,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from swarm import (agents, attached, bill, capacity, chats, crew, environment, faults, findings, gate, jobs, leases, ledger, metering, orchestrator,
-                   receipts, requirements, scheduler, session, settlement, sources, store, strategies, strategy, talk, team)
+                   proof, receipts, requirements, scheduler, session, settlement, sources, store, strategies, strategy, talk, team)
 from swarm import grader as grader_mod
 from swarm.agents import AGENT_IMAGE
 from swarm.config import instance_id
@@ -113,6 +119,7 @@ GRADE_LEASE_S = 300               # grade attempt lease, renewed by the grading 
 GRADE_RENEW_S = 60
 SWEEP_GRACE_S = 300               # leases.sweep idle bound = max session timeout + this
 MAX_GRADE_ATTEMPTS = 2
+WEB_AGAIN_S = 600                 # images that could not be made are not tried again before this
 MAX_SCREEN_TRIES = 3              # a screen error is retried twice, then stored
 MAX_BASELINE_ERRORS = 3           # consecutive baseline errors before baseline_error
 MAX_ERRORS = 100                  # Runner.errors keeps the last MAX_ERRORS step failures
@@ -178,13 +185,16 @@ class _Running:
     resumed: bool = False                  # it went on with its conversation
     stop: threading.Event = field(default_factory=threading.Event)
     use: crew.Use = crew.Use("")            # the model it runs with, and who chose it
+    asked: tuple[int, ...] = ()             # role proof: the requirements it writes tests for
+    tests: dict[str, bytes] = field(default_factory=dict)      # and those of before that stay as they are
+    web: bool = False                       # the project serves a page
 
 
 @dataclass
 class _Check:
     future: Future
     job_id: UUID
-    kind: str                     # baseline | screen | grade
+    kind: str                     # baseline | screen | trial | proofs | grade
     digest: str | None = None
     attempt_id: UUID | None = None
     epoch: int | None = None
@@ -258,6 +268,8 @@ class Runner:
         self._closed = threading.Event()
         self._sessions: dict[UUID, _Running] = {}
         self._checks: dict[tuple, _Check] = {}
+        self._settings: dict[UUID, environment.Start | None] = {}      # what swarm.toml says of the start, by job
+        self._web_lock, self._web_failed = threading.Lock(), None
         self._note: Future | None = None       # a command of swarm.findings that runs again now
         self._notes_tried: set[int] = set()    # those of this process, also if that did not work
         self._tasks: dict[UUID, Task] = {}
@@ -504,8 +516,17 @@ class Runner:
             return True   # a session thread recorded a patch after the screen check: screen it first
         if view.swarm is not None and not view.sessions and self.room is not None:      # for the orchestrator to know
             view = replace(view, swarm=replace(view.swarm, room=self.room.more(capacity.learned(self.conn))))
-        if job["plan"] is None and view.swarm is not None and view.strategy == orchestrator.ORCHESTRATED and (plan := orchestrator.agreed(view)):
-            requirements.keep(self.conn, job_id, plan)
+        if view.swarm is not None and view.strategy == orchestrator.ORCHESTRATED:
+            if job["plan"] is None and (plan := orchestrator.agreed(view)):
+                requirements.keep(self.conn, job_id, plan)
+                if self._served(job_id, task):                              # a first time takes minutes
+                    _spawn("swarm-browser", lambda: self._make_browser(task))
+            if self._trial_step(job_id, task, view):
+                return True
+            view = self._writer(job, view, now)
+            view = self._proofs_step(job_id, task, view)
+            if view is None:
+                return True
         while True:
             decision = strategies.decide(view, grade_margin_s=strategy.GRADE_MARGIN_S, min_hold_micros=strategy.MIN_HOLD_MICROS)
             if not isinstance(decision, WorkOrder):
@@ -517,6 +538,9 @@ class Runner:
                 break
             if decision.role == "reply":
                 view = replace(view, held=view.held | {decision.agent})         # no work waits for this
+                continue
+            if decision.role == "proof":
+                view = replace(view, writer="busy")
                 continue
             place = (decision.wave, decision.lane)
             if place in view.waiting:
@@ -548,6 +572,8 @@ class Runner:
         blocked, running = sources.blocked_names(self.conn, available, now), self._sessions_by_source()
         if order.role == "reply":       # only with the login its conversation is with: with another one it would remember nothing
             return next((s for s in available if s.name == member.source and s.name not in blocked and not sources.busy(s, running)), None)
+        if order.role == "proof":
+            return sources.another(available, order.other_than, blocked, running)
         role = "work" if order.role == "route" else order.role
         chat_id = self._chat(job["id"]) if view.swarm is not None else None
         at = {s.name: crew.kind_of(s) for s in available}
@@ -562,6 +588,15 @@ class Runner:
         if on:
             return sources.of_kind(available, on, role, turn, blocked, running)
         return sources.choose(available, role, turn, blocked, running, other_than=order.other_than)
+
+    def _writer(self, job: dict, view, now: datetime):
+        """With why the one who writes the hidden tests cannot start now, if it is his turn."""
+        order = orchestrator.writer(view, strategy.GRADE_MARGIN_S, strategy.MIN_HOLD_MICROS)
+        if order is None or self._source_for(job, view, order, None, now) is not None:
+            return view
+        available = sources.job_sources(job)
+        blocked = sources.blocked_names(self.conn, available, now)
+        return replace(view, writer="blocked" if all(s.name in blocked for s in available) else "busy")
 
     def _own_pick(self, chat_id: UUID, member: team.Member | None, order: WorkOrder) -> crew.Want:
         """What the person chose for this very agent."""
@@ -696,11 +731,188 @@ class Runner:
         else:
             verdict, metrics, version = g.verdict, public_metrics(g), g.evaluator_version
         with self.conn.transaction():
-            st = self.conn.execute("SELECT state FROM jobs WHERE id = %s FOR NO KEY UPDATE", (job_id,)).fetchone()
-            if st["state"] != "open":
-                return   # the job moved on while the screen ran: its result no longer matters
+            if not self._still_open(job_id):
+                return
             store.record_evidence(self.conn, job_id, c.digest, "screen", verdict, metrics, version)
         faults.point("screen")
+
+    # ---- hidden tests (swarm.proof) ----
+
+    def _trial_step(self, job_id: UUID, task: Task, view) -> bool:
+        """Try newly written tests on the unchanged project. True if anything changed."""
+        key = ("trial", job_id)
+        if c := self._done_check(key):
+            self._apply_trial(job_id, task, c)
+            return True
+        if key in self._checks or view.baseline is None or not view.baseline.ok or (digest := proof.untried(self.conn, job_id)) is None:
+            return False
+        asked, text = proof.testable(proof.asked(self.conn, job_id)), orchestrator.agreed_on(view)
+        return self._submit_check(key, lambda: self._trial(job_id, task, self.objects.get(digest), asked, text), digest=digest)
+
+    def _trial(self, job_id: UUID, task: Task, tests: bytes, asked: tuple, text: str) -> tuple[dict, dict, bool]:
+        there = [r for r in asked if r.id in proof.unpack(tests)]
+        env = self._proof_env(job_id, task, b"")
+        self._browser(task, env, proof.uses_page(proof.unpack(tests)))
+        run = self.grader.prove(task, b"", tests, there, env, runs=proof.RUNS)
+        return *proof.tried(asked, run, [r.id for r in there], text, env is not None and env.recipe.start is not None), bool(run.started)
+
+    def _apply_trial(self, job_id: UUID, task: Task, c: _Check) -> None:
+        out, exc = self._result(c)
+        if exc is not None:
+            tries = self._note_proof_error(job_id, c.digest)
+            log.warning("job %s: trial of hidden tests failed (%d/%d): %r", job_id, tries, MAX_SCREEN_TRIES, exc)
+            if tries < MAX_SCREEN_TRIES:
+                return
+            out = {r.id: proof.USELESS for r in proof.testable(proof.asked(self.conn, job_id))}, {}, False
+        states, wrong, started = out
+        said = self.objects.put(receipts.canonical_json({str(n): w for n, w in wrong.items()}))
+        with self.conn.transaction():
+            if not self._still_open(job_id):
+                return
+            store.put_artifact(self.conn, job_id, said, "log", [c.digest], None, label="private")
+            store.record_evidence(self.conn, job_id, c.digest, "proof", proof.TRIED, {
+                "states": {str(n): s for n, s in states.items()}, "wrong": sorted(wrong), "started": started, "log": said},
+                grader_mod.evaluator_version(task, self._image_id(task)))
+        faults.point("screen")
+
+    def _proofs_step(self, job_id: UUID, task: Task, view):
+        """`view`, in which whole results that wait for the hidden tests count as still being made. None: something changed."""
+        for key in [k for k, c in self._checks.items() if c.job_id == job_id and c.kind == "proofs"]:
+            if c := self._done_check(key):
+                self._apply_proofs(job_id, task, c)
+                return None
+        known = orchestrator.proofs(view, strategy.GRADE_MARGIN_S, strategy.MIN_HOLD_MICROS)
+        p = proof.now(self.conn, job_id, known.states if known else {})
+        if not proof.testable(p.asked) and not p.sets or orchestrator.out_of_time(view, strategy.GRADE_MARGIN_S):
+            return view
+        results = [s for s in view.sessions if orchestrator.whole(view, s)]
+        wait = set()
+        for s in results:
+            found = s.screen_metrics.get("proof")
+            if found is None and s.screen_verdict not in proof.PROVABLE or found is not None and (s is not results[-1] or not proof.stale(found, p)):
+                continue
+            wait.add(s.patch_digest)
+            key = ("proofs", job_id, s.patch_digest)
+            if known is None or key in self._checks:
+                continue
+            before = found["before"] if found else s.screen_verdict
+            seen = {k: v for k, v in s.screen_metrics.items() if k != "proof"}
+            if not p.sets:                      # nothing to run
+                self._record_proofs(job_id, task, s.patch_digest, before, seen, proof.detail(p, [], before))
+                return None
+            if self._submit_check(key, lambda d=s.patch_digest, b=before, m=seen: (b, m, self._prove(job_id, task, self.objects.get(d), p, b)[0]),
+                                  digest=s.patch_digest):
+                return None
+        return orchestrator.held(view, wait) if wait else view
+
+    def _prove(self, job_id: UUID, task: Task, patch: bytes, p: proof.Proofs, before: str, shot: bool = False) -> tuple[dict[str, Any], bytes | None]:
+        """Run what counts now on a result: (the stage `proof`, a picture of it)."""
+        env = self._proof_env(job_id, task, patch)
+        sets = [(self.objects.get(d), wanted) for d, wanted in p.sets]
+        self._browser(task, env, shot or any(proof.uses_page(proof.unpack(t)) for t, _ in sets))
+        runs = [self.grader.prove(task, patch, tests, wanted, env, shot=shot and n == 0) for n, (tests, wanted) in enumerate(sets)]
+        picture = runs[0].shot if runs else None
+        if shot and not runs:
+            try:
+                picture = self.grader.prove(task, patch, b"", (), env, shot=True).shot
+            except Exception:  # noqa: BLE001 - nothing depends on it
+                log.warning("job %s: no picture of the result", job_id, exc_info=True)
+        return proof.detail(p, runs, before), picture
+
+    def _proof_env(self, job_id: UUID, task: Task, patch: bytes) -> environment.Env | None:
+        """The environment of the project with `patch`, for a thread that may wait. It is started as swarm.toml says, or as it
+        has worked before, or else as the plan of the round does. If that works on a result, later rounds know it."""
+        env = self._envs(job_id, task, patch).get("env")
+        with connect(self.config.database_url) as conn:
+            plan, chat = requirements.agreed(conn, job_id), conn.execute("SELECT chat_id FROM chat_messages WHERE job_id = %s", (job_id,)).fetchone()
+            old = environment.start_of(conn, chat and chat["chat_id"])
+            new, known = environment.Start(plan["start"], plan.get("url") or "") if plan.get("start") else None, env and env.recipe.start
+            if new is None or known and (known != old or known.command == new.command):
+                return env
+            env = env or environment.Env(environment.Recipe())
+            if known and (not patch or self.grader.starts(task, patch, known, env)["started"]):
+                return env
+            if patch and chat and self.grader.starts(task, patch, new, env)["started"]:
+                environment.keep_start(conn, chat["chat_id"], new)
+        return replace(env, recipe=replace(env.recipe, start=new))
+
+    def _served(self, job_id: UUID, task: Task) -> environment.Start | None:
+        """How the project is started, as far as it is known."""
+        plan = requirements.agreed(self.conn, job_id)
+        old = environment.start_of(self.conn, self._chat(job_id))
+        if job_id not in self._settings:
+            self._settings[job_id] = self._settings_of(task).start if task.kind == "open" else None
+        return self._settings[job_id] or old or (environment.Start(plan["start"], plan.get("url") or "") if plan.get("start") else None)
+
+    @staticmethod
+    def _settings_of(task: Task) -> environment.Settings:
+        """Without a copy of the whole project, because the runner waits for this."""
+        there = gate._git(grader_mod.repo_path(task), "cat-file", "blob", f"{task.base_commit}:{environment.SETTINGS}", check=False)
+        return environment.read_settings(there.stdout if there.returncode == 0 else None)
+
+    def _browser(self, task: Task, env: environment.Env | None, looks: bool) -> None:
+        """Make the images with a browser if something is to look at a page of this project. It works without them, too: tests
+        of a page then decide nothing, and there is no picture."""
+        if looks and env is not None and env.recipe.start is not None:
+            self._make_browser(task)
+
+    def _make_browser(self, task: Task) -> None:
+        with self._web_lock:
+            if self._web_failed is not None and time.monotonic() - self._web_failed < WEB_AGAIN_S:
+                return
+            try:
+                environment.ensure_web_images(self.sandbox.client, task.image)
+                self._web_failed = None
+            except Exception:  # noqa: BLE001 - no internet, no room
+                self._web_failed = time.monotonic()
+                log.warning("the images with a browser could not be made", exc_info=True)
+
+    def _agent_image(self, task: Task, web: bool) -> str:
+        """`web`: the one with a browser, if it is there already, and nobody chose an image."""
+        usual = self.config.agent_image == AGENT_IMAGE or self.config.agent_image.startswith("pebble-swarm-agent:")
+        _, image = environment.images(web and usual, task.image, self.config.agent_image)
+        if image != self.config.agent_image:
+            try:
+                self.sandbox.image_id(image)
+            except Exception:  # noqa: BLE001 - not made yet
+                return self.config.agent_image
+        return image
+
+    def _apply_proofs(self, job_id: UUID, task: Task, c: _Check) -> None:
+        out, exc = self._result(c)
+        if exc is None:
+            before, seen, detail = out
+        else:
+            tries = self._note_screen_error(job_id, c.digest)
+            log.warning("job %s: hidden tests of %s failed to run (%d/%d): %r", job_id, c.digest, tries, MAX_SCREEN_TRIES, exc)
+            if tries < MAX_SCREEN_TRIES:
+                return
+            row = self.conn.execute("SELECT verdict, metrics FROM evidence WHERE job_id = %s AND artifact_digest = %s AND stage = 'screen' ORDER BY id DESC LIMIT 1",
+                                    (job_id, c.digest)).fetchone()
+            before = (row["metrics"].get("proof") or {}).get("before") or row["verdict"]
+            seen = {k: v for k, v in row["metrics"].items() if k != "proof"}
+            detail = proof.detail(proof.now(self.conn, job_id, {}), [], before)
+        self._record_proofs(job_id, task, c.digest, before, seen, detail)
+
+    def _record_proofs(self, job_id: UUID, task: Task, digest: str, before: str, seen: dict, detail: dict) -> None:
+        with self.conn.transaction():
+            if not self._still_open(job_id):
+                return
+            store.record_evidence(self.conn, job_id, digest, "screen", proof.verdict(before, detail["requirements"]), seen | {"proof": detail},
+                                  grader_mod.evaluator_version(task, self._image_id(task)))
+        faults.point("screen")
+
+    def _still_open(self, job_id: UUID) -> bool:
+        """Locks the job. False: it moved on while a check ran, whose result no longer matters."""
+        return self.conn.execute("SELECT state FROM jobs WHERE id = %s FOR NO KEY UPDATE", (job_id,)).fetchone()["state"] == "open"
+
+    def _note_proof_error(self, job_id: UUID, digest: str) -> int:
+        rows = self.conn.execute(
+            """
+            UPDATE attempts SET result = jsonb_set(result, '{trial_errors}', to_jsonb(COALESCE((result->>'trial_errors')::int, 0) + 1))
+            WHERE job_id = %s AND result->>'proof_digest' = %s AND state = 'succeeded' RETURNING (result->>'trial_errors')::int AS n
+            """, (job_id, digest)).fetchall()
+        return max((r["n"] for r in rows), default=MAX_SCREEN_TRIES)
 
     def _note_screen_error(self, job_id: UUID, digest: str) -> int:
         """Count a screen error on the producing attempts' result; returns the count so far."""
@@ -725,7 +937,9 @@ class Runner:
         faults.point("reserve")
         try:
             with self.conn.transaction():
-                if chat_id is not None:
+                if order.role == "proof":           # no agent of the project: nobody can write to it, and it keeps no conversation
+                    use = crew.use(source, crew.Want(), team.picks(self.conn, chat_id), crew.Want())
+                elif chat_id is not None:
                     if member is None:
                         member = team.add(self.conn, chat_id, team.ORCHESTRATOR if order.role == "route" else team.WORKER, source.name, source.agent, order.nth)
                     elif order.fresh or (member.source, member.cli) != (source.name, source.agent):
@@ -767,6 +981,7 @@ class Runner:
         timeout_s = order.session_timeout_s or view.session_timeout_s
         resumed = member is not None and bool(member.session) and team.file(self.config.home, member).is_file()
         stop = threading.Event()
+        written = self._tests_so_far(view, order) if order.role == "proof" else {}
         try:
             model = use.model
             if not model:
@@ -789,20 +1004,33 @@ class Runner:
                 session_timeout_s=timeout_s,
                 idle_timeout_s=int(settings.get("idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)),
                 login_volume=sources.login_volume(self.instance, source.supplier) if login else None,
-                size=size, usage=usage, stop=stop, env=(lambda tree: self._agents_env(job_id, task, tree)) if task.kind == "open" else None,
-                talk=self._conversation(member, job_id, d.attempt_id, resumed, order) if member else None)
+                 size=size, usage=usage, stop=stop, env=(lambda tree: self._agents_env(job_id, task, tree)) if task.kind == "open" else None,
+                 tests=self._writes(job_id, task, order, written) if order.role == "proof" else None,
+                 talk=self._conversation(member, job_id, d.attempt_id, resumed, order) if member else None)
         except Exception as e:  # noqa: BLE001 - a session that cannot start is a lost session
             log.exception("job %s: cannot start session", job_id)
             self._fail_attempt(self.conn, d.attempt_id, "session_error", e)
             return True
         r = _Running(Future(), job_id, d.attempt_id, d.epoch, order.parent_digest, owner,
                      sources.PROVIDERS[source.agent], order.role, source.name, source.supplier if login else "", order.handoff, usage,
-                     member=member, resumed=resumed, stop=stop, use=use)
+                     member=member, resumed=resumed, stop=stop, use=use, asked=order.requirements if order.role == "proof" else (),
+                     tests={f: t for f, (t, ready) in written.items() if ready}, web=view.swarm is not None and self._served(job_id, task) is not None)
         self._sessions[d.attempt_id] = r
         r.future = _spawn(f"swarm-session-{d.attempt_id.hex[:8]}", self._session_thread, r, spec)
         r.future.add_done_callback(lambda _f: self._wake.set())
         faults.point("container_start")
         return True
+
+    def _tests_so_far(self, view, order: WorkOrder) -> dict[str, tuple[bytes, bool]]:
+        """What the writer of the hidden tests left before, and whether that is good as it is."""
+        old = proof.unpack(self.objects.get(view.proof.digest)) if view.proof and view.proof.digest else {}
+        return {proof.name(n): (t, n not in view.proof.wrong) for n, t in old.items()}
+
+    def _writes(self, job_id: UUID, task: Task, order: WorkOrder, written: dict[str, tuple[bytes, bool]]) -> session.HiddenTests:
+        start = self._served(job_id, task)
+        return session.HiddenTests(tuple(proof.name(n) for n in order.requirements), {
+            "conftest.py": proof.SCRIPT.encode(), "proof.json": receipts.canonical_json({"start": start.command, "url": start.url} if start else {}),
+            **{f: t for f, (t, _) in written.items()}})
 
     def _conversation(self, member: team.Member, job_id: UUID, attempt_id: UUID, resumed: bool, order: WorkOrder) -> session.Conversation:
         names = [n for n in order.names if n != member.name]
@@ -834,7 +1062,7 @@ class Runner:
         Returns whether the output was accepted (False: orphan, failed, or runner closed)."""
         try:
             res = self.session_fn(self.sandbox, self.config.database_url, spec, clock=self.clock,
-                                  image=self.config.agent_image)
+                                  image=self._agent_image(spec.task, r.web))
         except Exception as e:  # noqa: BLE001 - the session crashed: a lost session
             log.warning("job %s: session %s failed: %r", r.job_id, r.attempt_id, e)
             if self._closed.is_set():
@@ -864,6 +1092,10 @@ class Runner:
         if handoff_digest is not None:
             store.put_artifact(conn, r.job_id, handoff_digest, "handoff",
                                [patch_digest] if patch_digest else [], r.attempt_id)
+        tests = proof.pack(res.tests | r.tests, r.asked) if r.role == "proof" and res.tests else None       # all else it changed is thrown away
+        proof_digest = self.objects.put(tests) if tests else None
+        if proof_digest is not None:
+            store.put_artifact(conn, r.job_id, proof_digest, "proof", [], r.attempt_id, label="private")
         faults.point("artifacts")
         if r.owner:
             self._record_shadow(conn, r, res)
@@ -873,9 +1105,12 @@ class Runner:
             result["left_out"] = res.left_out
         if res.environment:
             result["environment"] = res.environment
+        if proof_digest:
+            result["proof_digest"] = proof_digest
+        made = patch_digest or proof_digest
         if r.usage.programs:
             result["programs_bytes"] = r.usage.programs      # what the next sessions are planned with
-        if patch_digest is None and sources.refused_model(res.cli, res.ended_by, res.exit_code):
+        if made is None and sources.refused_model(res.cli, res.ended_by, res.exit_code):
             why = sources.MODEL_UNAVAILABLE if r.use.by == "orchestrator" else sources.MODEL_REFUSED     # that one tries another
             log.warning("source %s may not use the model %s", r.source, r.use.model)
             sources.refuse_model(conn, r.source, r.use.model)
@@ -892,7 +1127,7 @@ class Runner:
             log.warning("source %s: %s; not used for %ds", r.source, blocked, sources.BLOCK_S)
             metering.record_throttle(conn, r.throttle, now + timedelta(seconds=sources.BLOCK_S), r.attempt_id)
             result["ended_by"] = blocked
-            if patch_digest is None and (r.role != "plan" or res.handoff in ("", r.handoff)):
+            if made is None and (r.role != "plan" or res.handoff in ("", r.handoff)):
                 with conn.transaction():   # it did nothing: a lost session, not an attempt that failed
                     leases.fence(conn, r.attempt_id, blocked)
                     conn.execute("UPDATE attempts SET result = %s WHERE id = %s", (Jsonb(result), r.attempt_id))
@@ -1128,13 +1363,21 @@ class Runner:
             reason = R_DEADLINE if e.reason == "deadline_passed" else R_GRADER_UNAVAILABLE
             log.warning("job %s: grade dispatch refused (%s)", job_id, e.reason)
             return store.set_state(self.conn, job_id, "grading", "settling", reason=reason)
-        patch = self.objects.get(frozen)
-        self._submit_check(key, lambda: self._grade_worker(task, patch, d.attempt_id, job_id),
+        patch, known = self.objects.get(frozen), self._known(job_id, frozen)
+        self._submit_check(key, lambda: self._grade_worker(task, patch, d.attempt_id, job_id, known),
                            digest=frozen, attempt_id=d.attempt_id, epoch=d.epoch)
         return True
 
-    def _grade_worker(self, task: Task, patch: bytes, attempt_id: UUID, job_id: UUID) -> tuple[GradeResult, float]:
-        """Run the final grade; renew the grade attempt's lease meanwhile."""
+    def _known(self, job_id: UUID, frozen: str) -> tuple[proof.Proofs, str | None]:
+        """What the finalist is held against, and the verdict of its screen if it failed that."""
+        row = self.conn.execute("SELECT verdict, metrics FROM evidence WHERE job_id = %s AND artifact_digest = %s AND stage = 'screen' ORDER BY id DESC LIMIT 1",
+                                (job_id, frozen)).fetchone()
+        seen = ((row["metrics"].get("proof") or {}).get("requirements") or {}) if row else {}
+        failed = row["verdict"] if row and row["verdict"].startswith("rejected:") and row["verdict"] not in strategy.CANDIDATE_VERDICTS else None
+        return proof.now(self.conn, job_id, {int(n): x["why"] for n, x in seen.items() if x["state"] == "unproven"}), failed
+
+    def _grade_worker(self, task: Task, patch: bytes, attempt_id: UUID, job_id: UUID, known: tuple[proof.Proofs, str | None]) -> tuple[GradeResult, float]:
+        """Run the final grade, with the hidden tests; renew the grade attempt's lease meanwhile."""
         stop = threading.Event()
         renewer = threading.Thread(target=self._renew_grade_lease, args=(attempt_id, stop),
                                    name=f"swarm-grade-renew-{attempt_id.hex[:8]}", daemon=True)
@@ -1142,9 +1385,23 @@ class Runner:
         try:
             t0 = time.monotonic()
             g = self.grader.grade(task, patch, "final", **self._envs(job_id, task, patch))
+            p, failed = known
+            if p.asked and g.verdict in proof.PROVABLE:
+                g = self._final_proofs(g, job_id, task, patch, p)
+            if failed and not g.verdict.startswith("rejected:"):
+                g = replace(g, verdict=failed, stages=(*g.stages, Stage("screen", False, {"verdict": failed, "reason": "it failed before, and does not now"})))
             return g, time.monotonic() - t0
         finally:
             stop.set()
+
+    def _final_proofs(self, g: GradeResult, job_id: UUID, task: Task, patch: bytes, p: proof.Proofs) -> GradeResult:
+        looks = [r for r in p.asked if r.proof == "look"]
+        detail, picture = self._prove(job_id, task, patch, p, g.verdict, shot=bool(looks))
+        if picture:
+            digest = self.objects.put(picture)
+            detail["shots"] = {str(r.id): digest for r in looks}
+        verdict = proof.verdict(g.verdict, detail["requirements"])
+        return replace(g, verdict=verdict, stages=(*g.stages, Stage("proof", verdict != "rejected:proof", detail)))
 
     def _renew_grade_lease(self, attempt_id: UUID, stop: threading.Event) -> None:
         conn = None
@@ -1189,8 +1446,10 @@ class Runner:
                 return True
             result = {"grade": grade_to_json(g), "seconds": round(seconds, 3), "cost_micros": cost}
             if store.finish_session(self.conn, c.attempt_id, c.epoch, frozen, frozen, None, result, done):
-                store.record_evidence(self.conn, job_id, frozen, "final", g.verdict, public_metrics(g),
-                                      g.evaluator_version)
+                metrics = public_metrics(g)
+                for shot in set((metrics.get("proof") or {}).get("shots", {}).values()):
+                    store.put_artifact(self.conn, job_id, shot, "shot", [frozen], c.attempt_id)
+                store.record_evidence(self.conn, job_id, frozen, "final", g.verdict, metrics, g.evaluator_version)
                 store.set_state(self.conn, job_id, "grading", "settling", reason=g.verdict)
         return True
 
@@ -1220,7 +1479,7 @@ class Runner:
             job=job, task=task, image_digest=image, candidate_digest=frozen,
             evaluator_version=(grade.evaluator_version if grade is not None
                                else grader_mod.evaluator_version(task, image) if task is not None else None),
-            grade=grade, bill=b, outcome=outcome, reason=reason, timestamps=self._timestamps(job))
+            grade=grade, bill=b, outcome=outcome, reason=reason, timestamps=self._timestamps(job), asked=requirements.states(self.conn, job_id))
         self._check_consistent(payload, outcome, grade)
         signed = receipts.sign(self.key, payload)
         receipts.write_bundle(self.results_dir(job_id), signed,

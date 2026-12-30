@@ -381,6 +381,17 @@ def busy(s: JobSource, running: Mapping[str, int]) -> bool:
     return s.max_parallel is not None and running.get(s.name, 0) >= s.max_parallel
 
 
+def another(sources: list[JobSource], maker: str | None, blocked: set[str], running: Mapping[str, int]) -> JobSource | None:
+    """The source for one who tests the work of `maker`: another kind of agent, else another login, else the same one. The rules
+    of `choose` for money and limits hold, so None can mean to wait."""
+    own = next((s for s in sources if s.name == maker), None)
+    if own is None:
+        return choose(sources, "work", 0, blocked, running)
+    logins = [s for s in sources if s.agent == own.agent and s.name != own.name and (s.subscription or s.kind == own.kind)] if own.name not in blocked else []
+    kinds = [s for s in sources if s.agent != own.agent and (s.subscription or s.kind == own.kind)]
+    return choose(kinds, "work", 0, blocked, running) or choose(logins, "work", 0, blocked, running) or choose(sources, "work", 0, blocked, running)
+
+
 def of_kind(sources: list[JobSource], kind: str, role: str, turn: int, blocked: set[str], running: Mapping[str, int]) -> JobSource | None:
     """The source for an agent that is to be of this kind (swarm.crew), or None to wait. If its limit is reached, another kind
     of agent does it, by the rules of `choose`."""

@@ -33,6 +33,7 @@ class SessionRecord:
     duration_s: float = 0.0
     said: str = ""                   # its final message
     agent: UUID | None = None        # the one of the project's agents whose turn it was (swarm.team)
+    proof_digest: str | None = None  # the hidden tests it left (swarm.proof)
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class RunningSession:
     started_at: datetime | None = None
     agent: UUID | None = None
     attempt_id: UUID | None = None
+    source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +134,8 @@ class ProofView:
     """The hidden tests of a round (swarm.proof), once they have been tried on the unchanged project."""
     digest: str | None               # None: nobody could write them
     states: Mapping[int, str] = field(default_factory=dict)      # requirement -> "ready" | why it can prove nothing
+    wrong: Mapping[int, str] = field(default_factory=dict)       # those whose test can be put right, and what is wrong: only for who wrote it
+    started: bool = False            # the unchanged project could be started
 
 
 @dataclass(frozen=True)
@@ -160,6 +164,7 @@ class JobView:
     held: frozenset[UUID] = frozenset()        # agents that cannot be woken now: their login is busy
     answering: frozenset[UUID] = frozenset()   # agents that are in a reply (set by swarm.orchestrator)
     proof: ProofView | None = None   # None: not written, or not tried yet
+    writer: str = ""                 # why the one who writes them cannot start now: busy | blocked (its login)
 
 
 @dataclass(frozen=True)
