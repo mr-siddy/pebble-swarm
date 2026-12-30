@@ -188,16 +188,19 @@ On an agent's own page only `/diff` and `/stop` work.
 | | `@Flint` | write to this agent, also while it works |
 | | `@file` | give the agents a file or folder |
 | | ctrl+v | paste an image or a copied file (Mac) |
+| | ctrl+t | the messages between the agents, beside the chat; pgup and pgdn scroll them |
 | | ↑ ↓ | earlier messages |
 | | shift+tab | another way for the agents to work together |
-| | esc | stop the swarm |
+| | esc | close the messages; stop the swarm |
 | | ctrl+c | clear what you typed; twice on an empty line: leave |
 | Agents | ↑ ↓ ← → | choose an agent; change the column |
 | | enter | open the agent, to write to it |
+| | f | open the agent with its files |
 | | m, g | choose its model; show the graph |
 | Agents, Graph | e | open the earlier agents, or close them |
 | An agent's page | ↑ ↓ ← → | scroll; go to the next agent |
 | | ctrl+d | show its changes |
+| | ctrl+t | the files it changed, also while it works; enter opens one, ← goes back to the list |
 | Graph | arrows | go from box to box |
 | | space, + and - | open or close a box; whole levels |
 | | enter | open the agent, with all of its work |

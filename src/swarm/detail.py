@@ -189,7 +189,7 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
         return None
     rows = conn.execute(
         """
-        SELECT a.id, a.job_id, a.state, a.created_at, a.output_digest, a.result, t.role, t.source, t.told, m.text AS asked, m.to_agent,
+        SELECT a.id, a.job_id, a.state, a.created_at, a.output_digest, a.result, t.role, t.source, t.told, t.parent_digest, m.text AS asked, m.to_agent,
                j.settings, j.auth_mode, j.agent, j.model,
                (SELECT e.verdict FROM evidence e WHERE e.job_id = a.job_id AND e.stage = 'screen'
                 AND e.artifact_digest = a.output_digest ORDER BY e.id DESC LIMIT 1) AS verdict,
@@ -215,7 +215,7 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
             "from": "you" if asked else "orchestrator" if told.get("task") else "swarm",
             "task": (r["asked"] or "") if asked else told.get("task") or told.get("brief") or (_goal(alone["task_path"]) if alone else ""),
             "summary": orchestrator.without_plan(res.get("summary") or ""), "error": res.get("error"),
-            "patch_digest": (r["output_digest"] or None) if done else None, "verdict": r["verdict"] if done else None,
+            "patch_digest": (r["output_digest"] or None) if done else None, "parent_digest": r["parent_digest"], "verdict": r["verdict"] if done else None,
             "told": {k: told[k] for k in ("model", "effort", "by") if told.get(k)}, "vitals": doing.get(r["id"], {}), "steps": _steps(steps.get(r["id"], []), r["role"]),
             "said": words[r["id"]], "noted": noted[r["id"]]})
     said = conn.execute(f"SELECT m.*, {chats.WAITS} AS waits, 'worker' AS kind, 0 AS nth FROM chat_messages m WHERE m.to_agent = %(a)s "
@@ -358,7 +358,7 @@ def messages(attempts: list[dict], checks: list[dict], events: list[dict], job: 
         if at:
             key = f"{kind}/{a or ''}/{b or ''}"         # stays the same while more are added
             times[key] = times.get(key, 0) + 1
-            out.append({"id": f"{key}/{times[key]}", "at": at, "kind": kind, "from": a, "to": b, "text": clip(text, 300),
+            out.append({"id": f"{key}/{times[key]}", "at": at, "kind": kind, "from": a, "to": b, "text": clip(text, talk.MAX_CHARS if kind in ("say", "handover") else 300),
                         "of": list(of), "good": good})
 
     route = [a for a in team if a["role"] == "route"]

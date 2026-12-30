@@ -29,6 +29,7 @@ from swarm.tui import feed, graph, replay
 from swarm.tui.client import ApiError
 from swarm.tui.attach import AttachError
 from swarm.tui.prompt import Prompt
+from swarm.tui.side import KEY, Files, Split, link
 from swarm.tui.terminal import Terminal, head, stay_at_end
 from swarm.tui.theme import AMBER, DOT, GREEN, MUTED, PROMPT, RED, SAND, SPINNER
 
@@ -253,7 +254,8 @@ class Earlier(Vertical):
 
 class Agents(View):
     BINDINGS = [Binding("e", "earlier", show=False), Binding("left", "column(-1)", show=False), Binding("right", "column(1)", show=False),
-                Binding("enter", "open", show=False), Binding("g", "graph", show=False), Binding("m", "model", show=False)]
+                Binding("enter", "open", show=False), Binding("g", "graph", show=False), Binding("m", "model", show=False),
+                Binding("f", "files", show=False)]
 
     def compose(self) -> ComposeResult:
         yield Bar("agents")
@@ -266,7 +268,7 @@ class Agents(View):
                 yield Static(Text("Terminal", "bold"), id="terminal-title", markup=False)
                 yield Terminal(id="terminal")
         yield Earlier()
-        yield Static("↑↓ choose · ←→ column · enter opens the agent, to write to it · m its model · g graph · e earlier agents · tab next view · esc chat", classes="keys")
+        yield Static("↑↓ choose · ←→ column · enter opens the agent, to write to it · f its files · m its model · g graph · e earlier agents · tab next view · esc chat", classes="keys")
 
     def on_mount(self) -> None:
         super().on_mount()
@@ -353,6 +355,10 @@ class Agents(View):
         if self.app.agent:
             self.app.push_screen(Panel(self.app.agent))
 
+    def action_files(self) -> None:
+        if self.app.agent:
+            self.app.push_screen(Panel(self.app.agent, files=True))
+
     def action_model(self) -> None:
         s = self.swarm()
         a = next((a for a in s["agents"] if a["id"] == self.app.agent), None) if s else None
@@ -409,17 +415,19 @@ class Panel(View):
     """One agent: its terminal, and a line to write to it. What is written reaches it while it works; if it does not work,
     it is its next task. `step`: what to look at first."""
     BINDINGS = [Binding("ctrl+d", "diff", show=False, priority=True),
-                *(Binding(k, f"look_at('{k}')", show=False) for k in ("up", "down", "pageup", "pagedown", "home", "end", "left", "right"))]
+                *(Binding(k, f"look_at('{k}')", show=False) for k in ("up", "down", "pageup", "pagedown", "home", "end", "left", "right", "enter"))]
 
-    def __init__(self, agent: str, step: str | None = None) -> None:
+    def __init__(self, agent: str, step: str | None = None, files: bool = False) -> None:
         super().__init__()
-        self.agent, self.step = agent, step
+        self.agent, self.step, self.with_files = agent, step, files
         self.sent: list[dict] = []          # written here, and not yet told by swarmd
 
     def compose(self) -> ComposeResult:
         yield Bar("agents")
         yield Static(id="who", markup=False)
-        yield Terminal(can_focus=False)
+        with Split():
+            yield Terminal(classes="beside", can_focus=False)
+            yield Files(self.with_files)
         with Horizontal(id="tell"):
             yield Static(PROMPT)
             yield AgentPrompt(id="to-agent")
@@ -448,7 +456,9 @@ class Panel(View):
             super().action_next_view()
 
     def action_look_at(self, key: str) -> bool:
-        """Whether the key looks at the agent's work, or goes to the next agent."""
+        """Whether the key looks at the agent's files or work, or goes to the next agent."""
+        if self.files.display and self.files.key(key):
+            return True
         t = self.query_one(Terminal)
         go = {"up": t.scroll_up, "down": t.scroll_down, "pageup": t.scroll_page_up, "pagedown": t.scroll_page_down, "home": t.scroll_home, "end": t.scroll_end}
         if key in go:
@@ -458,6 +468,22 @@ class Panel(View):
         return key in go or key in ("left", "right")
 
     @property
+    def files(self) -> Files:
+        return self.query_one(Files)
+
+    def action_side(self) -> None:
+        self.files.toggle()
+        self.looked_at_files()
+
+    def action_file_list(self) -> None:
+        self.files.choose(None)
+
+    def looked_at_files(self) -> None:
+        """Something else of the files is to be shown."""
+        self.draw()
+        self.wake.set()
+
+    @property
     def person(self) -> dict | None:
         return self.app.people.get(self.agent)
 
@@ -465,6 +491,8 @@ class Panel(View):
         await self.app.load_agent(self.agent)
         known = {m["id"] for m in self.person["messages"]} if self.person else set()
         self.sent = [m for m in self.sent if m["id"] not in known]
+        if self.person and self.query(Files):
+            await self.files.look(self.person, self.app.client)
 
     def spin(self) -> None:
         if self.in_front() and self.person and self.person["working"]:
@@ -481,8 +509,13 @@ class Panel(View):
         prompt, name = self.query_one(AgentPrompt), feed.clean(d["name"], 40)
         prompt.placeholder = f"Tell {name} something: it hears you while it works" if d["working"] else f"Give {name} something to do, or ask it"
         self.query_one("#tell").display = d["can_talk"]
-        self.query_one("#keys", Static).update(("enter sends · " if d["can_talk"] else f"{name} takes no messages{'' if name in HELPERS.values() else ' any more'} · ") +
-                                               "↑↓ scroll · ←→ other agents · ctrl+d its changes · ctrl+o everything · esc back")
+        self.files.show(name)
+        n = len(self.files.files or []) + self.files.more
+        keys = Text(no_wrap=True, overflow="ellipsis").append_text(link(f"{KEY} {'closes ' if self.files.display else ''}files", "screen.side", SAND))
+        keys.append(f" {n}" if n else "", GREEN)
+        keys.append((" · enter sends" if d["can_talk"] else f" · {name} takes no messages{'' if name in HELPERS.values() else ' any more'}") +
+                    " · ↑↓ scroll · ←→ other agents · ctrl+d its changes · ctrl+o everything · esc back", MUTED)
+        self.query_one("#keys", Static).update(keys)
 
     @on(Prompt.Sent)
     async def write(self, event: Prompt.Sent) -> None:
@@ -528,7 +561,7 @@ class Panel(View):
         team = next((ids for s in swarms if self.agent in (ids := [a["id"] for part in feed.focus(s, self.app.details) for a in part])), [])
         if team and (nth := min(max(team.index(self.agent) + by, 0), len(team) - 1)) != team.index(self.agent):
             self.app.agent = team[nth]
-            self.app.switch_screen(Panel(team[nth]))
+            self.app.switch_screen(Panel(team[nth], files=self.files.display))
 
     @work(group="diff", exclusive=True)
     async def action_diff(self) -> None:
@@ -544,6 +577,8 @@ class Panel(View):
     def action_back(self) -> None:
         if self.query_one("#menu").display:
             self.query_one(AgentPrompt).offer([])
+        elif self.files.display:
+            self.action_side()
         else:
             self.app.pop_screen()
 

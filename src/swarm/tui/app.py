@@ -33,9 +33,10 @@ from swarm.tui.kept import Kept
 from swarm.tui.client import ApiError, Client
 from swarm.tui.prompt import Prompt
 from swarm.tui.running import Program, Suggestion
+from swarm.tui.side import KEY, NARROW, Board, Split, link
 from swarm.tui.terminal import stay_at_end
-from swarm.tui.theme import AMBER, CSS, GREEN, MODE, MUTED, PROMPT, RED, UNDER
-from swarm.tui.views import VIEWS, Agents, Bar, DiffScreen, Graph
+from swarm.tui.theme import AMBER, CSS, GREEN, MODE, MUTED, PROMPT, RED, SAND, UNDER
+from swarm.tui.views import VIEWS, Agents, Bar, DiffScreen, Graph, Panel
 
 POLL_S, TICK_S = 1.0, 0.12
 LISTEN = 3              # looks at a quiet swarm: one of so many; a message may come from another window
@@ -68,7 +69,7 @@ COMMANDS = {"login": "sign in with another Claude or Codex account",
 KEYS = (("enter", "send"), ("@Flint …", "write to one agent, also while it works; its page in the agents view does the same"),
         ("@file", "give agents a file or folder; ~/ and / find those outside this one"), ("ctrl+v", "paste an image, also a file you copied"),
         ("ctrl+j", "new line"), ("tab", "chat, agents, graph"), ("shift+tab", "how the agents work together"),
-        ("ctrl+o", "show every step"), ("esc", "stop the swarm"), ("↑ ↓", "earlier messages"),
+        ("ctrl+o", "show every step"), (KEY, "the messages between the agents, beside the chat; on an agent's page, its files"), ("esc", "stop the swarm"), ("↑ ↓", "earlier messages"),
         ("ctrl+c", "clear, then leave"))
 # `pebble-swarm connect codex --name work`, meant for the shell
 NOT_HERE = re.compile(r"!?\s*(?:uv run )?pebble-swarm(?:\s+connect\s+(claude|codex)(?:\s+--name[ =](\S+))?|"
@@ -111,7 +112,7 @@ class ChatPrompt(Prompt):
             return True
         if key == "tab":
             self.app.turn(1)
-        return key == "tab"
+        return key == "tab" or self.app.board.display and self.app.board.key(key)
 
     def take(self, send: bool) -> None:
         self.app.take(send)
@@ -137,7 +138,7 @@ class SwarmApp(App[None]):
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [Binding("ctrl+c", "leave", show=False, priority=True), Binding("escape", "stop", show=False),
                 Binding("shift+tab", "mode", show=False, priority=True),
-                Binding("ctrl+o", "everything", show=False, priority=True)]
+                Binding("ctrl+o", "everything", show=False, priority=True), Binding(KEY, "side", show=False, priority=True)]
 
     def __init__(self, home: Path, folder: Path, client: Client | None = None, own_service: bool = True) -> None:
         super().__init__(ansi_color=True)
@@ -175,8 +176,10 @@ class SwarmApp(App[None]):
     # ---------------------------------------------------------------- the screen
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(id="feed", can_focus=False):
-            yield Static(self.header(), id="head")
+        with Split():
+            with VerticalScroll(id="feed", classes="beside", can_focus=False):
+                yield Static(self.header(), id="head")
+            yield Board()
         with Horizontal(id="ask"):
             yield Static(PROMPT)
             yield ChatPrompt(id="prompt", placeholder="What should the swarm do?")
@@ -221,14 +224,37 @@ class SwarmApp(App[None]):
             line.append(self.note, AMBER)
         else:
             line.append(f"{MODE} {MODES[self.mode][1]}", AMBER)
-            line.append(" (shift+tab to cycle)", MUTED)
-            line.append(" · esc to stop" if self.working() else " · / for commands", MUTED)
+            line.append(" (shift+tab to cycle)" if self.size.width >= NARROW else "", MUTED)
+            line.append(" · esc to stop" if self.working() and not self.board.display else " · / for commands", MUTED)
             if self.program and self.program.going:
                 line.append(f" · {self.program.url or 'your program'} {'runs' if self.program.url else 'was started'}", GREEN)
-            line.append(" · tab for agents and graph", MUTED)
             if n := len(self.queue) + sum(t.state == "waiting" and t.pending for t in self.turns):
                 line.append(f" · {n} waiting", MUTED)
+            new = 0 if self.board.display else self.board.news(self.said())
+            line.append(" · ", MUTED).append_text(link(f"{KEY} {'closes ' if self.board.display else ''}messages", "app.side", SAND))
+            line.append(f" {new} new" if new else "", GREEN).append(" · tab for agents and graph", MUTED)
         self.query_one("#foot", Static).update(line)
+        if self.board.display:
+            self.board.show(self.said())
+
+    # ---------------------------------------------------------------- the messages beside the chat
+
+    @property
+    def board(self) -> Board:
+        return self.screen_stack[0].query_one(Board)
+
+    def said(self) -> list[tuple[str, dict, dict]]:
+        """Everything that was said in the rounds that are shown, the oldest first."""
+        known = {a["id"]: (feed.clean(a["name"], 40), feed.tint(a["name"])) for a in self.team}     # one that hands over may have no turn there
+        return [(f"{t.job}/{m['id']}", t.detail | {"called": known}, m) for t in self.turns if t.job for m in t.detail.get("messages", [])]
+
+    def action_side(self) -> None:
+        """Open or close the column on the right of what is in front."""
+        if len(self.screen_stack) == 1:
+            self.board.toggle()
+            self.draw_foot()
+        elif isinstance(self.screen, Panel):
+            self.screen.action_side()
 
     def add(self, what, classes: str = "") -> Static:
         view, box = Static(what, classes=classes, markup=False), self.query_one("#feed", VerticalScroll)
@@ -345,6 +371,7 @@ class SwarmApp(App[None]):
             self.draw(turn)
         if rounds:
             others = [a["name"] for a in self.team if a["kind"] == "worker"]
+            self.board.seen.update(key for key, _, _ in self.said())        # not news
             self.say("This is the swarm of this folder" + (f", with {', '.join(others[-6:])}" if others else "") + ". /new starts anew.", MUTED)
         self.draw_foot()
 
@@ -659,6 +686,8 @@ class SwarmApp(App[None]):
     async def action_stop(self) -> None:
         if self.query_one("#menu").display:
             self.close_menu()
+        elif self.board.display:
+            self.action_side()
         elif self.working() or any(t.pending for t in self.turns):
             await self.stop_swarm()
 

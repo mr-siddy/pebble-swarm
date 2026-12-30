@@ -29,6 +29,7 @@ DELETE /chats/{id}/messages/{mid}  take back one that waits
 POST /chats/{id}/folder    look at the folder now: the person took a result, or took one back (`applied`, `undone`: those jobs)
 POST /chats/{id}/fresh     start anew: new agents that know nothing of what was said
 GET  /agents/{id}          one agent of a project: its turns, what it did in them, and what was said to it
+GET  /agents/{id}/files?path=  while it works: the files it has changed so far, and one of them in full (swarm.peek)
 GET  /tasks                task folders that can be submitted
 POST /ui/codes, /ui/session  sign a browser in (swarm.webui)
 GET  / and /assets/*       the web UI
@@ -76,11 +77,11 @@ from typing import Callable
 from uuid import UUID
 
 import psycopg
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import Base64Bytes, BaseModel, ConfigDict, Field
 
-from swarm import attached, capacity, card, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, sources, store, strategies, webui
+from swarm import attached, capacity, card, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, peek, sources, store, strategies, webui
 from swarm.agents import AGENT_IMAGE, AGENTS, AUTH_MODES
 from swarm.config import Settings, command, instance_id
 from swarm.money import format_micros, usd_to_micros
@@ -504,10 +505,11 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
                image_exists: Callable[[str], bool] = docker_image_exists,
                logged_in: Callable[[str, str, str], bool] = docker_logged_in,
                unreached: Callable[[str], str] | None = None,
-               project_room: Callable[[], int] = lambda: capacity.LEAST_ROOM) -> FastAPI:
+               project_room: Callable[[], int] = lambda: capacity.LEAST_ROOM,
+               look: peek.Look | None = None) -> FastAPI:
     """The API app. `config` defaults to the rate file plus keys/tokens visible in this process's
     environment (swarmd passes it explicitly). `clock` is kept on app.state.clock. `unreached`: see swarm.connecting.
-    `project_room`: the largest project agents can get now, in bytes."""
+    `project_room`: the largest project agents can get now, in bytes. `look`: into the container of a turn."""
     if config is None:
         config = default_config(settings)
     if conn_factory is None:
@@ -765,6 +767,17 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         if found is None:
             raise HTTPException(status_code=404, detail="no such agent")
         return found
+
+    @app.get("/agents/{agent_id}/files")
+    def agent_files(agent_id: UUID, path: str = Query("", max_length=1_000)) -> dict:
+        with conn_factory() as conn:
+            turn = peek.at_work(conn, config.tenant, agent_id)
+        if turn is None or look is None:
+            raise HTTPException(status_code=404, detail="this agent is not at work now")
+        try:
+            return {"attempt_id": str(turn), **look(turn, path)}
+        except peek.Unseen as e:
+            raise HTTPException(status_code=409, detail=str(e)) from None
 
     # ---- experiments ----
 

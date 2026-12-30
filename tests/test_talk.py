@@ -384,12 +384,13 @@ def test_who_said_what_to_whom(three, client, db, now):  # noqa: F811
     d = client.get(f"/jobs/{three.job}/detail").json()
     said = [m for m in d["messages"] if m["kind"] == "say"]
     assert [(m["from"], m["to"], m["of"], m["good"]) for m in said] == [(str(three.a.attempt_id), str(x.attempt_id), [], None) for x in (three.b, c)]
-    assert len(said[0]["text"]) == 301 and said[1]["text"] == "why cents?"
+    assert len(said[0]["text"]) == 412 and said[1]["text"] == "why cents?"
     assert not [m for m in d["messages"] if m["kind"] != "say" and str(c.attempt_id) in (m["from"], m["to"])]
     [answers] = [a for a in d["attempts"] if a.get("role") == "reply"]
     assert answers["name"] == "Jasper" and answers["told"]["brief"] == "answer Flint"
 
     [turn] = client.get(f"/agents/{three.flint.id}").json()["turns"]
+    assert "parent_digest" in turn
     assert [(x["way"], x["name"]) for x in turn["said"]] == [("to", "Opal"), ("to", "Jasper")]
     assert len(turn["said"][0]["text"]) == 412 and set(turn["said"][0]) == {"id", "at", "way", "name", "text"}
     [turn] = client.get(f"/agents/{three.jasper.id}").json()["turns"]

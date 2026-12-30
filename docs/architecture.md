@@ -86,7 +86,7 @@ All in [`src/swarm`](../src/swarm).
 | Module | What it does |
 | - | - |
 | `app_cli.py`, `cli.py` | the commands; they talk to `swarmd` over HTTP |
-| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that did not fail into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, an agent's terminal in `tui/terminal.py`, the line you write on in `tui/prompt.py`, the graph view in `tui/graph.py`: its four columns, the lane beside the agents where the links between them run, and its drawing, a finished swarm as it was at some moment in `tui/replay.py` |
+| `tui/` | the terminal app that `pebble-swarm` alone opens; also over HTTP. It puts results that did not fail into the folder with `git apply` (`tui/patches.py`), which changes all files or none, and remembers which in `tui.json` (`tui/kept.py`). Its look is in `tui/theme.py`, the agent and graph views in `tui/views.py`, an agent's terminal in `tui/terminal.py`, the line you write on in `tui/prompt.py`, the column on the right with messages or files in `tui/side.py`, the graph view in `tui/graph.py`: its four columns, the lane beside the agents where the links between them run, and its drawing, a finished swarm as it was at some moment in `tui/replay.py` |
 | `local_setup.py`, `ollama.py`, `models.py` | `setup` and local models |
 | `service.py`, `install.py`, `doctor.py` | start, stop and check an installed app |
 | `daemon.py`, `api.py`, `webui.py` | `swarmd`, its HTTP API, the web app's sign-in |
@@ -102,6 +102,7 @@ All in [`src/swarm`](../src/swarm).
 | `talk.py`, `say_script.py` | what agents write to each other: takes it, gives it to who works, and answers from who was woken; the command `swarm-say` |
 | `session.py`, `agents.py`, `sandbox.py`, `talk_script.py` | runs one turn of an agent in one container, and tells it what you write meanwhile |
 | `activity.py` | what each agent does, step by step, read from its CLI's output while it runs; only shown, never trusted |
+| `peek.py`, `peek_script.py` | the files an agent has changed so far, read from its container while it works; only shown. It shows changed files of the project and nothing else, and blacks out what looks like a key |
 | `vitals.py` | how each agent is doing: tokens, how full its context is, when its CLI compacts it, its container. From the CLI's output, and for Codex also from the record it keeps of its session. Only shown; what was not reported is left out |
 | `grader.py`, `gate.py` | checks a patch |
 | `proof.py`, `proof_script.py` | hidden tests of what was asked for: what counts as a proof, and what they run with |
