@@ -35,7 +35,7 @@ class Plays:
         with connect(db_url) as conn:
             r = conn.execute("SELECT t.source, t.role, t.told, t.agent_id FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.id = %s",
                              (spec.attempt_id,)).fetchone()
-            name = team.get(conn, r["agent_id"]).name
+            name = team.get(conn, r["agent_id"]).name if r["agent_id"] else r["role"]
         with self.lock:
             self.seen.append((name, r["source"], r["told"]["model"], r["told"]["effort"]))
         assert r["told"]["model"] in spec.run.argv
@@ -43,7 +43,7 @@ class Plays:
             return SessionResult(b"", "", CliResult(False, {}, REFUSED), 1, "completed", 1.0)
         if r["role"] != "route" and self.hold is not None:
             self.hold.wait(20)
-        return SessionResult(b"" if r["role"] == "route" else MADE.format(uuid4().hex).encode(), "", CliResult(True, {}, self.route if r["role"] == "route" else "Done."), 0, "completed", 1.0)
+        return SessionResult(b"" if r["role"] in ("route", "check") else MADE.format(uuid4().hex).encode(), "", CliResult(True, {}, self.route if r["role"] == "route" else "Done."), 0, "completed", 1.0)
 
 
 @pytest.fixture
@@ -190,7 +190,7 @@ def test_what_cannot_be_chosen_is_said(lab):
 
 # ---- agents are used again ----
 
-def test_agents_there_take_the_next_tasks_check_put_together_and_hand_over(lab):
+def test_agents_there_take_the_next_tasks_and_hand_over(lab):
     def remember(*full):
         """The played sessions keep no conversation and report nothing: give them both."""
         for name, percent in full:
@@ -203,30 +203,30 @@ def test_agents_there_take_the_next_tasks_check_put_together_and_hand_over(lab):
     def who() -> list[str]:
         return [x[0] for x in lab.plays.seen if x[0] != "Orchestrator"]
     lab.round(route=says(do="work", agents=[{"name": "new", "on": "claude", "why": "nobody is there", "task": "the cart"}, {"name": "new", "on": "codex", "task": "the tax"}]))
-    assert sorted(who()) == ["Flint", "Jasper", "Opal"]                 # nobody was there who made none of the parts
-    remember(("Flint", 40), ("Opal", 30), ("Jasper", 50))
+    assert sorted(who()) == ["Flint", "Opal", "check"]                  # code puts it together, and who checks is none of them
+    remember(("Flint", 40), ("Opal", 30))
     lab.db.execute("UPDATE evidence SET metrics = %s", (Jsonb({"gate": {"changes": [{"path": "cart.py"}, {"path": "b.py"}]}}),))
 
     d = lab.round(route=says(do="work", agents=[{"name": "Flint", "from": ["Opal"], "task": "the bill"}], check=True))
-    assert who() == ["Flint", "Opal"]                                   # the other kind checks
-    remember(("Flint", 90), ("Opal", 90))                               # what this round did to them changes nothing in its view
+    assert who() == ["Flint", "check"] and lab.plays.seen[-1][1] == "codex"                    # the other kind checks
+    remember(("Flint", 90))                               # what this round did to them changes nothing in its view
     seen = store.swarm_view(lab.db, lab.db.execute("SELECT id FROM jobs ORDER BY created_at DESC LIMIT 1").fetchone()["id"])
-    flint, opal, jasper = sorted(seen.agents, key=lambda a: ("Flint", "Opal", "Jasper").index(a.name))
+    flint, opal = sorted(seen.agents, key=lambda a: ("Flint", "Opal").index(a.name))
     assert (flint.tasks, flint.task, flint.said, flint.full) == (("the cart",), "the cart", "Done.", 40)      # as before the round
     assert flint.files == ("cart.py", "b.py")
-    assert (opal.tasks, opal.full, opal.on) == (("the tax",), 30, "codex") and jasper.tasks == ("put the parts together and check the whole",)
+    assert (opal.tasks, opal.full, opal.on) == (("the tax",), 30, "codex")
 
-    team_ = {a["name"]: a for a in d["attempts"] if a["kind"] == "explore"}
+    [flints] = [a for a in d["attempts"] if a.get("name") == "Flint"]
     [over] = [m for m in d["messages"] if m["kind"] == "handover"]
-    assert (over["to"], over["text"], over["of"], over["good"], over["at"]) == (team_["Flint"]["id"], "the tax", [], None, team_["Flint"]["started_at"])
-    assert over["from"] == team_["Opal"]["id"]                          # it has a turn in this round, too: it checked
-    assert team_["Flint"]["told"]["handed"] == [{"agent": lab.agents()["Opal"]["id"], "about": "the tax"}]
+    assert (over["to"], over["text"], over["of"], over["good"], over["at"]) == (flints["id"], "the tax", [], None, flints["started_at"])
+    assert over["from"] == lab.agents()["Opal"]["id"]                   # no turn here: the agent itself
+    assert flints["told"]["handed"] == [{"agent": lab.agents()["Opal"]["id"], "about": "the tax"}]
 
-    remember(("Flint", 40), ("Opal", 30), ("Jasper", 50))
-    lab.round(route=says(do="work", agents=[{"name": "Flint", "task": "one"}, {"name": "Opal", "from": ["Jasper"], "task": "two"}]))
-    assert sorted(who()[:2]) == ["Flint", "Opal"] and who()[2] == "Jasper"
-    d = lab.round(route=says(do="work", agents=[{"name": "new", "why": "all are full", "from": ["Jasper"], "task": "three"}]))
-    assert who() == ["Slate"]
+    remember(("Flint", 40), ("Opal", 30))
+    lab.round(route=says(do="work", agents=[{"name": "Flint", "task": "one"}, {"name": "Opal", "from": ["Flint"], "task": "two"}]))
+    assert sorted(who()[:2]) == ["Flint", "Opal"] and who()[2] == "check"
+    d = lab.round(route=says(do="work", agents=[{"name": "new", "why": "all are full", "from": ["Opal"], "task": "three"}]))
+    assert who() == ["Jasper"]
     [over] = [m for m in d["messages"] if m["kind"] == "handover"]
-    assert over["from"] == lab.agents()["Jasper"]["id"]                   # no turn here: the agent itself
-    assert [a["told"]["why"] for a in d["attempts"] if a.get("name") == "Slate"] == ["all are full"]
+    assert over["from"] == lab.agents()["Opal"]["id"]
+    assert [a["told"]["why"] for a in d["attempts"] if a.get("name") == "Jasper"] == ["all are full"]

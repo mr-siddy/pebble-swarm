@@ -37,6 +37,7 @@ from swarm import faults
 from tests.swarmd_stack import GATEWAY as GATEWAY_NAME
 from tests.swarmd_stack import e2e_db, fake_stack, fix_turns, job_checks, seed_task, swarmd  # noqa: F401
 from tests.test_agents import agent_image  # noqa: F401 - fixture
+from tests.test_e2e_swarm import CHECKS, FIRST, Swarm, checked, work
 
 pytestmark = [pytest.mark.docker, pytest.mark.slow]
 
@@ -154,6 +155,39 @@ def test_sigkill_while_an_agent_container_runs(swarmd, fake_stack, tmp_path, san
     with dbmod.connect(swarmd.database_url) as conn:
         n = conn.execute("SELECT count(*) AS n FROM usage_events WHERE attempt_id = %s", (first,)).fetchone()["n"]
     assert n == 1   # the one request the killed session made is billed
+
+
+@pytest.mark.parametrize("point", (*faults.ROUND_POINTS, "while the checker works"))
+def test_crash_while_a_round_is_put_together_or_checked(point, swarmd, fake_stack, tmp_path):  # noqa: F811
+    """Two parts, put together by code, then a checker: killed in the middle, it ends like one that was not. Whatever was
+    lost is done once more, and nothing of it is there twice."""
+    (folder := tmp_path / "shop").mkdir()
+    (folder / "README.md").write_text("# Shop\n")
+    s = Swarm(swarmd, fake_stack, folder, ("claude", "main"))
+    s.routes("Make a shop", "Two do it.", **work(("new", "The front"), ("new", "The back")))
+    for name in ("front", "back"):
+        s.does(FIRST + f"The {name}", f"echo {name} > {name}.py", says="Done.")
+    s.does(CHECKS, *(["sleep 240"] if point not in faults.ROUND_POINTS else []), says=checked("It has no index page."))
+    if point in faults.ROUND_POINTS:
+        swarmd.proc.kill()
+        swarmd.proc.wait(30)
+        swarmd.start(SWARM_FAULT=f"after:{point}")
+        job_id = s.say("Make a shop")["job_id"]
+        assert _wait_for_death(swarmd, job_id), f"fault point {point} was never reached:\n{swarmd.dump(job_id)}"
+        assert swarmd.proc.returncode == faults.EXIT_CODE, swarmd.tail()
+    else:
+        job_id = s.say("Make a shop")["job_id"]
+        s.until(lambda: any(CHECKS in q["body"] for q in fake_stack.requests()), 240)
+        swarmd.proc.kill()
+        swarmd.proc.wait(30)
+        s.does(CHECKS, says=checked("It has no index page."))
+        fake_stack.script(cases=s.cases)
+    swarmd.start()
+    d = s.end(job_id)
+    assert (s.file(d, "front.py"), s.file(d, "back.py")) == ("front\n", "back\n") and d["card"]["risks"] == ["It has no index page."]
+    states = {role: [a["state"] for a in d["attempts"] if a.get("role") == role and a["kind"] in ("explore", "merge")] for role in ("work", "merge", "check")}
+    again = {"merge": "merge", "while the checker works": "check"}.get(point)
+    assert states == {"work": ["succeeded"] * 2, **{r: ["lost"] * (r == again) + ["succeeded"] for r in ("merge", "check")}}
 
 
 def _running_session(swarmd, fake_stack, tmp_path):  # noqa: F811

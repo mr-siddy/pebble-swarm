@@ -33,6 +33,8 @@ class SessionRecord:
     duration_s: float = 0.0
     said: str = ""                   # its final message
     agent: UUID | None = None        # the one of the project's agents whose turn it was (swarm.team)
+    conflicts: tuple[str, ...] = ()  # role merge: files in which the parts do not fit together
+    rebuild: str = ""                # role merge: the end of what the build printed, if it failed on the parts put together
     proof_digest: str | None = None  # the hidden tests it left (swarm.proof)
 
 
@@ -198,6 +200,7 @@ class WorkOrder:
     after: tuple[int, ...] = ()      # lanes it waited for
     log: str = ""                    # the project's log (swarm.findings): "" none of it | read | write, which is both
     about: tuple[str, ...] = ()      # the files its task is about: it hears at once what others find to fail there
+    proofs: tuple[int, ...] = ()     # role check: requirements whose hidden tests it may see, because they failed twice
 
 
 @dataclass(frozen=True)
@@ -206,6 +209,8 @@ class Merge:
     patches: tuple[str, ...]
     wave: int
     lane: int
+    starts: tuple[str | None, ...] = ()        # like WorkOrder.starts
+    said: str = ""                   # what those who made them said at the end, for the person
 
 
 @dataclass(frozen=True)

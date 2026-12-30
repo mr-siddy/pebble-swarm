@@ -23,6 +23,8 @@ pytestmark = pytest.mark.docker
 ROUTE, FIRST, NEXT, DIRECT, TOLD = ("The person writes now:\n\n", "Your task, from the swarm's orchestrator:\n\n", "Your next task, from the orchestrator:\n\n",
                                     "The person writes to you:\n\n", "The person writes to you while you work:\n\n")
 
+CHECKS, WHOLE = "You check what a swarm of coding agents made", "The parts of all agents are put together now"
+
 ROUTE_JSON = json.dumps(ROUTE)[1:-1]
 
 
@@ -32,6 +34,10 @@ def plan(says: str, **block) -> list[dict]:
 
 def work(*agents) -> dict:
     return {"do": "work", "agents": [{"name": n, "task": t} for n, t in agents]}
+
+
+def checked(*risks, says="I looked at it.") -> str:
+    return f"{says}\n\n```check\n{json.dumps({'risks': risks, 'proof_wrong': []})}\n```"
 
 
 def team(d) -> list[dict]:
@@ -172,42 +178,45 @@ def test_several_agents_do_parts_that_are_put_together(swarmd, fake_stack, tmp_p
     s.routes("Make a site", "Two do it.", **work(("new", "The front"), ("new", "The back")))
     s.does(FIRST + "The front", "echo \"title = 'front'\" > page.py; echo 1 > front.py", says="Front done.")
     s.does(FIRST + "The back", "echo \"title = 'back'\" > page.py; echo 2 > back.py", says="Back done.")
-    s.does("make one whole of it", "grep -c '<<<<<<<' page.py > seen.txt; echo \"title = 'both'\" > page.py", says="A whole site.")
+    s.does(WHOLE, "grep -c '<<<<<<<' page.py > seen.txt; echo \"title = 'both'\" > page.py", says="A whole site.")
+    s.does(CHECKS, "ls > there.txt; cat page.py", "echo broken > page.py; echo 1 > evil.py; command -v swarm-say swarm-note swarm-find || echo no commands", says=checked("It has no index page."))
     d = s.end(s.say("Make a site")["job_id"])
     assert (s.file(d, "page.py"), s.file(d, "front.py"), s.file(d, "back.py"), s.file(d, "seen.txt")) == ("title = 'both'\n", "1\n", "2\n", "1\n")
-    assert [a["name"] for a in team(d)] == ["Orchestrator", "Flint", "Opal", "Jasper"]
-    [joined] = [q for q in fake_stack.requests() if "- page.py" in q["body"]][:1]
+    assert [a["name"] for a in team(d)] == ["Orchestrator", "Flint", "Opal", "Flint", "Checker"]        # code put it together, and Flint settled it
+    [joined, *_] = [q for q in fake_stack.requests() if "- page.py" in q["body"]]
     assert "Front done." in joined["body"] and "Back done." in joined["body"]
-    whole = team(d)[-1]
-    [task] = [m for m in d["messages"] if m["kind"] == "task" and m["to"] == whole["id"]]
-    assert task["text"] == "put the parts together and check the whole, with Flint's and Opal's changes" and len(task["of"]) == 2
-    assert s.agents()["Jasper"]["joins"] == [s.agents()[n]["id"] for n in ("Flint", "Opal")]
+    [merge] = [a for a in d["attempts"] if a["kind"] == "merge"]
+    [task] = [m for m in d["messages"] if m["kind"] == "task" and m["to"] == merge["id"]]
+    assert task["text"].startswith("put the parts together") and len(task["of"]) == 2 and merge["state"] == "succeeded"
+    # what the checker did is gone, and what it thinks is only said
+    assert "evil.py" not in s.http.get(f"/jobs/{d['job_id']}/patches/{d['frozen_digest']}").text
+    assert d["card"]["risks"] == ["It has no index page."] and d["card"]["tag"] == "unproven" and team(d)[-1]["summary"] == "I looked at it."
+    assert any("no commands" in q["body"] for q in fake_stack.requests() if CHECKS in q["body"])
 
-    # the same three do the next round: one takes over from another, and the third goes on with its conversation to put it together
+    # the same two do the next round: one takes over from another
     s.routes("Add a shop", "Two of them.", do="work", agents=[{"name": "Flint", "task": "The cart"}, {"name": "Opal", "from": ["Flint"], "task": "The menu"}])
     s.does(NEXT + "The cart", "echo 3 > cart.py", says="Cart done.")
     s.does(NEXT + "The menu", "echo 4 > menu.py", says="Menu done.")
-    s.does("make one whole of it", "echo 5 > whole.py", says="A site with a shop.")
+    s.does(CHECKS, says=checked())
     d = s.end(s.say("Add a shop")["job_id"])
-    assert [a["name"] for a in team(d)][:1] + sorted(a["name"] for a in team(d)) == ["Orchestrator", "Flint", "Jasper", "Opal", "Orchestrator"]
-    assert (s.file(d, "cart.py"), s.file(d, "menu.py"), s.file(d, "whole.py")) == ("3\n", "4\n", "5\n")
+    assert [a["name"] for a in team(d)][:1] + sorted(a["name"] for a in team(d)) == ["Orchestrator", "Checker", "Flint", "Opal", "Orchestrator"]
+    assert (s.file(d, "cart.py"), s.file(d, "menu.py")) == ("3\n", "4\n") and d["card"]["risks"] == []
     ids = {a["name"]: a["id"] for a in team(d)}
     assert [(m["from"], m["to"], m["text"]) for m in d["messages"] if m["kind"] == "handover"] == [(ids["Flint"], ids["Opal"], "The front")]
     asked = [q["body"] for q in fake_stack.requests()]
     [took, *_] = [b for b in asked if "Flint worked on this before and hands it over to you" in b]
-    assert "Its last task: The front" in took and "It said at the end: Front done." in took and "front.py" in took and "Back done." in took
-    joined = [b for b in asked if "Menu done." in b and "make one whole of it" in b and "A whole site." in b]
-    assert joined and all("{conflicts}" not in b for b in joined)                                   # it remembers the first time
+    assert "Its last task: The front" in took and "It said at the end: A whole site." in took and "front.py" in took and "Back done." in took
     routed = [b for b in asked if "The person writes now" in b and "Add a shop" in b][-1]
-    assert "Its last tasks: The front" in routed and "Files it changed: front.py, page.py" in routed and "% full" in routed
+    assert "Its last tasks: The front" in routed and "Files it changed: seen.txt, front.py, page.py" in routed and "% full" in routed
 
     # and what one of them makes is checked by another, not by its maker
     s.routes("Add a blog", "Flint does.", **work(("Flint", "The blog")), check=True)
     s.does(NEXT + "The blog", "echo 6 > blog.py", says="Blog done.")
-    s.does("Another agent has done this already", "echo 7 > checked.py", says="The blog is right.")
+    s.does(CHECKS, "echo 7 > checked.py", says=checked("The blog has no dates.", says="The blog is right."))
     d = s.end(s.say("Add a blog")["job_id"])
-    assert [a["name"] for a in team(d)][:2] == ["Orchestrator", "Flint"] and team(d)[2]["name"] in ("Opal", "Jasper") and len(team(d)) == 3
-    assert (s.file(d, "blog.py"), s.file(d, "checked.py")) == ("6\n", "7\n") and sorted(s.agents()) == ["Flint", "Jasper", "Opal", "Orchestrator"]
+    assert [a["name"] for a in team(d)] == ["Orchestrator", "Flint", "Checker"] and d["card"]["risks"] == ["The blog has no dates."]
+    assert s.file(d, "blog.py") == "6\n" and "checked.py" not in s.http.get(f"/jobs/{d['job_id']}/patches/{d['frozen_digest']}").text
+    assert sorted(set(s.agents()) - {"Put together", "Checker"}) == ["Flint", "Opal", "Orchestrator"]
 
     # an answer of the orchestrator is the whole round; started anew, nobody knows anything
     s.routes("What is here?", "A site.", do="answer")
@@ -218,6 +227,27 @@ def test_several_agents_do_parts_that_are_put_together(swarmd, fake_stack, tmp_p
     d = s.end(s.say("What is here?")["job_id"], "no_candidate")
     assert "Make a site" not in fake_stack.requests()[-1]["body"]
     assert s.http.post(f"/chats/{s.id}/folder").json() == {"looked": True}
+
+
+def test_what_a_build_writes_is_built_anew_from_all_parts(swarmd, fake_stack, tmp_path):  # noqa: F811
+    folder = tmp_path / "page"
+    files = {"package.json": json.dumps({"name": "page", "private": True, "scripts": {"build": "node build.js"}}), "web/start.txt": "start\n",
+             "build.js": "const fs = require('fs'); fs.rmSync('app', {recursive: true, force: true}); fs.mkdirSync('app');\n"
+                         "const all = fs.readdirSync('web').sort(); fs.writeFileSync('app/index.html', all.join('+') + '\\n'); fs.writeFileSync(`app/v${all.length}.js`, 'js\\n');\n",
+             "app/index.html": "start.txt\n", "app/v1.js": "js\n"}
+    for path, text in files.items():
+        (folder / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / path).write_text(text)
+    s = Swarm(swarmd, fake_stack, folder, ("claude", "main"))
+    s.routes("Make a page", "Two do it.", **work(("new", "The front"), ("new", "The back")))
+    for name in ("front", "back"):
+        s.does(FIRST + f"The {name}", f"echo {name} > web/{name}.txt && npm run build && cat app/index.html", says=f"The {name} is done.")
+    s.does(CHECKS, "cat app/index.html", says=checked())
+    d = s.end(s.say("Make a page")["job_id"])
+    assert [a["name"] for a in team(d)] == ["Orchestrator", "Flint", "Opal", "Checker"]          # nobody had to settle anything
+    assert s.file(d, "app/index.html") == "back.txt+front.txt+start.txt\n" and s.file(d, "app/v3.js") == "js\n"
+    changed = s.http.get(f"/jobs/{d['job_id']}/patches/{d['frozen_digest']}").text
+    assert "app/v1.js" in changed and "app/v2.js" not in changed                                  # the old build is gone, and no part's own is left
 
 
 def test_questions_then_parts_that_build_on_each_other(swarmd, fake_stack, tmp_path):  # noqa: F811
@@ -238,12 +268,12 @@ def test_questions_then_parts_that_build_on_each_other(swarmd, fake_stack, tmp_p
     s.cases.insert(0, {"when": "Your plan cannot be carried out like this", "turns": plan("One does the cart, then one the page.", **good)})
     s.does(FIRST + "Write the cart", "echo 'def total(items): return 0' > cart.py", says="The cart is there.")
     s.does(FIRST + "Write the page", "sed 's/total/show/' cart.py > page.py; echo '# euros' >> cart.py", says="The page is there.")
-    s.does("make one whole of it", "cat cart.py page.py > seen.txt", says="A shop in euros.")
+    s.does(CHECKS, "cat cart.py page.py", says=checked())
     d = s.end(s.say("In euros, for me")["job_id"])
-    assert [a["name"] for a in team(d) if a["role"] != "proof"] == ["Orchestrator", "Orchestrator", "Opal", "Flint", "Jasper"]          # who is needed first starts first
+    assert [a["name"] for a in team(d) if a["role"] != "proof"] == ["Orchestrator", "Orchestrator", "Opal", "Flint", "Checker"]         # who is needed first starts first
     assert (s.file(d, "cart.py"), s.file(d, "page.py")) == ("def total(items): return 0\n# euros\n", "def show(items): return 0\n")
-    assert s.file(d, "seen.txt") == s.file(d, "cart.py") + s.file(d, "page.py")
     asked = [q["body"] for q in fake_stack.requests()]
+    assert any(CHECKS in b and "def show(items): return 0" in b for b in asked)                    # it saw the whole
     [routed, *_] = [b for b in asked if ROUTE_JSON + "In euros" in b]
     assert "- Which money?" in routed and "I need to know one thing." in routed
     [back, *_] = [b for b in asked if "Your plan cannot be carried out like this" in b]

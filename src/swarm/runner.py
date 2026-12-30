@@ -15,10 +15,10 @@ Threads. The step thread never runs Docker work longer than a container create/r
     connection: patch/handoff objects + job_artifacts, shadow usage (owner_subscription),
     finish_session (CAS; orphan if fenced), release of its remaining hold. A busy step thread
     therefore never lets a finished session's lease lapse into an orphan.
-  * checks (baseline, screen, final grade) run on background threads, as many as capacity.checks says;
-    their results are applied transactionally by a later step. A final grade's worker renews the
-    grade attempt's lease (GRADE_LEASE_S) every GRADE_RENEW_S, so a dead runner's grade attempt
-    expires within minutes rather than hours.
+  * checks (baseline, putting parts together, screen, final grade) run on background threads, as many as
+    capacity.checks says; their results are applied transactionally by a later step. A final grade and a merge are
+    attempts, too: their worker renews the lease (GRADE_LEASE_S) every GRADE_RENEW_S, so an attempt of a dead
+    runner expires within minutes rather than hours.
   * the command of a note (swarm.findings) runs again on a thread of its own, one at a time and only while there is no
     check: no round waits for it, and what a restart cuts off is tried again or stays unproven.
   Every step also sweeps expired leases (leases.sweep). Its idle bound is the longest session
@@ -33,7 +33,7 @@ Transitions, first applicable wins (job state -> what `step` does):
                                                     cancelled if a cancel was requested)
   open      cancel requested                     -> settling   (reason "cancelled")
             now >= deadline                      -> settling   (reason "deadline_passed")
-            running explore attempt with no thread in this process -> fence ("untracked")
+            running explore or merge attempt with no thread in this process -> fence ("untracked")
             release the remaining hold of finished explore attempts (settled reservations)
             no baseline: install what the project needs (swarm.environment) and run it, in the background;
               apply it when done. 3 consecutive errors
@@ -54,6 +54,8 @@ Transitions, first applicable wins (job state -> what `step` does):
               Freeze(d)                          -> grading + grade task for d, and the job's other
                                                     running sessions fenced ("superseded"), in one
                                                     transaction; then their containers removed
+              Merge                              -> merge task + dispatch, in the background: put the
+                                                    parts together, build anew what a build writes
               WorkOrder (also a short one that wakes an agent to answer another, role reply)
                                                  -> explore task + dispatch (one transaction),
                                                     start the session thread (if sources.choose
@@ -90,17 +92,18 @@ import logging
 import threading
 import time
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from uuid import UUID
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import (agents, attached, bill, capacity, chats, crew, environment, faults, findings, gate, jobs, leases, ledger, metering, orchestrator,
-                   proof, receipts, requirements, scheduler, session, settlement, sources, store, strategies, strategy, talk, team)
+from swarm import (agents, attached, bill, capacity, chats, checking, crew, environment, faults, findings, gate, jobs, leases, ledger, metering, names,
+                   orchestrator, proof, receipts, requirements, scheduler, session, settlement, sources, store, strategies, strategy, talk, team)
 from swarm import grader as grader_mod
 from swarm.agents import AGENT_IMAGE
 from swarm.config import instance_id
@@ -109,7 +112,7 @@ from swarm.grader import Baseline, GradeResult, Stage
 from swarm.objects import ObjectStore
 from swarm.session import SessionResult, SessionSpec
 from swarm.tasks import Task, load_task
-from swarm.views import BaselineRecord, Freeze, Stop, Wait, WorkOrder
+from swarm.views import BaselineRecord, Freeze, JobView, Merge, Stop, Wait, WorkOrder
 
 log = logging.getLogger("swarm.runner")
 
@@ -120,6 +123,7 @@ GRADE_RENEW_S = 60
 SWEEP_GRACE_S = 300               # leases.sweep idle bound = max session timeout + this
 MAX_GRADE_ATTEMPTS = 2
 WEB_AGAIN_S = 600                 # images that could not be made are not tried again before this
+WRITES_TESTS = ("proof", "check")
 MAX_SCREEN_TRIES = 3              # a screen error is retried twice, then stored
 MAX_BASELINE_ERRORS = 3           # consecutive baseline errors before baseline_error
 MAX_ERRORS = 100                  # Runner.errors keeps the last MAX_ERRORS step failures
@@ -128,6 +132,7 @@ DEFAULT_MAX_TURNS = 200
 SUMMARY_CHARS = 4096
 PLAN_CHARS = 40_000               # of the orchestrator's final message, which has everybody's tasks in it
 ERROR_CHARS = 1000
+MARKED_SHOWN = 5                  # files with two versions, in the reason
 
 # outcome_reason values written by this runner's set_state calls
 R_CANCELLED = "cancelled"
@@ -185,7 +190,8 @@ class _Running:
     resumed: bool = False                  # it went on with its conversation
     stop: threading.Event = field(default_factory=threading.Event)
     use: crew.Use = crew.Use("")            # the model it runs with, and who chose it
-    asked: tuple[int, ...] = ()             # role proof: the requirements it writes tests for
+    proofs: tuple[int, ...] = ()            # role check: the requirements whose tests it was shown
+    asked: tuple[int, ...] = ()             # roles proof and check: the requirements it may write tests for
     tests: dict[str, bytes] = field(default_factory=dict)      # and those of before that stay as they are
     web: bool = False                       # the project serves a page
 
@@ -194,7 +200,7 @@ class _Running:
 class _Check:
     future: Future
     job_id: UUID
-    kind: str                     # baseline | screen | trial | proofs | grade
+    kind: str                     # baseline | merge | screen | trial | tests | proofs | grade
     digest: str | None = None
     attempt_id: UUID | None = None
     epoch: int | None = None
@@ -443,8 +449,10 @@ class Runner:
 
     # ---- background checks ----
 
-    def _in_flight(self) -> int:
-        return sum(1 for c in self._checks.values() if not c.future.done())
+    def _in_flight(self, grades: UUID | None = None) -> int:
+        """`grades`: for the final check of this job. What still runs of its other checks no longer matters, and could take longer
+        than there is time left."""
+        return sum(1 for c in self._checks.values() if not c.future.done() and c.job_id != grades)
 
     def _check_workers(self) -> int:
         if self.config.check_workers is not None:
@@ -453,7 +461,7 @@ class Runner:
 
     def _submit_check(self, key: tuple, check_fn: Callable[[], Any], **kw: Any) -> bool:
         """Start a background check unless all check workers are busy. True if started."""
-        if self._in_flight() >= self._check_workers():
+        if self._in_flight(key[1] if key[0] == "grade" else None) >= self._check_workers():
             return False
         future = _spawn(f"swarm-{key[0]}", check_fn)
         future.add_done_callback(lambda _f: self._wake.set())
@@ -507,6 +515,9 @@ class Runner:
                 return False
         elif not rec.ok:
             return store.set_state(self.conn, job_id, "open", "settling", reason=R_BASELINE)
+        if (c := self._done_check(("merge", job_id))) is not None:
+            self._apply_merge(job_id, c)
+            return True
         screening = self._screen_step(job_id, task)
         if screening is not None:
             return screening
@@ -524,7 +535,8 @@ class Runner:
             if self._trial_step(job_id, task, view):
                 return True
             view = self._writer(job, view, now)
-            view = self._proofs_step(job_id, task, view)
+            view = self._checkers_step(job_id, task, view)
+            view = view and self._proofs_step(job_id, task, view)
             if view is None:
                 return True
         while True:
@@ -553,7 +565,9 @@ class Runner:
         if isinstance(decision, Stop):
             return store.set_state(self.conn, job_id, "open", "settling", reason=decision.reason)
         if isinstance(decision, Freeze):
-            return self._freeze(job_id, decision.digest)
+            return self._freeze(job_id, decision.digest, view)
+        if isinstance(decision, Merge):
+            return self._start_merge(job_id, task, decision, now)
         assert isinstance(decision, WorkOrder)
         project = self._project(job_id, task)
         need = capacity.learned(self.conn, source.name) + int(project * capacity.COPY)
@@ -574,7 +588,7 @@ class Runner:
             return next((s for s in available if s.name == member.source and s.name not in blocked and not sources.busy(s, running)), None)
         if order.role == "proof":
             return sources.another(available, order.other_than, blocked, running)
-        role = "work" if order.role == "route" else order.role
+        role = "work" if order.role in ("route", "check") else order.role
         chat_id = self._chat(job["id"]) if view.swarm is not None else None
         at = {s.name: crew.kind_of(s) for s in available}
         on = self._own_pick(chat_id, member, order).on if chat_id is not None else ""
@@ -643,7 +657,7 @@ class Runner:
     def _sessions_of(self, job_id: UUID) -> int:
         return sum(1 for r in self._sessions.values() if r.job_id == job_id and not r.future.done())
 
-    def _freeze(self, job_id: UUID, digest: str) -> bool:
+    def _freeze(self, job_id: UUID, digest: str, view: JobView) -> bool:
         """Freeze the finalist and stop the job's other sessions: their output can no longer
         count, so they must not go on spending."""
         superseded = []
@@ -651,6 +665,7 @@ class Runner:
             if not store.set_state(self.conn, job_id, "open", "grading"):
                 return False
             store.open_grade_task(self.conn, job_id, digest)
+            requirements.note_ends(self.conn, job_id, orchestrator.open_ends(view, digest, strategy.GRADE_MARGIN_S))
             for a in store.running_attempts(self.conn, job_id):
                 if leases.fence(self.conn, a["id"], "superseded"):
                     self.conn.execute("UPDATE attempts SET result = %s WHERE id = %s",
@@ -709,7 +724,7 @@ class Runner:
                              app=rec.detail.get("app"), generated=tuple(rec.detail.get("generated") or ()))
                     if rec is not None and rec.ok else None)
             patch = self.objects.get(digest)
-            if not self._submit_check(key, lambda p=patch, b=base: self.grader.grade(task, p, "screen", baseline=b, **self._envs(job_id, task, p)),
+            if not self._submit_check(key, lambda p=patch, b=base: self._judge(job_id, task, p, "screen", baseline=b),
                                       digest=digest):
                 break   # no free check worker: wait (never decide on an unscreened patch)
             started = True
@@ -718,6 +733,80 @@ class Runner:
         if pending or any(c.job_id == job_id and c.kind == "screen" for c in self._checks.values()):
             return False
         return None
+
+    def _judge(self, job_id: UUID, task: Task, patch: bytes, mode: str, **more: Any) -> GradeResult:
+        """What the grader says. A result in which somebody still has to choose between two versions is never good, and of that
+        nothing has to run."""
+        if marked := chats.unsettled(patch):
+            found = gate.build_candidate(grader_mod.repo_path(task), task.base_commit, patch, task.allowed_paths, task.protected)
+            if found.ok:
+                return GradeResult(mode, "rejected:gate", (Stage("gate", False, {
+                    "changes": [{"status": c.status, "path": c.path, "mode": c.new_mode} for c in found.changes], "conflicts": marked,
+                    "reason": f"two versions are left, and somebody has to choose, in {', '.join(marked[:MARKED_SHOWN])}"}),),
+                    grader_mod.evaluator_version(task, self._image_id(task)), "")
+        return self.grader.grade(task, patch, mode, **more, **self._envs(job_id, task, patch))
+
+    # ---- putting parts together ----
+
+    def _start_merge(self, job_id: UUID, task: Task, order: Merge, now: datetime) -> bool:
+        if self._in_flight() >= self._check_workers():
+            return False
+        try:
+            with self.conn.transaction():
+                task_id = jobs.add_task(self.conn, job_id, "merge", role="merge", lane=order.lane, wave=order.wave)
+                self.conn.execute("UPDATE tasks SET told = %s WHERE id = %s",
+                                  (Jsonb({"brief": "put the parts together", "joins": list(order.patches)}), task_id))
+                d = scheduler.dispatch(self.conn, task_id, "merge", 0, now, lease_s=GRADE_LEASE_S)
+        except scheduler.DispatchRefused as e:
+            log.warning("job %s: putting the parts together was refused (%s)", job_id, e.reason)
+            return False
+        faults.point("dispatch_commit")
+        return self._submit_check(("merge", job_id), lambda: self._merge_worker(job_id, task, order, d.attempt_id), attempt_id=d.attempt_id, epoch=d.epoch)
+
+    def _merge_worker(self, job_id: UUID, task: Task, order: Merge, attempt_id: UUID) -> tuple[bytes, dict[str, Any], list[str]]:
+        """(patch, result of the attempt, the patches it is made of)"""
+        with self._renewed(attempt_id):
+            t0 = time.monotonic()
+            repo, folders = grader_mod.repo_path(task), self._generated(job_id)
+            patch, conflicts = chats.merged_patch(repo, task.base_commit, [self.objects.get(d) for d in order.patches],
+                                                  [d and self.objects.get(d) for d in order.starts], folders)
+            printed = ""
+            if folders and not conflicts:       # with two versions in a file there is nothing to build
+                files, printed = self._rebuild(job_id, task, patch, folders)
+                if files is not None:
+                    patch = chats.with_folders(repo, task.base_commit, patch, folders, files)
+            return patch, {"ended_by": "completed", "cli_ok": True, "exit_code": 0, "duration_s": round(time.monotonic() - t0, 3),
+                           "summary": order.said[:SUMMARY_CHARS], "conflicts": conflicts, "rebuild": printed[-SUMMARY_CHARS:]}, list(order.patches)
+
+    def _generated(self, job_id: UUID) -> tuple[str, ...]:
+        """The folders that the project's own build writes."""
+        with connect(self.config.database_url) as conn:
+            rec = store.baseline(conn, job_id)
+        return tuple(rec.detail.get("generated") or ()) if rec is not None else ()
+
+    def _rebuild(self, job_id: UUID, task: Task, patch: bytes, folders: tuple[str, ...]) -> tuple[dict[str, bytes] | None, str]:
+        """What the build writes there now, or None and the end of what it printed."""
+        env = self._envs(job_id, task, patch).get("env")
+        if env is None:             # it needs nothing any more, so nothing is built either
+            return {}, ""
+        files, printed = self.grader.rebuild(task, patch, folders, env)
+        if files is None:
+            return None, printed.strip() or "It said nothing."
+        repo = grader_mod.repo_path(task)
+        left_out = chats.ignored(repo, chats.commit_patch(repo, task.base_commit, patch), files)
+        return {name: content for name, content in files.items() if name not in left_out}, ""
+
+    def _apply_merge(self, job_id: UUID, c: _Check) -> None:
+        out, exc = self._result(c)
+        if exc is not None:         # a lost attempt: it is tried once more
+            log.warning("job %s: the parts could not be put together: %r", job_id, exc)
+            self._fail_attempt(self.conn, c.attempt_id, "merge_error", exc)
+            return
+        patch, result, joined = out
+        digest = self.objects.put(patch)
+        store.put_artifact(self.conn, job_id, digest, "patch", joined, c.attempt_id)
+        faults.point("merge")
+        store.finish_session(self.conn, c.attempt_id, c.epoch, None, digest, None, result, self.clock())
 
     def _apply_screen(self, job_id: UUID, task: Task, c: _Check) -> None:
         g, exc = self._result(c)
@@ -773,6 +862,60 @@ class Runner:
             store.record_evidence(self.conn, job_id, c.digest, "proof", proof.TRIED, {
                 "states": {str(n): s for n, s in states.items()}, "wrong": sorted(wrong), "started": started, "log": said},
                 grader_mod.evaluator_version(task, self._image_id(task)))
+        faults.point("screen")
+
+    def _checkers_step(self, job_id: UUID, task: Task, view):
+        """Run what a checker wrote on the result it looked at. A test that shows a problem counts from then on like those of the
+        writer, so the result is held against it next. `view` as in `_proofs_step`."""
+        key = ("tests", job_id)
+        if c := self._done_check(key):
+            self._apply_checkers(job_id, task, c)
+            return None
+        if (new := proof.unseen(self.conn, job_id)) is None:
+            return view
+        if orchestrator.out_of_time(view, strategy.GRADE_MARGIN_S):
+            self._record_checkers(job_id, task, new["id"], b"", set(), checking.LATE)
+            return None
+        if key not in self._checks:
+            asked, text = proof.asked(self.conn, job_id), orchestrator.agreed_on(view)
+            self._submit_check(key, lambda: self._try_checkers(job_id, task, new, asked, text), digest=new["tests"], attempt_id=new["id"])
+        return orchestrator.held(view, {new["tests"]})
+
+    def _try_checkers(self, job_id: UUID, task: Task, new: dict, asked: tuple, text: str) -> tuple[bytes, set[int], set[int]]:
+        patch, tests = self.objects.get(new["result"]), self.objects.get(new["tests"])
+        env = self._proof_env(job_id, task, patch)
+        self._browser(task, env, proof.uses_page(proof.unpack(tests)))
+        return tests, *proof.shown(self.grader.prove(task, patch, tests, asked, env, runs=proof.RUNS), text)
+
+    def _apply_checkers(self, job_id: UUID, task: Task, c: _Check) -> None:
+        out, exc = self._result(c)
+        if exc is not None:
+            tries = self._note_proof_error(job_id, c.digest)
+            log.warning("job %s: tests of a checker failed to run (%d/%d): %r", job_id, tries, MAX_SCREEN_TRIES, exc)
+            if tries >= MAX_SCREEN_TRIES:
+                self._record_checkers(job_id, task, c.attempt_id, b"", set(), checking.NOT_RUN)
+            return
+        tests, problems, useless = out
+        words = {r.id: r.words for r in proof.asked(self.conn, job_id)}
+        self._record_checkers(job_id, task, c.attempt_id, tests, problems, *(checking.doubt(words[n]) for n in sorted(useless)))
+
+    def _record_checkers(self, job_id: UUID, task: Task, attempt_id: UUID, tests: bytes, problems: set[int], *risks: str) -> None:
+        """`risks`: what the person is told of the tests that decide nothing. Before those of the checker itself: these are certain."""
+        there = proof.unpack(tests) if problems else {}
+        kept = proof.pack({proof.name(n): there[n] for n in problems}, problems) if problems else None
+        digest = self.objects.put(kept) if kept else None
+        with self.conn.transaction():
+            if not self._still_open(job_id):
+                return
+            row = self.conn.execute("SELECT result FROM attempts WHERE id = %s FOR UPDATE", (attempt_id,)).fetchone()["result"]
+            if "shown" in row:
+                return
+            self.conn.execute("UPDATE attempts SET result = %s WHERE id = %s", (
+                Jsonb(row | {"shown": sorted(problems), "risks": [*risks, *(row.get("risks") or [])][:checking.RISKS]}), attempt_id))
+            if digest:
+                store.put_artifact(self.conn, job_id, digest, "proof", [], attempt_id, label="private")
+                store.record_evidence(self.conn, job_id, digest, "proof", proof.CONFIRMED, {"shown": sorted(problems)},
+                                      grader_mod.evaluator_version(task, self._image_id(task)))
         faults.point("screen")
 
     def _proofs_step(self, job_id: UUID, task: Task, view):
@@ -937,8 +1080,8 @@ class Runner:
         faults.point("reserve")
         try:
             with self.conn.transaction():
-                if order.role == "proof":           # no agent of the project: nobody can write to it, and it keeps no conversation
-                    use = crew.use(source, crew.Want(), team.picks(self.conn, chat_id), crew.Want())
+                if order.role in names.HELPERS:         # new each time, and no agent of the project: nobody can write to it
+                    use = crew.use(source, crew.Want(), team.picks(self.conn, chat_id) if chat_id is not None else {}, order.want)
                 elif chat_id is not None:
                     if member is None:
                         member = team.add(self.conn, chat_id, team.ORCHESTRATOR if order.role == "route" else team.WORKER, source.name, source.agent, order.nth)
@@ -971,7 +1114,7 @@ class Runner:
                 return False   # decide again once the sessions still running are done
             best = strategy.best_candidate(view)
             if best is not None:
-                return self._freeze(job_id, best.patch_digest)
+                return self._freeze(job_id, best.patch_digest, view)
             return store.set_state(self.conn, job_id, "open", "settling", reason=R_NO_CANDIDATE)
         faults.point("dispatch_commit")
 
@@ -982,6 +1125,7 @@ class Runner:
         resumed = member is not None and bool(member.session) and team.file(self.config.home, member).is_file()
         stop = threading.Event()
         written = self._tests_so_far(view, order) if order.role == "proof" else {}
+        asked = order.requirements if order.role == "proof" else tuple(r.id for r in proof.asked(self.conn, job_id)) if order.role == "check" else ()
         try:
             model = use.model
             if not model:
@@ -1004,16 +1148,17 @@ class Runner:
                 session_timeout_s=timeout_s,
                 idle_timeout_s=int(settings.get("idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)),
                 login_volume=sources.login_volume(self.instance, source.supplier) if login else None,
-                 size=size, usage=usage, stop=stop, env=(lambda tree: self._agents_env(job_id, task, tree)) if task.kind == "open" else None,
-                 tests=self._writes(job_id, task, order, written) if order.role == "proof" else None,
-                 talk=self._conversation(member, job_id, d.attempt_id, resumed, order) if member else None)
+                size=size, usage=usage, stop=stop, env=(lambda tree: self._agents_env(job_id, task, tree)) if task.kind == "open" else None,
+                tests=self._writes(job_id, task, order, asked, written) if order.role in WRITES_TESTS else None,
+                talk=self._conversation(member, job_id, d.attempt_id, resumed, order) if member else None,
+                given=attached.of_turn(self.conn, self.objects, chat_id, job_id) if chat_id is not None and order.role == "check" else {})
         except Exception as e:  # noqa: BLE001 - a session that cannot start is a lost session
             log.exception("job %s: cannot start session", job_id)
             self._fail_attempt(self.conn, d.attempt_id, "session_error", e)
             return True
         r = _Running(Future(), job_id, d.attempt_id, d.epoch, order.parent_digest, owner,
                      sources.PROVIDERS[source.agent], order.role, source.name, source.supplier if login else "", order.handoff, usage,
-                     member=member, resumed=resumed, stop=stop, use=use, asked=order.requirements if order.role == "proof" else (),
+                     member=member, resumed=resumed, stop=stop, use=use, proofs=order.proofs, asked=asked,
                      tests={f: t for f, (t, ready) in written.items() if ready}, web=view.swarm is not None and self._served(job_id, task) is not None)
         self._sessions[d.attempt_id] = r
         r.future = _spawn(f"swarm-session-{d.attempt_id.hex[:8]}", self._session_thread, r, spec)
@@ -1026,9 +1171,13 @@ class Runner:
         old = proof.unpack(self.objects.get(view.proof.digest)) if view.proof and view.proof.digest else {}
         return {proof.name(n): (t, n not in view.proof.wrong) for n, t in old.items()}
 
-    def _writes(self, job_id: UUID, task: Task, order: WorkOrder, written: dict[str, tuple[bytes, bool]]) -> session.HiddenTests:
-        start = self._served(job_id, task)
-        return session.HiddenTests(tuple(proof.name(n) for n in order.requirements), {
+    def _writes(self, job_id: UUID, task: Task, order: WorkOrder, asked: tuple[int, ...], written: dict[str, tuple[bytes, bool]]) -> session.HiddenTests:
+        """The folder for tests. A checker finds there also those it is to judge, under names that are not taken from it."""
+        start, seen = self._served(job_id, task), {}
+        for nth, digest in enumerate(proof.of_round(self.conn, job_id) if order.proofs else (), 1):
+            there = proof.unpack(self.objects.get(digest))
+            seen |= {proof.shown_as(n, nth): there[n] for n in order.proofs if n in there}
+        return session.HiddenTests(tuple(proof.name(n) for n in asked), seen | {
             "conftest.py": proof.SCRIPT.encode(), "proof.json": receipts.canonical_json({"start": start.command, "url": start.url} if start else {}),
             **{f: t for f, (t, _) in written.items()}})
 
@@ -1052,7 +1201,7 @@ class Runner:
     def _joined(self, job_id: UUID, task: Task, order: WorkOrder) -> WorkOrder:
         """Put several results together, as one patch that a session can start from."""
         patch, conflicts = chats.merged_patch(grader_mod.repo_path(task), task.base_commit, [self.objects.get(d) for d in order.join],
-                                              [d and self.objects.get(d) for d in order.starts])
+                                              [d and self.objects.get(d) for d in order.starts], self._generated(job_id))
         digest = self.objects.put(patch)
         store.put_artifact(self.conn, job_id, digest, "patch", list(order.join), None)
         return replace(order, parent_digest=digest, prompt=orchestrator.with_conflicts(order.prompt, conflicts), again=orchestrator.with_conflicts(order.again, conflicts))
@@ -1081,8 +1230,8 @@ class Runner:
         now = self.clock()
         if r.member is not None:         # what was said is kept also if the rest does not count
             self._keep_conversation(conn, r, res)
-        # a planner's code changes are never a candidate: only its plan (HANDOFF.md) is kept; the orchestrator
-        # and one that answers another only read
+        # a planner's code changes are never a candidate: only its plan (HANDOFF.md) is kept; the orchestrator,
+        # one that answers another and a checker only read
         keep = r.role == "work" and bool(res.patch.strip())
         patch_digest = self.objects.put(res.patch) if keep else None
         handoff_digest = self.objects.put(res.handoff.encode()) if res.handoff and (r.handoff or r.role == "plan") else None
@@ -1092,7 +1241,7 @@ class Runner:
         if handoff_digest is not None:
             store.put_artifact(conn, r.job_id, handoff_digest, "handoff",
                                [patch_digest] if patch_digest else [], r.attempt_id)
-        tests = proof.pack(res.tests | r.tests, r.asked) if r.role == "proof" and res.tests else None       # all else it changed is thrown away
+        tests = proof.pack(res.tests | r.tests, r.asked) if r.role in WRITES_TESTS and res.tests else None       # all else it changed is thrown away
         proof_digest = self.objects.put(tests) if tests else None
         if proof_digest is not None:
             store.put_artifact(conn, r.job_id, proof_digest, "proof", [], r.attempt_id, label="private")
@@ -1101,6 +1250,11 @@ class Runner:
             self._record_shadow(conn, r, res)
         result = {"ended_by": res.ended_by, "cli_ok": res.cli.ok, "exit_code": res.exit_code,
                   "duration_s": round(res.duration_s, 3), "summary": res.cli.summary[:PLAN_CHARS if r.role == "route" else SUMMARY_CHARS]}
+        if r.role == "check":
+            found, unfinished = checking.read(res.cli.summary), not res.cli.ok or res.ended_by != "completed"
+            result |= {"summary": checking.words(res.cli.summary)[:SUMMARY_CHARS], "risks": [*[checking.UNFINISHED] * unfinished, *found.risks][:checking.RISKS]}
+            if wrong := {n: why for n, why in found.wrong.items() if n in r.proofs}:      # of a test it has not seen it can say nothing
+                result |= {"proof_wrong": sorted(wrong), "proof_why": {str(n): why for n, why in wrong.items()}}
         if res.left_out:
             result["left_out"] = res.left_out
         if res.environment:
@@ -1196,12 +1350,12 @@ class Runner:
         return changed
 
     def _fence_untracked(self, job_id: UUID) -> bool:
-        """A running explore attempt with no session thread here (e.g. a crash between dispatch and
+        """A running explore or merge attempt with no thread here (e.g. a crash between dispatch and
         thread start, before recover() ran) can never finish: fence it. Safe only because this
         runner holds the database's runner lock (no other runner owns attempts)."""
         changed = False
         for a in store.running_attempts(self.conn, job_id):
-            if a["kind"] == "explore" and a["id"] not in self._sessions:
+            if a["kind"] in ("explore", "merge") and not self._owned(a["id"]):
                 changed |= leases.fence(self.conn, a["id"], "untracked")
                 self._remove_container(a["id"], a["kind"])
         return changed
@@ -1299,7 +1453,7 @@ class Runner:
         rows = self.conn.execute(
             """
             SELECT a.output_digest, min(a.created_at) AS first FROM attempts a JOIN tasks t ON t.id = a.task_id
-            WHERE a.job_id = %s AND t.kind = 'explore' AND a.state = 'succeeded' AND a.output_digest <> ''
+            WHERE a.job_id = %s AND t.kind IN ('explore', 'merge') AND a.state = 'succeeded' AND a.output_digest <> ''
               AND NOT EXISTS (SELECT 1 FROM evidence e
                               WHERE e.job_id = a.job_id AND e.artifact_digest = a.output_digest
                                 AND e.stage = 'screen')
@@ -1354,7 +1508,7 @@ class Runner:
                 log.warning("job %s: cannot re-hold the grading reserve (%s)", job_id, e)
                 return store.set_state(self.conn, job_id, "grading", "settling", reason=R_GRADER_UNAVAILABLE)
             faults.point("rehold")
-        if self._in_flight() >= self._check_workers():
+        if self._in_flight(job_id) >= self._check_workers():
             return False   # no free check worker: dispatch later (the deadline check above still applies)
         task_id = store.open_grade_task(self.conn, job_id, frozen)
         try:
@@ -1378,19 +1532,22 @@ class Runner:
 
     def _grade_worker(self, task: Task, patch: bytes, attempt_id: UUID, job_id: UUID, known: tuple[proof.Proofs, str | None]) -> tuple[GradeResult, float]:
         """Run the final grade, with the hidden tests; renew the grade attempt's lease meanwhile."""
-        stop = threading.Event()
-        renewer = threading.Thread(target=self._renew_grade_lease, args=(attempt_id, stop),
-                                   name=f"swarm-grade-renew-{attempt_id.hex[:8]}", daemon=True)
-        renewer.start()
-        try:
+        with self._renewed(attempt_id):
             t0 = time.monotonic()
-            g = self.grader.grade(task, patch, "final", **self._envs(job_id, task, patch))
+            g = self._judge(job_id, task, patch, "final")
             p, failed = known
             if p.asked and g.verdict in proof.PROVABLE:
                 g = self._final_proofs(g, job_id, task, patch, p)
             if failed and not g.verdict.startswith("rejected:"):
                 g = replace(g, verdict=failed, stages=(*g.stages, Stage("screen", False, {"verdict": failed, "reason": "it failed before, and does not now"})))
             return g, time.monotonic() - t0
+
+    @contextmanager
+    def _renewed(self, attempt_id: UUID) -> Iterator[None]:
+        stop = threading.Event()
+        threading.Thread(target=self._renew_lease, args=(attempt_id, stop), name=f"swarm-renew-{attempt_id.hex[:8]}", daemon=True).start()
+        try:
+            yield
         finally:
             stop.set()
 
@@ -1403,7 +1560,7 @@ class Runner:
         verdict = proof.verdict(g.verdict, detail["requirements"])
         return replace(g, verdict=verdict, stages=(*g.stages, Stage("proof", verdict != "rejected:proof", detail)))
 
-    def _renew_grade_lease(self, attempt_id: UUID, stop: threading.Event) -> None:
+    def _renew_lease(self, attempt_id: UUID, stop: threading.Event) -> None:
         conn = None
         try:
             while not stop.wait(GRADE_RENEW_S):
@@ -1412,11 +1569,11 @@ class Runner:
                 conn = conn or connect(self.config.database_url)
                 now = self.clock()
                 if not leases.renew(conn, attempt_id, now, GRADE_LEASE_S):
-                    log.warning("grade attempt %s lost its lease", attempt_id)
+                    log.warning("attempt %s lost its lease", attempt_id)
                     return
                 leases.record_progress(conn, attempt_id, now)
         except Exception:  # noqa: BLE001 - the lease then expires and the sweep fences it
-            log.exception("grade attempt %s: lease renewal failed", attempt_id)
+            log.exception("attempt %s: lease renewal failed", attempt_id)
         finally:
             if conn is not None:
                 conn.close()

@@ -205,6 +205,7 @@ class SessionSpec:
     usage: capacity.Usage = field(default_factory=capacity.Usage)    # written while it runs
     talk: Conversation | None = None
     stop: threading.Event = field(default_factory=threading.Event)   # set: end it, and keep only its conversation
+    given: dict[str, bytes] = field(default_factory=dict)      # without `talk`: what the person added to messages
     tests: HiddenTests | None = None
     env: Callable[[bytes], Env | None] | None = None     # what the project needs, for the tree it starts from (swarm.environment)
 
@@ -327,6 +328,8 @@ def _prepare(sandbox: DockerSandbox, handle: str, base_archive: bytes, spec: Ses
             sandbox.put_tree(handle, BIN, tar_bytes(commands, 0, frozenset(n for n in commands if not n.endswith(".json"))), 0)
             sandbox.root(handle, ["mkdir", "-m", "755", LOG])
             sandbox.root(handle, ["install", "-d", "-o", str(RUNNER_UID), "-g", str(RUNNER_UID), "-m", "700", OUTBOX])
+    elif spec.given:
+        sandbox.put_files(handle, attached.FOLDER, spec.given, 0)
     if path := _variables(spec, env).get("PATH"):       # Codex uses a login shell, and that sets PATH anew
         sandbox.root(handle, ["sh", "-c", 'cat > "$1" && chmod 644 "$1"', "sh", f"{HOME}/.profile"], stdin=f"export PATH={path}\n".encode())
     for path, target in spec.run.links.items():

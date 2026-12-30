@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from swarm import chats, grader, ledger, orchestrator, proof, requirements, store, team
+from swarm import chats, grader, ledger, names, orchestrator, proof, requirements, store, team
 from swarm.agents import CliResult
 from swarm.db import connect
 from swarm.grader import GradeResult, Stage
@@ -34,36 +34,44 @@ class Tests(FakeGrader):
 
 class Work:
     """`does[text]`: the files that a session writes if this is in its task, or without one in its prompt; `says[text]`: how it ends.
-    The longest text counts. Whoever has a task and nothing to write writes something."""
+    The longest text counts. Whoever has a task and nothing to write writes something. `checks`: what each checker says and the
+    files it writes, one after the other; without them it finds nothing. `empty`: tasks at which nothing is written."""
 
     def __init__(self, folder: Path) -> None:
         self.folder, self.route, self.does, self.says, self.seen, self.lock = folder, [], {}, {}, [], threading.Lock()
+        self.checks: list[tuple[str, dict]] = []
+        self.empty: set[str] = set()
         self.tests, self.proofs = [], []            # the files that each turn of the test writer leaves (None: it fails), and its turns
 
     def __call__(self, sandbox, db_url, spec, clock=None, **kw):
         prompt = spec.run.argv[-1]
         with connect(db_url) as conn:
             r = conn.execute("SELECT t.role, t.source, t.lane, t.wave, t.told, t.agent_id FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.id = %s", (spec.attempt_id,)).fetchone()
-            name = team.get(conn, r["agent_id"]).name if r["agent_id"] else ""
+            name = team.get(conn, r["agent_id"]).name if r["agent_id"] else names.HELPERS[r["role"]]
+        assert (spec.talk is None) == (r["agent_id"] is None)
         if r["role"] == "proof":
             with self.lock:
                 self.proofs.append({"prompt": prompt, "found": dict(spec.tests.files), "talk": spec.talk, **r})
                 left = self.tests.pop(0) if self.tests else {}
             return SessionResult(b"thrown away", "", CliResult(left is not None, {}, "SECRET-WORDS"), 0, "completed", 1.0,
                                  tests={f: t.encode() for f, t in (left or {}).items()})
-        patch, said = b"", "Done."
+        patch, said, tests = b"", "Done.", {}
         with self.lock:
-            self.seen.append({"name": name, "prompt": prompt, "resumed": spec.talk.resume, **r})
+            self.seen.append({"name": name, "prompt": prompt, "resumed": bool(spec.talk and spec.talk.resume), "parent": spec.parent_patch, "found": dict(spec.tests.files) if spec.tests else {}, **r})
             if r["role"] == "route":
                 said = self.route.pop(0)
+            elif r["role"] == "check":
+                said, files = self.checks.pop(0) if self.checks else ("It is fine.", {})
+                patch, tests = self.patch(spec, files), {f.removeprefix(".proof/"): t.encode() for f, t in files.items() if f.removeprefix(".proof/") in spec.tests.names}
             else:
-                asked = r["told"].get("task") or ("" if "joins" in r["told"] else prompt)       # who joins changes nothing
+                asked = r["told"].get("task") if r["wave"] == 1 and r["told"].get("task") else prompt
                 files = self.of(self.does, asked)
-                patch = self.patch(spec, {f"{uuid4().hex}.txt": "1\n"} if files is None and r["wave"] == 1 else files or {})
+                patch = self.patch(spec, {f"{uuid4().hex}.txt": "1\n"} if files is None and r["wave"] == 1 and asked not in self.empty else files or {})
                 said = self.of(self.says, asked) or said
-        spec.talk.file.parent.mkdir(parents=True, exist_ok=True)
-        spec.talk.file.write_bytes(b"kept")
-        return SessionResult(patch, "", CliResult(True, {}, said, f"s-{uuid4()}"), 0, "completed", 1.0, True)
+        if spec.talk:
+            spec.talk.file.parent.mkdir(parents=True, exist_ok=True)
+            spec.talk.file.write_bytes(b"kept")
+        return SessionResult(patch, "", CliResult(True, {}, said, f"s-{uuid4()}"), 0, "completed", 1.0, True, tests)
 
     @staticmethod
     def of(what, prompt):
@@ -101,12 +109,18 @@ class Swarm:
         run(self.db, self.lab.runner, self.job, max_steps=2_000)
         assert self.lab.runner.errors == [] and ledger.check_invariants(self.db, UUID(self.job), settled=True) == []
         d = self.lab.client.get(f"/jobs/{self.job}/detail").json()
-        assert d["outcome"] == outcome, d
+        assert outcome in (None, d["outcome"]), d
         return d
 
     @property
     def wishes(self) -> list[dict]:
         return requirements.of_job(self.db, UUID(self.job))
+
+    @property
+    def merged(self) -> dict:
+        """What came of putting the parts together, as it is stored."""
+        return self.db.execute("SELECT a.result FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.job_id = %s AND t.kind = 'merge' AND a.state = 'succeeded'",
+                               (self.job,)).fetchone()["result"]
 
     def files(self, d) -> dict[str, str]:
         """The project with the result in it."""
@@ -145,7 +159,7 @@ def test_a_plan_is_written_down_once(swarm):
     plan = orchestrator.read(gives(part("other"), assumed=[]), ())
     requirements.keep(swarm.db, UUID(swarm.job), plan)                   # a runner that comes back
     assert requirements.agreed(swarm.db, UUID(swarm.job)) == rest and len(swarm.wishes) == 1
-    [_, told] = [a["told"] for a in d["attempts"] if a["kind"] == "explore" and a["role"] != "proof"]
+    [told] = [a["told"] for a in d["attempts"] if a["kind"] == "explore" and a["role"] == "work"]
     assert (told["area"], told["requirements"]) == (["server/**"], [1])
     assert swarm.db.execute("SELECT area FROM agents WHERE kind = 'worker'").fetchone()["area"] == ["server/**"]
 
@@ -164,7 +178,7 @@ def test_without_requirements_it_is_the_message(swarm):
 
 def test_a_plan_that_goes_back(swarm):
     d = swarm.round("Make a shop", gives(part("cart"), words="Make a bank"), gives(part("cart")))
-    assert swarm.who() == ["Orchestrator", "Orchestrator", "Flint"] and swarm.wishes[0]["words"] == "Make a shop" and d["outcome"] == "accepted"
+    assert swarm.who() == ["Orchestrator", "Orchestrator", "Flint", "Checker"] and swarm.wishes[0]["words"] == "Make a shop" and d["outcome"] == "accepted"
     back = swarm.work.seen[1]
     assert back["resumed"] and back["prompt"].startswith("Your plan cannot be carried out like this") and '"Make a bank"' in back["prompt"]
     swarm.round("Add tax", gives(part("tax"), words="nope"), gives(part("tax"), words="nope"))
@@ -177,7 +191,7 @@ def test_questions_and_their_answer(swarm):
     assert d["reason"] == "answered" and swarm.who() == ["Orchestrator"] and swarm.wishes == []
     assert [a["summary"] for a in d["attempts"] if a["kind"] == "explore"] == ["So be it.\n\n1. Which colour?\n2. For whom?"]
     swarm.round("Blue, for me", asks, gives(part("cart")))
-    assert swarm.who() == ["Orchestrator", "Orchestrator", "Flint"]
+    assert swarm.who() == ["Orchestrator", "Orchestrator", "Flint", "Checker"]
     assert "The last round ended with questions" in swarm.work.seen[0]["prompt"] and "do not ask again" in swarm.work.seen[1]["prompt"]
     assert swarm.wishes[0]["words"] == "Make a shop"                     # said before the questions
     first, second = swarm.now().rounds
@@ -189,23 +203,23 @@ def test_questions_and_their_answer(swarm):
 def test_what_an_agent_owns_and_a_full_memory(swarm):
     swarm.round("Make a shop", gives(part("back", area=["server/**"]), part("front", area=["web/**"])),
                 does={"Do the back.": {"server/a.py": "1\n"}, "Do the front.": {"web/a.ts": "1\n"}})
-    assert sorted(swarm.who()) == ["Flint", "Jasper", "Opal", "Orchestrator"]
+    assert sorted(swarm.who()) == ["Checker", "Flint", "Opal", "Orchestrator"]
     there = {a.name: a for a in swarm.now().agents}
     assert (there["Flint"].area, there["Flint"].files) == (("server/**",), ("server/a.py",)) and there["Opal"].files == ("web/a.ts",)
-    assert there["Jasper"].files == ()                                  # what it put together is theirs
+    assert sorted(there) == ["Flint", "Opal"]                            # who checks is no agent of the project
 
     d = swarm.round("Make a shop bigger", gives(part("more", area=["web/list/**"], why="a fresh look")))
-    assert swarm.who() == ["Orchestrator", "Opal"] and swarm.work.seen[1]["resumed"]
+    assert swarm.who() == ["Orchestrator", "Opal", "Checker"] and swarm.work.seen[1]["resumed"]
     assert swarm.work.seen[1]["told"]["why"].startswith("Opal has worked on these files") and [a["told"].get("why", "")[:4] for a in d["attempts"] if a.get("name") == "Opal"] == ["Opal"]
 
     before = swarm.db.execute("SELECT session FROM agents WHERE nth = 1 AND kind = 'worker'").fetchone()["session"]
     swarm.db.execute("INSERT INTO vitals (attempt_id, facts, updated_at) SELECT id, '{\"context\": 90, \"window\": 100}', now() FROM attempts "
                      "ON CONFLICT (attempt_id) DO UPDATE SET facts = EXCLUDED.facts")
     swarm.round("Make a shop blue", gives(part("blue", area=["web/**"])), says={"Do the blue.": "It is blue."})
-    [_, opal] = swarm.work.seen
+    _, opal, _ = swarm.work.seen
     assert opal["name"] == "Opal" and not opal["resumed"] and opal["told"]["fresh"] and "You are Opal" in opal["prompt"] and "full" in opal["told"]["why"]
     assert swarm.db.execute("SELECT session FROM agents WHERE nth = 1 AND kind = 'worker'").fetchone()["session"] not in ("", before)
-    assert len(swarm.lab.agents()) == 4
+    assert len(swarm.lab.agents()) == 3
 
 
 def test_nine_messages_to_a_small_project_need_few_agents(swarm):
@@ -228,8 +242,8 @@ def test_nine_messages_to_a_small_project_need_few_agents(swarm):
         n += 1
         d = swarm.round(text, gives(*some, words=text), does={p["task"]: {p["area"][0].replace("**", f"f{n}.txt"): f"{n}\n"} for p in some})
         assert len(swarm.files(d)) >= n
-    names = sorted(swarm.lab.agents())
-    assert len(names) == 1 + 4, names            # one for each side, who puts them together, and one for the README, which was nobody's
+    there = sorted(swarm.lab.agents())
+    assert len(there) == 1 + 3, there            # one for each side, and one for the README, which was nobody's
 
 
 # ---- one after the other ----
@@ -238,18 +252,18 @@ def test_a_part_starts_from_what_it_waited_for(swarm):
     d = swarm.round("Make a shop", gives(part("back", area=["server/**"]), part("front", area=["web/**"], after=["back"])),
                     does={"Do the back.": {"server/a.py": "1\n", "app.py": "x = 2\n"}, "Do the front.": {"web/a.ts": lambda p: p.parents[1].joinpath("server/a.py").read_text() + "2\n"}},
                     says={"Do the back.": "Cart is add(id)."})
-    assert swarm.who() == ["Orchestrator", "Flint", "Opal", "Jasper"]
+    assert swarm.who() == ["Orchestrator", "Flint", "Opal", "Checker"]
     _, back, front, whole = swarm.work.seen
     assert "Cart is add(id)." in front["prompt"] and "{conflicts}" not in front["prompt"] and front["told"]["after"] == [0]
-    assert swarm.files(d) == {"app.py": "x = 2\n", "server/a.py": "1\n", "web/a.ts": "1\n2\n"} and "changed the same lines" not in whole["prompt"]
-    assert {a.name: a.files for a in swarm.now().agents} == {"Flint": ("app.py", "server/a.py"), "Opal": ("web/a.ts",), "Jasper": ()}
+    assert swarm.files(d) == {"app.py": "x = 2\n", "server/a.py": "1\n", "web/a.ts": "1\n2\n"} and whole["parent"].count(b"+++ b/") == 3
+    assert {a.name: a.files for a in swarm.now().agents} == {"Flint": ("app.py", "server/a.py"), "Opal": ("web/a.ts",)}
 
 
 def test_each_change_is_put_in_once(swarm):
     """The second part changes the same lines again, and a third one is made beside them."""
     d = swarm.round("Make a shop", gives(part("back"), part("front", after=["back"]), part("text")),
                     does={"Do the back.": {"app.py": "x = 2\n"}, "Do the front.": {"app.py": "x = 3\n"}, "Do the text.": {"README.md": "Hi\n"}})
-    assert swarm.files(d) == {"app.py": "x = 3\n", "README.md": "Hi\n"} and "changed the same lines" not in swarm.work.seen[-1]["prompt"]
+    assert swarm.files(d) == {"app.py": "x = 3\n", "README.md": "Hi\n"} and swarm.merged["conflicts"] == []
 
 
 def test_a_part_that_waits_for_two(swarm):
@@ -266,7 +280,7 @@ def test_what_others_wait_for_is_repaired_first_and_the_second_time_anew(swarm):
                     does={"Do the back.": {"a.py": "WRONG 1\n"}, "Your result was tested": {"a.py": "WRONG 2\n"}, "look at it afresh": {"a.py": "good\n"},
                           "Do the front.": {"b.py": "b\n"}}, says={"Do the back.": "I tried one thing."})
     who = [(x["name"], x["wave"], x["lane"], x["resumed"]) for x in swarm.work.seen[1:]]
-    assert who == [("Flint", 1, 0, False), ("Flint", 1, 0, True), ("Flint", 1, 0, False), ("Opal", 1, 1, False), ("Jasper", 2, orchestrator.JOIN, False)]
+    assert who == [("Flint", 1, 0, False), ("Flint", 1, 0, True), ("Flint", 1, 0, False), ("Opal", 1, 1, False), ("Checker", 3, orchestrator.CHECK, False)]
     assert "I tried one thing." in swarm.work.seen[3]["prompt"] and "They are done" in swarm.work.seen[4]["prompt"]
     assert swarm.files(d) == {"app.py": "x = 1\n", "a.py": "good\n", "b.py": "b\n"}
 

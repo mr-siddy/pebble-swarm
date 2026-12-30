@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 from uuid import UUID, uuid4
 
 import psycopg
@@ -386,24 +386,96 @@ def same_files(repo: Path, a: str, b: str) -> bool:
     return _rev(repo, f"{a}^{{tree}}") == _rev(repo, f"{b}^{{tree}}")
 
 
-def merged_patch(repo: Path, base: str, patches: list[bytes], starts: Sequence[bytes | None] = ()) -> tuple[bytes, list[str]]:
+MARKS = (b"<<<<<<< one", b">>>>>>> other")      # around the two versions of what does not fit together (_merge_file)
+
+
+def merged_patch(repo: Path, base: str, patches: Sequence[bytes], starts: Sequence[bytes | None] = (), leave_out: Sequence[str] = ()) -> tuple[bytes, list[str]]:
     """Several results of the same base as one patch, and the files in which they do not fit together: those have both
     versions in them, with git's marks.
 
     `starts`: for each result the patch its work began with, if it did not begin with `base`. A patch is always the whole
     difference to `base`, so it has that in it, too; only what was changed since is taken from it, and nothing comes in twice.
-    So what one began with has to come before it."""
-    ours, conflicts = base, []
+    So what one began with has to come before it.
+
+    `leave_out`: folders that stay as in `base`, because a build writes them (`with_folders`)."""
+    def commit(patch: bytes) -> str:
+        made = commit_patch(repo, base, patch)
+        return _with(repo, base, made, leave_out, {k: x for k, x in _files(repo, base).items() if _below(k, leave_out)}) if leave_out else made
+    ours, conflicts = base, set()
     for p, start in zip(patches, starts or [None] * len(patches), strict=True):
-        theirs, began = commit_patch(repo, base, p), commit_patch(repo, base, start) if start else base
+        theirs, began = commit(p), commit(start) if start else base
+        if conflicts:               # one that began with both versions has settled what it changed
+            was, now = _files(repo, began), _files(repo, theirs)
+            conflicts = {c for c in conflicts if was.get(os.fsencode(c)) == now.get(os.fsencode(c))}
         if same_files(repo, ours, began):
             ours = theirs
             continue
         tree, found = merge(repo, began, ours, theirs)
-        conflicts += found
+        conflicts |= set(found)
         ours = _commit(repo, tree, [ours, theirs], "Put together")
-    patch = gate._git(repo, "diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", base, ours).stdout
-    return patch, sorted(set(conflicts))
+    patch = _difference(repo, base, ours)
+    return patch, sorted(conflicts | set(unsettled(patch)))
+
+
+def with_folders(repo: Path, base: str, patch: bytes, folders: Sequence[str], files: Mapping[str, bytes]) -> bytes:
+    """`patch` with nothing in these folders but `files`: what a build made anew."""
+    made = commit_patch(repo, base, patch)
+    was, now = _files(repo, made), {}
+    for name, content in files.items():
+        path = os.fsencode(name)
+        mode = was[path][0] if path in was and was[path][0] != "120000" else "100644"
+        now[path] = (mode, gate._git(repo, "hash-object", "-w", "--stdin", stdin=content).stdout.decode().strip())
+    return _difference(repo, base, _with(repo, base, made, folders, now))
+
+
+def ignored(repo: Path, commit: str, names: Collection[str]) -> set[str]:
+    """Those of these files that the project tells git to ignore, and that are not in `commit` all the same."""
+    there = _files(repo, commit)
+    new = [n for n in names if os.fsencode(n) not in there]
+    with tempfile.TemporaryDirectory(prefix="swarm-chat-") as tmp:
+        for path, (mode, sha) in there.items():
+            if os.path.basename(path) == b".gitignore" and mode != "120000":
+                to = Path(tmp) / os.fsdecode(path)
+                to.parent.mkdir(parents=True, exist_ok=True)
+                to.write_bytes(gate._git(repo, "cat-file", "blob", sha).stdout)
+        gate._git(Path(tmp), "init", "-q")
+        out = gate._git(Path(tmp), "check-ignore", "--no-index", "--stdin", "-z", stdin=b"\0".join(map(os.fsencode, new)), check=False)
+    return {os.fsdecode(n) for n in out.stdout.split(b"\0") if n}
+
+
+def unsettled(patch: bytes) -> list[str]:
+    """The files to which a patch adds one of MARKS."""
+    out, name, inside = [], "", False
+    for line in patch.split(b"\n"):
+        if line.startswith(b"diff --git "):
+            name, inside = "", False
+        elif not inside and line.startswith(b"+++ "):
+            name = os.fsdecode(line[4:].strip(b'"\t')).removeprefix("b/")
+        elif line.startswith(b"@@ "):
+            inside = True
+        elif inside and line[1:].rstrip(b"\r") in MARKS and line[:1] == b"+":
+            out.append(name)
+    return list(dict.fromkeys(out))
+
+
+def _below(path: bytes, folders: Sequence[str]) -> bool:
+    return any(path.startswith(os.fsencode(f) + b"/") for f in folders)
+
+
+def _with(repo: Path, base: str, commit: str, folders: Sequence[str], files: Mapping[bytes, tuple[str, str]]) -> str:
+    """`commit` with nothing in these folders but `files`."""
+    gone = [k for k in _files(repo, commit) if _below(k, folders) and k not in files]
+    with tempfile.TemporaryDirectory(prefix="swarm-chat-") as tmp:
+        env = {**IDENTITY, "GIT_INDEX_FILE": f"{tmp}/index"}
+        gate._git(repo, "read-tree", commit, env=env)
+        gate._git(repo, "update-index", "--add", "--replace", "-z", "--index-info", env=env, stdin=b"".join(
+            [b"0 " + b"0" * 40 + b"\t" + k + b"\0" for k in gone] + [f"{mode} {sha}\t".encode() + k + b"\0" for k, (mode, sha) in files.items()]))
+        tree = gate._git(repo, "write-tree", env=env).stdout.decode().strip()
+    return _commit(repo, tree, [base], "Accepted result")
+
+
+def _difference(repo: Path, base: str, commit: str) -> bytes:
+    return gate._git(repo, "diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", base, commit).stdout
 
 
 # ---------------------------------------------------------------- the task of a message
@@ -469,8 +541,8 @@ def rounds(conn: psycopg.Connection, chat_id: UUID, after: int = 0) -> list[dict
     for r in rows:
         said = conn.execute(
             "SELECT a.result->>'summary' AS s FROM attempts a JOIN tasks t ON t.id = a.task_id "
-            "WHERE a.job_id = %s AND t.kind = 'explore' AND t.role IN ('work', 'route') AND a.state = 'succeeded' "
-            "ORDER BY (a.output_digest = %s) DESC NULLS LAST, t.role = 'work' DESC, a.created_at DESC LIMIT 1",
+            "WHERE a.job_id = %s AND t.kind IN ('explore', 'merge') AND t.role IN ('work', 'route', 'merge') AND a.state = 'succeeded' "
+            "ORDER BY (a.output_digest = %s) DESC NULLS LAST, t.role <> 'route' DESC, a.created_at DESC LIMIT 1",
             (r["job_id"], r["finalist"])).fetchone()
         r["text"] = attached.noted(r["text"], r["files"], r["position"])
         r["answer"] = _plain((said and said["s"]) or "")

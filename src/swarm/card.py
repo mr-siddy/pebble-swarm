@@ -19,6 +19,7 @@ PATHS_SHOWN = 100
 WORDS_CHARS, WHY_CHARS = 1_200, 300
 RISKS_SHOWN = 10
 PNG = b"\x89PNG\r\n\x1a\n"
+UNDONE = "the part for this was not done"
 NOT_TRIED = {"look": "only you can tell", "test": "no proof was tried", "keeps": "no proof was tried"}
 
 
@@ -87,6 +88,7 @@ def _assumed(conn: psycopg.Connection, job_id: UUID) -> list[str]:
 
 def _requirements(conn: psycopg.Connection, job_id: UUID, proof: dict) -> list[dict]:
     seen, out = proof.get("requirements") or {}, []
+    undone = (requirements.agreed(conn, job_id).get("ends") or {}).get("undone") or ()
     for r in conn.execute("SELECT * FROM requirements WHERE job_id = %s ORDER BY number", (job_id,)).fetchall():
         own = seen.get(str(r["number"])) or {}
         state, why, later = r["state"], r["why"], r["settled_by"] not in (None, job_id)
@@ -94,6 +96,8 @@ def _requirements(conn: psycopg.Connection, job_id: UUID, proof: dict) -> list[d
             state, why = own.get("state") or UNPROVEN, own.get("why") or ""
         elif later:
             why = "a later message settled it" if state == PROVEN else "a later message took it up"
+        if state == UNPROVEN and r["number"] in undone:
+            why = UNDONE
         if state == UNPROVEN and not why:
             why = NOT_TRIED[r["proof"]]
         out.append({"n": r["number"], "words": _clip(r["words"], WORDS_CHARS), "proof": r["proof"], "expect": _clip(r["expect"], WORDS_CHARS),
@@ -104,7 +108,8 @@ def _requirements(conn: psycopg.Connection, job_id: UUID, proof: dict) -> list[d
 def _risks(conn: psycopg.Connection, job_id: UUID) -> list[str]:
     rows = conn.execute("SELECT a.result->'risks' AS said FROM attempts a JOIN tasks t ON t.id = a.task_id "
                         "WHERE a.job_id = %s AND t.role = 'check' AND a.state = 'succeeded' ORDER BY a.created_at, a.id", (job_id,)).fetchall()
-    return list(dict.fromkeys(x for r in rows for x in _texts(r["said"])))[:RISKS_SHOWN]
+    ends = _texts((requirements.agreed(conn, job_id).get("ends") or {}).get("risks"))       # first: these are certain
+    return list(dict.fromkeys([*ends, *(x for r in rows for x in _texts(r["said"]))]))[:RISKS_SHOWN]
 
 
 def _left_out(conn: psycopg.Connection, job_id: UUID) -> int:

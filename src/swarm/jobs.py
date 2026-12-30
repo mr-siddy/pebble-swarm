@@ -15,7 +15,7 @@ from swarm.strategies import ALL
 
 AGENTS = ("claude", "codex")
 AUTH_MODES = ("api", "owner_subscription")
-TASK_KINDS = ("baseline", "explore", "grade")
+TASK_KINDS = ("baseline", "explore", "merge", "grade")
 
 
 class InvalidJob(ValueError):

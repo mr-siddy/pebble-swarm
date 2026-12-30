@@ -71,6 +71,11 @@ def name(n: int) -> str:
     return f"test_r{n}.py"
 
 
+def shown_as(n: int, nth: int = 1) -> str:
+    """How a checker finds a test that it is to judge. `nth`: of the sets that count (of_round)."""
+    return f"hidden_r{n}{f'_{nth}' if nth > 1 else ''}.py"
+
+
 def testable(requirements: Iterable[Requirement]) -> tuple[Requirement, ...]:
     return tuple(r for r in requirements if r.proof in ("test", "keeps"))
 
@@ -309,6 +314,27 @@ def asked(conn: psycopg.Connection, job_id: UUID) -> tuple[Requirement, ...]:
     """What the plan of the round says is to be met."""
     return tuple(Requirement(r["number"], r["words"], r["proof"], r["expect"])
                  for r in conn.execute("SELECT number, words, proof, expect FROM requirements WHERE job_id = %s ORDER BY number", (job_id,)).fetchall())
+
+
+def shown(run: ProofRun, text: str) -> tuple[set[int], set[int]]:
+    """What a checker's tests say of the result it looked at: the requirements for which they show a problem, and those for which
+    they can decide nothing. A problem has to fail three times out of three, by an assertion, and not only because of a name that
+    is not in `text`, all that was agreed on. A test that passes shows that there is none."""
+    problems, useless = set(), set()
+    for n, runs in run.runs.items():
+        if all(x.kind == "failed" for x in runs) and len(runs) >= RUNS and all(named(m, text) for x in runs for m in x.names):
+            problems.add(n)
+        elif not runs or any(x.kind != "passed" for x in runs):
+            useless.add(n)
+    return problems, useless
+
+
+def unseen(conn: psycopg.Connection, job_id: UUID) -> dict[str, Any] | None:
+    """A checker's tests that did not run on its result yet: `id` of its attempt, `tests` and `result`, both digests."""
+    return conn.execute(
+        "SELECT a.id, a.result->>'proof_digest' AS tests, t.parent_digest AS result FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.job_id = %s "
+        "AND t.role = 'check' AND a.state = 'succeeded' AND a.result->>'proof_digest' IS NOT NULL AND a.result->'shown' IS NULL ORDER BY a.created_at, a.id LIMIT 1",
+        (job_id,)).fetchone()
 
 
 def stale(found: Mapping[str, Any], p: Proofs) -> bool:

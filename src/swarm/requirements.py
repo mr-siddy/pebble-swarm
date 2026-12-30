@@ -39,8 +39,15 @@ def of_job(conn: psycopg.Connection, job_id: UUID) -> list[dict[str, Any]]:
     return conn.execute("SELECT number AS n, words, proof, expect, state, why FROM requirements WHERE job_id = %s ORDER BY number", (job_id,)).fetchall()
 
 
+def note_ends(conn: psycopg.Connection, job_id: UUID, ends: dict[str, list]) -> None:
+    """What is left open in the result that is frozen (orchestrator.open_ends)."""
+    if ends:
+        conn.execute("UPDATE jobs SET plan = plan || %s WHERE id = %s AND plan IS NOT NULL", (Jsonb({"ends": ends}), job_id))
+
+
 def agreed(conn: psycopg.Connection, job_id: UUID) -> dict[str, Any]:
-    """The rest of the plan: `assumed`, `interfaces` with the names of the agents, `start` and `url`. {} if there was none."""
+    """The rest of the plan: `assumed`, `interfaces` with the names of the agents, `start` and `url`, and once there is a result
+    `ends`, if anything is left open: `undone` (requirements of parts that nobody did) and `risks`. {} if there was none."""
     r = conn.execute("SELECT plan FROM jobs WHERE id = %s", (job_id,)).fetchone()
     return {k: v for k, v in ((r and r["plan"]) or {}).items() if k != "owners"}
 

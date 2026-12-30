@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
+from uuid import UUID
 
 from swarm import crew, findings, talk
 from swarm.attached import clip as _clip, without
@@ -16,6 +17,7 @@ AGENTS_SHOWN = 30
 OTHERS_CHARS, DONE_CHARS = 12_000, 36_000      # for the tasks of all others, and for all that was done, in one prompt
 TEAM_CHARS, HANDED_CHARS = 24_000, 12_000      # for what all agents did, and for what is handed over to one
 WISHES_CHARS, AGREED_CHARS = 8_000, 16_000     # for what one has to meet, and for its interfaces
+FILES_NAMED, CHANGED_SHOWN, BUILD_CHARS = 20, 100, 2_000       # files of a failure, files a checker is told of, the end of a build's output
 
 
 def _others(view: JobView, parts: tuple[Part, ...], me: str = "") -> tuple[str, ...]:
@@ -54,7 +56,7 @@ How to decide:
 - An agent can take over from others: name them in "from". It then gets their last task and words, the files they changed and their notes, and they do nothing for it. Use this if the one who did the work before has another part or remembers nothing, or if another kind suits what comes next.
 - You also choose what each new agent is: its kind ("on"), and if the usual one does not fit the task, its "model" and "effort". Take a stronger model or more effort for what is hard, a faster one for what is simple. Leave out what does not matter. An agent that is there already keeps its kind. The kinds are good at different things, make different mistakes, and each has a limit of its own: with several new agents take some of each.
 - If it is not clear which way is right and trying is worth the cost, let two or more agents compete.
-- "check": true lets a second agent, of another kind if there is one, test the result before the person gets it. Use it for large or risky work with one agent; the work of several is always put together and tested by one more. Instead of true you can say who: {"on": "codex"}.
+- "check": true lets somebody who made none of it, of another kind if there is one, look for faults before the person gets the result. Use it for large or risky work with one agent; the work of several is always put together and checked. Instead of true you can say who: {"on": "codex"}.
 - If the person only wants the project started, let an agent look up how, or say it yourself if you know. Then the final message must end with one block like this: the command, and on the next line its address if it serves a page. Pebble Swarm offers to run it on the person's computer.
 ```run
 python3 -m app 8000
@@ -101,7 +103,7 @@ How to work:
 - If you are asked a question, answer it in your final message and leave the files alone. Otherwise put the result in files: only files are kept.
 - You may add tests, and change existing ones where the task calls for it. Your result is rejected if it runs fewer tests than the project does now, or if a test fails that passes now. Run them before you finish.
 - Your result is tested against what was asked.
-- It is checked in a container with Python 3.12, git and pytest, no network and no other packages. Tests you add must run there.
+- It is checked in a container with Python 3.12, git, pytest, Node and the packages that the project's package files name, and no network. Tests you add must run there. These packages are installed here already, and those for Python are read-only. If you need another one, add it to the project's package files: it is then installed for the test.
 - The person gets the files you changed, put into their own folder. Do not mention git commits or paths like /work/repo to them.
 - You work in a container that is deleted when you finish. A server you start here is only for your own checks: nobody else can open it. Stop it afterwards, and never tell the person that something is running or can be opened now.
 - If they ask to start or run the project, or if what you made is something to start, say how at the end of your final message, in exactly this form: one line with the command, then, if it serves a page, one line with its address.
@@ -384,56 +386,154 @@ def _each(room: int, of, most: int) -> int:
     return min(most, max(60, room // max(1, len(of))))
 
 
-def join_prompt(view: JobView, parts: tuple[Part, ...], results: list[SessionRecord | None], who: AgentView | None = None) -> str:
-    """`results`: what came of each part. `who`: an agent whose conversation goes on."""
-    done, much = [], _each(DONE_CHARS, parts, 1_500 + SAID_CHARS)
-    task, said = much * 2 // 3, min(SAID_CHARS, much // 3)
-    for p, s in zip(parts, results):
-        what = ("it was not done: do it" if s is None or not s.cli_ok and not s.patch_digest else
-                f"changes are in the project. The agent said: {talk.by_agent(_clip(s.said, said))}" if s.patch_digest else
-                f"no file was changed. The agent said: {talk.by_agent(_clip(s.said, said))}")
-        done.append(f"- {p.name}: {_clip(p.task, task)}\n  Now: {what}")
-    news = _news(view, who.name) if who else ""
-    return ((news + "\n\n" if news else "") + "Several agents each did a part of one request, at the same time and without seeing each other's work. Their changes were "
-            "put together, and that is what you find in the project.\n\n"
-            f"The person's request:\n\n{_request(view)}\n\nThe parts:\n" + "\n".join(done) + "\n\n{conflicts}"
-            "Your task: make one whole of it. Look for what does not fit together, run it and its tests, add what is missing for the "
-            "request and repair what is wrong. The person sees only your final message: describe the whole result.\n\n---\n\n"
-            + (AGAIN if who else HOW.format(start="The parts are already in it.")) + _say(_others(view, parts, who.name if who else "")))
-
-
 def with_conflicts(prompt: str, files: list[str]) -> str:
     """The runner knows them only once it has put the parts together."""
-    return prompt.replace("{conflicts}", "" if not files else "In these files the parts changed the same lines. Both versions are there, between "
-                          "<<<<<<< and >>>>>>>: settle each one.\n" + "\n".join(f"- {f}" for f in files) + "\n\n", 1)
+    return prompt.replace("{conflicts}", _marked(files), 1)
 
 
-def check_prompt(view: JobView, part: Part, last: SessionRecord, who: AgentView | None = None) -> str:
-    """`who`: an agent whose conversation goes on."""
-    if who:
-        news = _news(view, who.name)
-        asked = (news + "\n\n" if news else "") + (f"The person wrote to the swarm:\n\n{_clip(_request(view), 8_000)}\n\n"
-                                                    f"The task that came of it, from the orchestrator:\n\n{part.task}\n")
-    else:
-        asked = _asked(view, part)
-    return (asked + "\nAnother agent has done this already, and its result is in the project. It passes its tests, but those were written "
-            f"by the same agent, so they prove little. It said:\n\n{talk.quoted(_clip(last.said, 2_000))}\n\nYour task: go through the request point by point. Run the "
-            "result and see that each part is there and works. Add what is missing, repair what is wrong, and leave alone what is right. The person sees "
-            "only your final message: describe the whole result, not only what you changed.\n\n---\n\n"
-            + (AGAIN if who else HOW.format(start="The other agent's result is already in it.")) + _say(_others(view, (part,), who.name if who else "")))
+def _marked(files) -> str:
+    return "" if not files else ("In these files the parts changed the same lines. Both versions are there, between <<<<<<< and >>>>>>>: settle each one.\n"
+                                 + "\n".join(f"- {f}" for f in files) + "\n\n")
 
 
-def repair_prompt(view: JobView, plan: Plan, last: SessionRecord, tried: list[SessionRecord], goes_on: bool = False) -> str:
-    """`last` made what has to be repaired, and `tried` what was not right before that, oldest first."""
-    parts = plan.parts
-    say = _say(_others(view, parts, next((parts[s.lane].name for s in view.sessions if s.wave == 1 and s.role == "work" and s.agent == last.agent), "")))
-    why = "\n".join(failure(last))
-    text = f"Your result was tested and is not accepted yet:\n\n{why}\n\nRepair it. Your changes are in the project.\n\n---\n\n"
+def _states_of(s: SessionRecord) -> dict[int, dict]:
+    return {int(n): x for n, x in ((s.screen_metrics.get("proof") or {}).get("requirements") or {}).items()}
+
+
+def wrong_with(plan: Plan, s: SessionRecord) -> list[str]:
+    """Why a result is not good, for the agent that repairs it. Of a hidden test only which requirement it is about."""
+    if s.conflicts:
+        return ["the parts do not fit together in " + ", ".join(s.conflicts[:FILES_NAMED])]
+    if s.rebuild:
+        return ["the project cannot be built any more now that the parts are together", "it printed:\n" + talk.quoted(_clip(s.rebuild[-BUILD_CHARS:], BUILD_CHARS))]
+    return failure(s) or ["it does not do yet what was asked"]
+
+
+def named_files(text: str, known: set[str]) -> set[str]:
+    """The files that a failure names: those of `known`, also if they are named with the folders above, and others as they are."""
+    out = set()
+    for w in (w.removeprefix("./") for w in _named(text)):
+        out.add(next((f for f in known if w == f or w.endswith("/" + f)), w))
+    return out
+
+
+def _built(view: JobView) -> str:
+    """What a build writes is no agent's work, but it has to fit to it."""
+    folders = (view.baseline.detail.get("generated") if view.baseline else None) or ()
+    return f"What is in {_and([f'`{f}`' for f in folders])} is written by the project's build. Never settle or change it by hand: run the build again at the end.\n\n" if folders else ""
+
+
+def _parts_told(view: JobView, plan: Plan, who: UUID | None) -> str:
+    """Who was to do what, and what each said, for one that works on the whole."""
+    much, last = _each(DONE_CHARS, plan.parts, 1_500), {s.lane: s for s in view.sessions if s.wave == 1 and s.role == "work" and not s.lost}
+    out = []
+    for n, p in enumerate(plan.parts):
+        s = last.get(n)
+        out.append(f"- {p.name}{' (you)' if s and who and s.agent == who else ''}: {_clip(p.task, much * 2 // 3)}"
+                   + (f"\n  It said at the end: {talk.by_agent(_clip(s.said, much // 3))}" if s and s.said.strip() else ""))
+    return "What each was to do:\n" + "\n".join(out) + "\n\n"
+
+
+def _called(view: JobView, plan: Plan, who: UUID | None) -> str:
+    """The name in this round of the agent with this id."""
+    return next((plan.parts[s.lane].name for s in view.sessions if s.wave == 1 and s.role == "work" and s.agent == who and s.lane < len(plan.parts)), "")
+
+
+def finish_prompt(view: JobView, plan: Plan, n: int, made: SessionRecord | None, goes_on: bool = False) -> str:
+    """For a part of which nothing came. `made`: how its last turn ended."""
+    part = plan.parts[n]
+    ended = ("Your part of this changed no file." if made is not None and made.cli_ok else "Your part of this was not finished: your last turn ended without a result.") \
+        if goes_on else f"One part of it is still missing, and it is yours now. {part.name} had it, and nothing came of it."
+    others = replace(plan, parts=tuple(p for p in plan.parts if p is not part))
+    much = _each(OTHERS_CHARS, others.parts, 600)
+    text = (f"{ended} All the other parts are done and put together, and that is in the project now:\n" + "\n".join(f"- {p.name}: {_clip(p.task, much)}" for p in others.parts)
+            + f"\n\nThe person asked the swarm:\n\n{_clip(_request(view), 8_000)}\n\n{'Your task was' if goes_on else 'Your task'}:\n\n{part.task}\n{_yours(view, plan, part)}\n"
+            "Do it now, so that it fits to the rest, and leave what is right as it is. Your final message is for the person: describe the whole result, and if nothing had to change for this, say why.\n\n" + _built(view))
+    return text + "---\n\n" + (AGAIN if goes_on else HOW.format(start="The other parts are already in it.")) + _say(_others(view, plan.parts, part.name if goes_on else ""))
+
+
+CHECK = """\
+You check what a swarm of coding agents made for one person, before that person gets it. You made none of it. The result is in the project \
+in the current directory. You repair nothing: whatever you change is thrown away, so you can try everything. Nobody reads along, and you cannot ask.
+"""
+
+CHECK_RULES = """\
+How to check:
+- Take what the person asked for, one by one. Start the project or call the code, and see for yourself whether it is there and works, also with input nobody thought of. What agents said about it does not count.
+- Look at the changed files: is something broken that worked before, does it change what nobody asked for, is something only pretended?
+- Leave out taste, style, and what the person decided or was assumed.
+
+What you find counts only like this:
+- **A problem is a test that fails.** Write it in Python for pytest, in the folder `{folder}`, one file for each requirement it is about: `{folder}/test_r1.py` for requirement 1. Each test must fail now because of the problem and pass once that is repaired, whatever the code looks like inside: use only what the person's words or the agreed names and formats say. It is run three times on the result, in a container with no network, and only if it fails each time, with an assertion, does the work go back. An exception in the test itself does not count: look at the status and the format of an answer first, with `assert`. Each file is run alone and ends within a minute, and gives the same answer each time. Try it with `python3 -m pytest {folder}`. The agent that repairs it hears which requirement is not met, and never sees your test.
+- What worries you and you cannot show by a test is a risk. The person reads it as it is, and it stops nothing. So write one short, plain sentence for each, only what they should know, {risks} at most. None is fine.
+{wrong}
+{tools}
+End your final message with one block in exactly this form, also if both lists are empty:
+```check
+{{"risks": ["..."], "proof_wrong": {wrongs}}}
+```
+"""
+PROOF_FOLDER = ".proof"
+
+
+def check_prompt(view: JobView, plan: Plan, last: SessionRecord, twice: tuple[int, ...] = ()) -> str:
+    """`twice`: the requirements whose hidden tests failed on two results, one after the other. The runner puts those tests
+    into the folder for tests (proof.shown_as)."""
+    states, much = _states_of(last), _each(WISHES_CHARS, plan.requirements, 1_500)
+    asked = []
+    for r in plan.requirements:
+        now = states.get(r.id, {})
+        state = {"proven": "a test shows that this is met", "failed": "a test says that this is not met",
+                 "unproven": f"not proven{': ' + _clip(now['why'], 300) if now.get('why') else ''}"}.get(now.get("state", ""), "nothing shows yet whether this is met")
+        asked.append(f'- {r.id}. "{_clip(r.words, much)}"' + (f" It is met when: {_clip(r.expect, much)}" if r.expect else "") + " This must stay as it is." * (r.proof == "keeps")
+                     + (" Only the person can judge this." if r.proof == "look" else f" So far: {state}."))
+    out = [CHECK, f"The person asked:\n\n{_clip(_request(view), 16_000)}", "What that asks for, one by one:\n" + "\n".join(asked)]
+    if plan.assumed:
+        out.append("The person did not say this, so it was assumed:\n" + "\n".join(f"- {_clip(a, SAID_CHARS)}" for a in plan.assumed[:AGENTS_SHOWN]))
+    if plan.interfaces:
+        room = _each(AGREED_CHARS, plan.interfaces, 4_000)
+        out.append("This was agreed:\n" + "\n".join(f"- {x.name + ': ' if x.name and x.name != x.spec else ''}" + _clip(x.spec, room).replace("\n", "\n  ") for x in plan.interfaces))
+    if plan.start:
+        out.append(f"It should start with `{plan.start}`" + (f" and answer at {plan.url}" if plan.url else "") + ".")
+    if files := [c["path"] for c in (last.screen_metrics.get("gate") or {}).get("changes") or ()]:
+        out.append(f"The files that were changed: {', '.join(files[:CHANGED_SHOWN])}" + (f" and {len(files) - CHANGED_SHOWN} more" if len(files) > CHANGED_SHOWN else "") + ".")
+    out.append("Its build and the project's own tests are fine." if last.screen_verdict == "pass" else
+               "The tests of the project say:\n" + talk.quoted("\n".join(wrong_with(plan, last))))
+    if twice:
+        out.append(f"The hidden tests for {'requirement' if len(twice) == 1 else 'the requirements'} {_and([str(n) for n in twice])} failed on this result and on an earlier one. "
+                   f"Either the work is wrong or the test is, for example because it looks for a name that nobody agreed on. {'It is' if len(twice) == 1 else 'They are'} in "
+                   f"{_and([f'`{PROOF_FOLDER}/hidden_r{n}*.py`' for n in twice])}, and nobody else sees them: do not repeat what is in them.")
+    wrong = ("- If a hidden test is wrong, so that a result that does what the person asked fails it, say so in \"proof_wrong\" with the number of the requirement and why. "
+             "That does not prove the requirement: the person is told that nothing shows it. If the test is right, leave it out there.\n") if twice else ""
+    rules = CHECK_RULES.format(folder=PROOF_FOLDER, risks=10, wrong=wrong, tools=TEST_TOOLS.format(app=APP, page=PAGE), wrongs='[{"requirement": 1, "why": "..."}]' if twice else "[]")
+    return "\n\n".join(x.strip("\n") for x in out) + "\n\n---\n\n" + rules
+
+
+def repair_prompt(view: JobView, plan: Plan, last: SessionRecord, tried: list[SessionRecord], who: UUID | None = None, goes_on: bool = False) -> str:
+    """`last` is what has to be repaired, and `tried` what was not right before that, oldest first. `who` repairs it."""
+    parts, whole = plan.parts, last.wave > 1 and len(plan.parts) > 1
+    me = _called(view, plan, who)
+    say = _say(_others(view, parts, me))
+    why = "\n".join(wrong_with(plan, last))
+    marked = last.conflicts or tuple((last.screen_metrics.get("gate") or {}).get("conflicts") or ())
+    settle = _marked(marked[:FILES_NAMED]) if marked else ""
+    build = _built(view) if whole else ""
     if goes_on:
-        return text + AGAIN + say
-    before = ("What was tried before, oldest first:\n" + "\n".join(f"- It said: {talk.by_agent(_clip(s.said, SAID_CHARS))}\n  But: {_clip(' '.join(failure(s)), SAID_CHARS)}" for s in tried)
-              + "\n\nThat was not enough, so look at it afresh, and do not repeat what failed.\n\n" if tried else "")
-    mine = _yours(view, plan, parts[last.lane if last.wave == 1 else 0]) if last.wave == 1 or len(parts) == 1 else ""
+        if not whole:
+            return f"Your result was tested and is not accepted yet:\n\n{why}\n\nRepair it. Your changes are in the project.\n\n---\n\n" + AGAIN + say
+        return (f"The parts of all agents are put together now, and the whole is in the project. It is not right yet, and what is wrong is most likely in your part:\n\n{why}\n\n"
+                + settle + _parts_told(view, plan, who) + "Repair it, also where the fault is in another part, and keep what the others did. "
+                "Your final message is for the person: describe the whole result.\n\n" + build + "---\n\n" + AGAIN + say)
+    before = [f"- {'It said: ' + talk.by_agent(_clip(s.said, SAID_CHARS)) if s.said.strip() else 'The parts were put together.'}\n  But: "
+              + _clip(" ".join(wrong_with(plan, s)), SAID_CHARS) for s in tried if s.rebuild or s.conflicts or s.screen_verdict != "pass"]
+    before = ("What was tried before, oldest first:\n" + "\n".join(before) + "\n\nThat was not enough, so look at it afresh, and do not repeat what failed.\n\n") if before else ""
+    if whole:
+        return (f"The person's request:\n\n{_request(view)}\n\nSeveral agents each did a part of it. Their work is put together, and that is in the project. It is not right "
+                f"yet:\n\n{why}\n\n{settle}{_parts_told(view, plan, who)}"
+                + (f"The last one that worked on it said:\n\n{talk.quoted(_clip(last.said, 2_000))}\n\n" if last.said.strip() else "")
+                + f"{before}Your task: repair the whole, and keep what is right. Your final message is for the person: describe the whole result.\n\n{build}---\n\n"
+                + HOW.format(start="The parts are already in it.") + say)
+    mine = _yours(view, plan, parts[last.lane if last.wave == 1 else 0])
     return (f"The person's request:\n\n{_request(view)}\n{mine}\nAn agent worked on it, and its changes are in the project. They were tested and are not "
             f"accepted yet:\n\n{why}\n\nIt said:\n\n{talk.quoted(_clip(last.said, 2_000))}\n\n{before}Your task: repair the result.\n\n---\n\n"
             + HOW.format(start="The changes so far are already in it.") + say)
@@ -442,6 +542,13 @@ def repair_prompt(view: JobView, plan: Plan, last: SessionRecord, tried: list[Se
 PROOF = """\
 You write tests for what a person asked for. Other agents build it now, and you never see their work, nor they yours. Your tests decide \
 whether the person gets it. So a test that is wrong does harm: it throws away good work. The project is in the current directory, as it was before.
+"""
+
+TEST_TOOLS = """\
+What a test can use (`.proof/conftest.py`). It cannot import or open the project's files itself:
+{app}{page}- `run`: `run("python3", "-m", "shop", "--list", stdin="", timeout=20)` runs a command in the project's folder, and gives `.returncode`, `.stdout` and `.stderr`.
+- `call`: `call("shop.cart:total", [1, 2], tax=3)` gives what this function of the project returns. Arguments and results are JSON. If it raises something, so does `call`: an AssertionError with the name and the text, as in `pytest.raises(AssertionError, match="ValueError")`.
+- `read`: `read("README.md")` gives the text of a file of the project.
 """
 
 PROOF_RULES = """\
@@ -453,13 +560,15 @@ How to write them:
 - A "keeps" requirement is there already. Its test has to pass now, and still afterwards.
 - A test gives the same answer each time: no random values, no real time, no fixed waiting, nothing from the internet. Each file ends within a minute.
 
-What a test can use (`.proof/conftest.py`). It cannot import or open the project's files itself:
-{app}{page}- `run`: `run("python3", "-m", "shop", "--list", stdin="", timeout=20)` runs a command in the project's folder, and gives `.returncode`, `.stdout` and `.stderr`.
-- `call`: `call("shop.cart:total", [1, 2], tax=3)` gives what this function of the project returns. Arguments and results are JSON. If it raises something, so does `call`: an AssertionError with the name and the text, as in `pytest.raises(AssertionError, match="ValueError")`.
-- `read`: `read("README.md")` gives the text of a file of the project.
-
+{tools}
 Try them with `python3 -m pytest .proof`, more than once: each "test" has to fail, and each "keeps" to pass. Then say in one or two sentences for which requirements there is no test, and why.
 """
+
+APP_NEW = ('- `app`: the address of the running project, such as "http://localhost:8000". Use `urllib.request`. Tests that use it fail as long as the project '
+           "cannot be started, and that is fine for something new.\n")
+APP = '- `app`: the address of the running project, such as "http://localhost:8000". Use `urllib.request`.\n'
+PAGE = ('- `page`: a new page of a browser (Playwright, sync) in which `page.goto("/")` opens the project. It fails if there is no browser here; that '
+        "is fine, too: try what you can.\n")
 
 
 def proof_prompt(view: JobView, plan: Plan, asked: tuple[Requirement, ...], wrong: dict[int, str] | None = None) -> str:
@@ -478,11 +587,7 @@ def proof_prompt(view: JobView, plan: Plan, asked: tuple[Requirement, ...], wron
         parts.append(f"The project is then started with `{plan.start}`" + (f", and answers at {plan.url}" if plan.url else "") + ".")
     if plan.assumed:
         parts.append("The person did not say this, so it is assumed:\n" + "\n".join(f"- {_clip(a, SAID_CHARS)}" for a in plan.assumed[:AGENTS_SHOWN]))
-    app = ('- `app`: the address of the running project, such as "http://localhost:8000". Use `urllib.request`. Tests that use it fail as long as the project '
-           "cannot be started, and that is fine for something new.\n")
-    page = ('- `page`: a new page of a browser (Playwright, sync) in which `page.goto("/")` opens the project. It fails if there is no browser here; that '
-            "is fine, too: try what you can.\n")
-    parts.append("---\n\n" + PROOF_RULES.format(app=app, page=page))
+    parts.append("---\n\n" + PROOF_RULES.format(tools=TEST_TOOLS.format(app=APP_NEW, page=PAGE)))
     if wrong:
         parts.append("You have done this already, and your tests are in `.proof` again. They were tried on the project as it is, and these are of no use yet:\n\n"
                      + "\n\n".join(f"Requirement {n}: {_clip(w, 1_500)}" for n, w in sorted(wrong.items()))

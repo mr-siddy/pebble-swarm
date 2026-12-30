@@ -15,6 +15,8 @@ import os
 #   re-held for a retried grade attempt, before the new grade task is opened.
 POINTS = ("reserve", "dispatch_commit", "container_start", "mid_session", "artifacts", "screen", "freeze",
           "rehold", "grade", "sign", "settle", "notify")
+# Only in a round of a project's swarm. merge: the parts are put together and stored, before finish_session.
+ROUND_POINTS = ("merge",)
 EXIT_CODE = 137
 
 
@@ -31,7 +33,7 @@ class FaultInjected(BaseException):
 
 
 def point(name: str) -> None:
-    if name not in POINTS:
+    if name not in POINTS + ROUND_POINTS:
         raise ValueError(f"unknown fault point {name!r}")
     if os.environ.get("SWARM_FAULT") != f"after:{name}":
         return

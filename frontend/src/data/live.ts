@@ -29,7 +29,7 @@ function fields(strategy: string, maxSessions: number | null): { id: string; nam
   if (strategy === 'orchestrated')
     return [
       { id: 'orchestrator', name: 'Orchestrator', idea: 'Reads each message and decides who does what.' },
-      { id: 'work', name: 'Agents', idea: 'Each does its part. If there are several, another one puts the parts together, and what fails its check is repaired.' },
+      { id: 'work', name: 'Agents', idea: 'Each does its part. The parts are put together, a checker looks at the whole, and what fails is repaired.' },
     ];
   if (strategy === 'planning_team')
     return [
