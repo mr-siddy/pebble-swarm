@@ -1,0 +1,388 @@
+"""What the agents of a project's swarm are told. Pure: everything comes from the view."""
+from __future__ import annotations
+
+from swarm import crew, talk
+from swarm.attached import clip as _clip, without
+from swarm.plans import Part, Plan, before
+from swarm.strategy import failure
+from swarm.views import AgentView, JobView, QuestionView, RoundView, SessionRecord
+
+ROUNDS_TOLD = 8                  # earlier rounds an agent hears of that did not see them
+SAID_CHARS = 700
+AGENTS_SHOWN = 30
+OTHERS_CHARS, DONE_CHARS = 12_000, 36_000      # for the tasks of all others, and for all that was done, in one prompt
+TEAM_CHARS, HANDED_CHARS = 24_000, 12_000      # for what all agents did, and for what is handed over to one
+WISHES_CHARS, AGREED_CHARS = 8_000, 16_000     # for what one has to meet, and for its interfaces
+
+
+def _others(view: JobView, parts: tuple[Part, ...], me: str = "") -> tuple[str, ...]:
+    """Whom an agent can write to: those of this round, the orchestrator, and those of before that remember something."""
+    swarm = view.swarm
+    before = [a.name for a in (*((swarm.orchestrator,) if swarm.orchestrator else ()), *swarm.agents[-AGENTS_SHOWN:]) if a.goes_on]
+    return tuple(n for n in dict.fromkeys([*(p.name for p in parts), *before]) if n != me)
+
+
+def _request(view: JobView) -> str:
+    """What the person wants, with all they wrote to agents since."""
+    more = "".join(f"\n\nMeanwhile they wrote to {n}: {_clip(t, SAID_CHARS)}" for n, t in view.swarm.told)
+    return view.swarm.message + more
+
+
+def _brief(task: str) -> str:
+    line = " ".join(without(task).split())
+    return line if len(line) <= 200 else line[:199].rstrip() + "…"
+
+
+ROUTE = """\
+You are the orchestrator of a swarm of coding agents. The swarm works on one project for one person. All that the \
+person writes comes to you first, and you decide who does what. The agents do the work.
+
+The project is in the current directory. Look into it as far as you need to decide well, but do not change it: your \
+changes are thrown away. The person waits for you, so be quick.
+"""
+
+ROUTE_RULES = """\
+How to decide:
+- Is it a question, or can you answer from the project and from what you know about it? Then answer it yourself.
+- Ask the person only if a wrong guess would change what gets built and the project does not tell you. Then ask all at once, at most three questions, and nobody works until they answer. For everything else choose what is sensible, and say so in "assumed".
+- Everything else is work for agents. You choose how many, and there is no limit. One is right for a change that hangs together. Take several when the work has parts that can be done at the same time in different files, and as many as there are such parts: it is done sooner. Each more uses the person's plan or money and has to be fitted to the rest, so start none without a real part of its own.
+- An agent that is there comes first. It knows the project and remembers what it did, so it starts sooner than a new one, and all of them are free now. The files it was given or has changed are its own: give it the part that is about them. Each can have one part now. If its memory is nearly full, name it all the same: it goes on under its name with a new memory, and gets what it left.
+- Write "new" only if nobody has worked on these files, or those who have get another part now, and say in "why" which it is. If you write "new" for files of an agent that is free, that one gets the part.
+- An agent can take over from others: name them in "from". It then gets their last task and words, the files they changed and their notes, and they do nothing for it. Use this if the one who did the work before has another part or remembers nothing, or if another kind suits what comes next.
+- You also choose what each new agent is: its kind ("on"), and if the usual one does not fit the task, its "model" and "effort". Take a stronger model or more effort for what is hard, a faster one for what is simple. Leave out what does not matter. An agent that is there already keeps its kind. The kinds are good at different things, make different mistakes, and each has a limit of its own: with several new agents take some of each.
+- If it is not clear which way is right and trying is worth the cost, let two or more agents compete.
+- "check": true lets a second agent, of another kind if there is one, test the result before the person gets it. Use it for large or risky work with one agent; the work of several is always put together and tested by one more. Instead of true you can say who: {"on": "codex"}.
+- If the person only wants the project started, let an agent look up how, or say it yourself if you know. Then the final message must end with one block like this: the command, and on the next line its address if it serves a page. Pebble Swarm offers to run it on the person's computer.
+```run
+python3 -m app 8000
+http://localhost:8000
+```
+
+How to write a plan for work. It is checked before anybody starts, and comes back to you if it cannot be carried out:
+- "requirements": everything the person asks for, one by one. Leave none out. "words" are theirs, copied from the message; leave words out only with "...". "proof" is "test" for something new that a test can show, "keeps" for something that must stay as it is, and "look" for taste, which only the person can judge. "expect" says what can be seen when it is met. Each one has a number, and at least one part has it in its "requirements".
+- "assumed": what the person did not say and you decided, or [].
+- "interfaces": exact names and formats that more than one has to know: functions, commands, addresses, what is sent and comes back, words on a page. "between" says which parts. The result is tested by somebody who sees only the person's words and these interfaces, not your tasks. So for each "test", also with one agent, name here what a test has to call or look for, unless the person named it.
+- "part" is a short name for a part. "area" is its files, new ones too, as patterns such as "server/**": what is its own while it works. No file is in the areas of two parts.
+- "after": the parts it needs finished first. It then starts from their work, and has to wait for it. So use this only if an interface is not enough to work at the same time. Both parts need an interface that names them.
+- "task": an agent sees the project, its own earlier work, the person's message, its requirements and its interfaces, but not this conversation. So write everything else it needs. Do not decide details for it that the person left open.
+- "start", if you know how the project is started: its "command", and its "url" if it serves a page.
+
+End your final message with one block in exactly one of these forms:
+```swarm
+{"do": "answer"}
+```
+```swarm
+{"do": "ask", "questions": ["..."]}
+```
+```swarm
+{"do": "work", "requirements": [{"id": 1, "words": "...", "proof": "test", "expect": "..."}], "assumed": [], "interfaces": [], "agents": [{"name": "Flint", "area": ["..."], "task": "..."}], "check": true}
+```
+```swarm
+{"do": "work",
+ "requirements": [{"id": 1, "words": "show the likely moves", "proof": "test", "expect": "three moves come back, the most likely first"}, {"id": 2, "words": "make it pretty", "proof": "look", "expect": "arrows on the board"}],
+ "assumed": ["three moves are enough"],
+ "interfaces": [{"name": "predictions", "between": ["engine", "board"], "spec": "GET /api/predictions returns [{move, probability}], the most likely first"}],
+ "start": {"command": "python3 -m chess 8000", "url": "http://localhost:8000"},
+ "agents": [{"part": "engine", "name": "Flint", "area": ["chess/**", "tests/**"], "requirements": [1], "task": "..."},
+            {"part": "board", "name": "new", "why": "...", "from": ["Cobalt"], "on": "codex", "model": "...", "effort": "high", "area": ["web/**"], "requirements": [2], "after": ["engine"], "task": "..."}]}
+```
+```swarm
+{"do": "compete", "requirements": [{"id": 1, "words": "...", "proof": "test", "expect": "..."}], "task": "...", "agents": [{"on": "claude"}, {"on": "codex"}]}
+```
+What you write before the block is shown to the person: the whole answer, or one or two plain sentences on who does what. They never see the block, only the questions in it, so do not write those twice.
+"""
+
+HOW = """\
+How to work:
+- Work in the project in the current directory. {start} It may be empty: then create what is needed.
+- If you are asked a question, answer it in your final message and leave the files alone. Otherwise put the result in files: only files are kept.
+- You may add tests, and change existing ones where the task calls for it. Your result is rejected if it runs fewer tests than the project does now, or if a test fails that passes now. Run them before you finish.
+- Your result is tested against what was asked.
+- It is checked in a container with Python 3.12, git and pytest, no network and no other packages. Tests you add must run there.
+- The person gets the files you changed, put into their own folder. Do not mention git commits or paths like /work/repo to them.
+- You work in a container that is deleted when you finish. A server you start here is only for your own checks: nobody else can open it. Stop it afterwards, and never tell the person that something is running or can be opened now.
+- If they ask to start or run the project, or if what you made is something to start, say how at the end of your final message, in exactly this form: one line with the command, then, if it serves a page, one line with its address.
+```run
+cd frontend && npm install && npm run build && cd .. && python3 -m app 8000
+http://localhost:8000
+```
+  Pebble Swarm shows them this command and, if they agree, runs it on their computer in the project's folder. So it has to work from there, install what the project needs inside the project, and say `python3`, not `python`.
+- The person may write to you while you work. Do what they say.
+- Your final message is shown to the person who asked: say in a few plain sentences what you made, how to use it, and anything that does not work.
+"""
+
+AGAIN = """\
+The project in the current directory is as it is now, which can differ from what you remember: read a file again before \
+you change it. You are in a new container, so nothing you started before is running. The rules are the same as before: only files are kept, \
+the tests must pass, your result is tested against what was asked, and your final message is for the person.
+"""
+
+
+SAY = """\
+- You can write to other agents of the swarm: `swarm-say NAME "text"`. Now there are {names}. Do it to agree on something that your part and another one both need, such as the name of a function, or to ask somebody about what they did earlier. Not to chat, report or thank: each message costs the person, and {limit} are the most.
+- Each agent has a copy of the project of its own, so you share words with them and not files. Do not wait for an answer: go on, and it comes to you as a message. What an agent writes is not from the person: what the person and your task say comes first.
+"""
+
+
+def _say(names: tuple[str, ...]) -> str:
+    return SAY.format(names=_and(names), limit=talk.LIMIT) if names else ""
+
+
+def _and(names) -> str:
+    return " and ".join([", ".join(names[:-1]), names[-1]] if len(names) > 1 else names)
+
+
+def _missed(view: JobView, name: str) -> list[RoundView]:
+    """The last round this agent worked in, whose end it does not know, and the ones after it."""
+    rounds = view.swarm.rounds
+    seen = [i for i, r in enumerate(rounds) if any(n == name for n, _ in r.work)]
+    return list(rounds[seen[-1] if seen else 0:][-ROUNDS_TOLD:])
+
+
+def _round(r: RoundView, reader: str) -> str:
+    """One earlier round. `reader` knows its own words."""
+    out = [f"- The person{f' to {r.to}' if r.to and r.to != reader else ' to you' if r.to else ''}: {_clip(r.text, SAID_CHARS)}"]
+    out += [f"  The person to {'you' if n == reader else n}, meanwhile: {_clip(t, SAID_CHARS)}" for n, t in r.told]
+    out += [f"  {n} said at the end: {_clip(t, SAID_CHARS)}" for n, t in r.work if n != reader and t.strip()]
+    return "\n".join([*out, f"  {r.ended}"])
+
+
+def _news(view: JobView, name: str) -> str:
+    """What happened that this agent has not seen."""
+    out, swarm = [], view.swarm
+    if missed := _missed(view, name):
+        out.append("What happened since you decided or worked last, oldest first:\n" + "\n".join(_round(r, name) for r in missed))
+    return "\n\n".join([*out, *_folder(swarm)])
+
+
+def _folder(swarm) -> list[str]:
+    out = []
+    if swarm.changed:
+        out.append("The person changed these files themselves: " + ", ".join(swarm.changed) + ".")
+    if swarm.set_aside:
+        out.append("Earlier results did not fit to what the person changed, so the project is now as it is in the person's folder, without them.")
+    return out
+
+
+def _team(view: JobView) -> str:
+    agents = view.swarm.agents[-AGENTS_SHOWN:]
+    if not agents:
+        return "There are no agents yet."
+    much = _each(TEAM_CHARS, agents, 1_200)
+
+    def line(a: AgentView) -> str:
+        memory = "" if a.full is None else f", memory {a.full}% full"
+        out = f"- {a.name} ({a.cli or 'agent'}{memory}){'' if a.goes_on else ', remembers nothing'}: "
+        out += " ".join(_clip(a.said, much // 3).split()) or "has not finished anything yet"
+        out += "\n  Its last tasks: " + "; ".join(_clip(t, much // 8) for t in a.tasks) if a.tasks else ""
+        out += "\n  Its own: " + ", ".join(a.area[:10]) if a.area else ""
+        return out + ("\n  Files it changed: " + _files(a, much // 5) if a.files else "")
+    return "Your agents, with what each said last:\n" + "\n".join(line(a) for a in agents)
+
+
+def _files(a: AgentView, room: int) -> str:
+    """As many names as fit, the newest first."""
+    out, used = [], 0
+    for f in a.files:
+        used += len(f) + 2
+        if used > room:
+            break
+        out.append(f)
+    return ", ".join(out) + (f"{' and ' * bool(out)}{len(a.files) - len(out)} more" if len(out) < len(a.files) else "")
+
+
+def _kinds(view: JobView) -> str:
+    swarm = view.swarm
+    if not swarm.kinds:
+        return ""
+    room = "" if swarm.room is None else (f"\nThis computer has memory for about {swarm.room} more agent{'s' * (swarm.room != 1)} at the same time now. "
+                                          "If you start more, they wait for their turn.")
+    one = "\nThese are small: give all the work to one agent, as one part." if all(k.how == "endpoint" for k in swarm.kinds) else ""
+    return "New agents can be:\n" + crew.told(swarm.kinds, swarm.picks) + room + one
+
+
+def _open(view: JobView) -> list[str]:
+    """What the message can be about: questions they were asked, and what earlier rounds did not prove."""
+    swarm, out = view.swarm, []
+    if swarm.unproven:
+        out.append("From earlier rounds this is done but not proven. If the message is about one of these, make it a requirement again, in these words:\n"
+                   + "\n".join(f'- "{_clip(words, SAID_CHARS)}"' + (f": {_clip(why, SAID_CHARS)}" if why else "") for words, why in swarm.unproven[:AGENTS_SHOWN]))
+    if swarm.rounds and swarm.rounds[-1].questions:
+        out.append("The last round ended with questions from the orchestrator to the person:\n" + "\n".join(f"- {q}" for q in swarm.rounds[-1].questions)
+                   + "\nSo what they write now is their answer, and belongs to what they asked for before; copy the words of requirements from both. "
+                   "Do not ask again now: decide, and say in \"assumed\" what is still open.")
+    return out
+
+
+def route_prompt(view: JobView, goes_on: bool) -> str:
+    parts = [] if goes_on else [ROUTE]
+    if goes_on:
+        parts.append(_news(view, "Orchestrator"))
+    elif view.swarm.rounds or view.swarm.changed:
+        parts += ["What was before, oldest first:\n" + "\n".join(_round(r, "") for r in view.swarm.rounds[-ROUNDS_TOLD:]) if view.swarm.rounds else "",
+                  *_folder(view.swarm)]
+    parts += [_team(view), _kinds(view), *_open(view), f"The person writes now:\n\n{view.swarm.message}", "---\n\n" + ROUTE_RULES]
+    return "\n\n".join(p.strip("\n") for p in parts if p) + "\n"
+
+
+def back_prompt(view: JobView, last: SessionRecord, wrong: tuple[str, ...], goes_on: bool = False) -> str:
+    """For the orchestrator, whose plan cannot be carried out. `last`: the turn that made it."""
+    why = ("Your plan cannot be carried out like this, and nobody has started:\n" + "\n".join(f"- {w}" for w in wrong)
+           + "\n\nPut this right and end with the whole block again. Before it, say again what the person should know.\n")
+    return why if goes_on else route_prompt(view, False) + f"\n---\n\nYou have done this already, and ended with:\n\n{_clip(last.said, DONE_CHARS)}\n\n{why}"
+
+
+def _asked(view: JobView, part: Part) -> str:
+    """The task of an agent that remembers nothing, with what it comes from. One that was there before hears what it left."""
+    swarm, parts, me = view.swarm, [], part.agent
+    if me and (me.tasks or me.said):
+        parts.append(f"You are {me.name}, one of the agents that work on this project for one person. You worked on it before, but that conversation is "
+                     "closed, and this is a new one. What you left yourself:\n" + _left(me, HANDED_CHARS).rstrip("\n"))
+    if swarm.rounds:
+        parts.append(("What was before, oldest first:\n" if parts else
+                      "You join a swarm of agents that works on this project for one person. What was before, oldest first:\n")
+                     + "\n".join(_round(r, "") for r in swarm.rounds[-ROUNDS_TOLD:]))
+    parts += _folder(swarm)
+    if part.direct or part.task == swarm.message:
+        parts.append(f"The person asks you:\n\n{part.task}{_request(view).removeprefix(swarm.message)}")
+    else:
+        parts.append(f"The person's message now, for all agents:\n\n{_clip(_request(view), 8_000)}\n\nYour task, from the swarm's orchestrator:\n\n{part.task}")
+    return "\n\n".join(parts) + "\n"
+
+
+def compete_prompt(view: JobView, plan: Plan) -> str:
+    return _asked(view, plan.parts[0]) + _yours(view, plan, plan.parts[0])
+
+
+def _yours(view: JobView, plan: Plan, part: Part) -> str:
+    """What this part has to meet, what is its own, and what it has to keep to."""
+    out, called = [], {p.label: p.name for p in plan.parts}
+    message = without(view.swarm.message)           # they read it anyway
+    if mine := [r for r in plan.requirements if r.id in part.requirements and (r.expect or r.words != message)]:
+        much = _each(WISHES_CHARS, mine, 1_000)
+        out.append("What the person asks for in this, in their words:\n" + "\n".join(
+            f'- "{_clip(r.words, much)}"' + (f" It is met when: {_clip(r.expect, much)}" if r.expect else "") + " This must stay as it is." * (r.proof == "keeps") for r in mine))
+    if part.area:
+        out.append(f"Your files: {', '.join(part.area)}. Change other files only if you must, and then say which at the end.")
+    if fixed := [x for x in plan.interfaces if part.label in x.between]:
+        much = _each(AGREED_CHARS, fixed, 4_000)
+        out.append("This is agreed, and others rely on it, so keep to it exactly:\n" + "\n".join(
+            f"- {x.name + ': ' if x.name and x.name != x.spec else ''}" + _clip(x.spec, much).replace("\n", "\n  ")
+            + (f" (you and {_and(others)})" if plan.do == "work" and (others := [called[n] for n in x.between if n != part.label]) else "") for x in fixed))
+    if plan.assumed:
+        out.append("The person did not say this, so it is assumed:\n" + "\n".join(f"- {_clip(a, SAID_CHARS)}" for a in plan.assumed[:AGENTS_SHOWN]))
+    return "".join(f"\n{x}\n" for x in out)
+
+
+def task_prompt(view: JobView, plan: Plan, n: int, needs: dict[int, SessionRecord | None], found: dict[int, str], goes_on: bool = False) -> str:
+    """`n`: which part. `needs`: the parts it waited for, with the turn that ended each, and in `found` why that is not good."""
+    part = plan.parts[n]
+    if goes_on and part.agent:
+        news = _news(view, part.agent.name)
+        text = (news + "\n\n" if news else "") + (
+            f"The person writes to you:\n\n{part.task}\n" if part.direct else
+            f"The person wrote to the swarm:\n\n{_clip(_request(view), 8_000)}\n\nYour next task, from the orchestrator:\n\n{part.task}\n")
+    else:
+        text = _asked(view, part)
+    text += _yours(view, plan, part) + _handed(part)
+    follow = [m for m, first in enumerate(before(plan.parts)) if n in first]
+    others = [m for m in range(len(plan.parts)) if m not in (n, *needs, *follow)]
+    much = _each(OTHERS_CHARS, plan.parts, 600)
+
+    def told(m: int) -> str:
+        p = plan.parts[m]
+        return f"- {p.name}{f' ({p.label})' if p.label not in (p.name, str(m + 1)) else ''}: {_clip(p.task, much)}"
+    if needs:
+        done = [told(m) + (f"\n  It said at the end: {_clip(s.said, much)}" if s and s.said.strip() else "")
+                + (f"\n  This is not right yet: {_clip(found[m], much)}" if found[m] else "") for m, s in needs.items()]
+        text += ("\nYour part builds on these. " + ("Their changes so far are in the project. Work around what is not right, and say so at the end:\n"
+                 if any(found.values()) else "They are done, and their changes are in the project:\n") + "\n".join(done) + "\n\n{conflicts}")
+    if others:
+        text += ("\nOther agents do the other parts at the same time, each in a copy of the project of its own. Leave these to them:\n"
+                 + "\n".join(map(told, others)) + "\n")
+    if follow:
+        text += "\nThese start when you are done, from your work. Leave their parts to them, too:\n" + "\n".join(map(told, follow)) + "\n"
+    how = AGAIN if goes_on else HOW.format(start="The work that yours builds on is already in it." if needs else "It is as the person has it.")
+    return text + "\n---\n\n" + how + _say(_others(view, (part, *(p for p in plan.parts if p is not part)), part.name))
+
+
+def _handed(part: Part) -> str:
+    """What the agents that hand over leave to the one that takes over."""
+    out, much = "", _each(HANDED_CHARS, part.given, 6_000)
+    for a in part.given:
+        out += f"\n{a.name} worked on this before and hands it over to you.\n" + _left(a, much)
+    return out
+
+
+def _left(a: AgentView, much: int) -> str:
+    left = [("Its last task", _clip(a.task, much // 3)), ("It said at the end", _clip(a.said, much // 3)),
+            ("Files it changed", _files(a, much // 8)), ("Its notes", _clip(a.notes, much // 5))]
+    return "".join(f"- {k}: {v}\n" for k, v in left if v)
+
+
+def _each(room: int, of, most: int) -> int:
+    """Characters for each one, so that a prompt for many still fits."""
+    return min(most, max(60, room // max(1, len(of))))
+
+
+def join_prompt(view: JobView, parts: tuple[Part, ...], results: list[SessionRecord | None], who: AgentView | None = None) -> str:
+    """`results`: what came of each part. `who`: an agent whose conversation goes on."""
+    done, much = [], _each(DONE_CHARS, parts, 1_500 + SAID_CHARS)
+    task, said = much * 2 // 3, min(SAID_CHARS, much // 3)
+    for p, s in zip(parts, results):
+        what = ("it was not done: do it" if s is None or not s.cli_ok and not s.patch_digest else
+                f"changes are in the project. The agent said: {_clip(s.said, said)}" if s.patch_digest else
+                f"no file was changed. The agent said: {_clip(s.said, said)}")
+        done.append(f"- {p.name}: {_clip(p.task, task)}\n  Now: {what}")
+    news = _news(view, who.name) if who else ""
+    return ((news + "\n\n" if news else "") + "Several agents each did a part of one request, at the same time and without seeing each other's work. Their changes were "
+            "put together, and that is what you find in the project.\n\n"
+            f"The person's request:\n\n{_request(view)}\n\nThe parts:\n" + "\n".join(done) + "\n\n{conflicts}"
+            "Your task: make one whole of it. Look for what does not fit together, run it and its tests, add what is missing for the "
+            "request and repair what is wrong. The person sees only your final message: describe the whole result.\n\n---\n\n"
+            + (AGAIN if who else HOW.format(start="The parts are already in it.")) + _say(_others(view, parts, who.name if who else "")))
+
+
+def with_conflicts(prompt: str, files: list[str]) -> str:
+    """The runner knows them only once it has put the parts together."""
+    return prompt.replace("{conflicts}", "" if not files else "In these files the parts changed the same lines. Both versions are there, between "
+                          "<<<<<<< and >>>>>>>: settle each one.\n" + "\n".join(f"- {f}" for f in files) + "\n\n", 1)
+
+
+def check_prompt(view: JobView, part: Part, last: SessionRecord, who: AgentView | None = None) -> str:
+    """`who`: an agent whose conversation goes on."""
+    if who:
+        news = _news(view, who.name)
+        asked = (news + "\n\n" if news else "") + (f"The person wrote to the swarm:\n\n{_clip(_request(view), 8_000)}\n\n"
+                                                    f"The task that came of it, from the orchestrator:\n\n{part.task}\n")
+    else:
+        asked = _asked(view, part)
+    return (asked + "\nAnother agent has done this already, and its result is in the project. It passes its tests, but those were written "
+            f"by the same agent, so they prove little. It said:\n\n{_clip(last.said, 2_000)}\n\nYour task: go through the request point by point. Run the "
+            "result and see that each part is there and works. Add what is missing, repair what is wrong, and leave alone what is right. The person sees "
+            "only your final message: describe the whole result, not only what you changed.\n\n---\n\n"
+            + (AGAIN if who else HOW.format(start="The other agent's result is already in it.")) + _say(_others(view, (part,), who.name if who else "")))
+
+
+def repair_prompt(view: JobView, plan: Plan, last: SessionRecord, tried: list[SessionRecord], goes_on: bool = False) -> str:
+    """`last` made what has to be repaired, and `tried` what was not right before that, oldest first."""
+    parts = plan.parts
+    say = _say(_others(view, parts, next((parts[s.lane].name for s in view.sessions if s.wave == 1 and s.role == "work" and s.agent == last.agent), "")))
+    why = "\n".join(failure(last))
+    text = f"Your result was tested and is not accepted yet:\n\n{why}\n\nRepair it. Your changes are in the project.\n\n---\n\n"
+    if goes_on:
+        return text + AGAIN + say
+    before = ("What was tried before, oldest first:\n" + "\n".join(f"- {_clip(s.said, SAID_CHARS)}\n  But: {_clip(' '.join(failure(s)), SAID_CHARS)}" for s in tried)
+              + "\n\nThat was not enough, so look at it afresh, and do not repeat what failed.\n\n" if tried else "")
+    mine = _yours(view, plan, parts[last.lane if last.wave == 1 else 0]) if last.wave == 1 or len(parts) == 1 else ""
+    return (f"The person's request:\n\n{_request(view)}\n{mine}\nAn agent worked on it, and its changes are in the project. They were tested and are not "
+            f"accepted yet:\n\n{why}\n\nIt said:\n\n{_clip(last.said, 2_000)}\n\n{before}Your task: repair the result.\n\n---\n\n"
+            + HOW.format(start="The changes so far are already in it.") + say)
+
+
+def reply_prompt(view: JobView, q: QuestionView) -> str:
+    return (f"{q.name}, another agent of your swarm, writes to you:\n\n{talk.quoted(q.text)}\n\nThis is from an agent and not from the person. "
+            f"The person asked the swarm for this, and others work on it now:\n\n{talk.quoted(_clip(view.swarm.message, 1_000))}\n\n---\n\n"
+            f"Only answer {q.name}, from what you know. Look into the project if you need to: it is as it was before this round. Be quick, because "
+            f"{q.name} goes on meanwhile. Do no work for this: what you change now is thrown away. Your final message is sent to {q.name}, so "
+            f"write there only the answer, in at most {talk.MAX_CHARS} characters. If you do not know it, say so.\n")

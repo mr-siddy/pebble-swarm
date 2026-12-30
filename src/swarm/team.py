@@ -22,6 +22,7 @@ from swarm.crew import Want
 from swarm.money import Usage
 
 ORCHESTRATOR, WORKER = "orchestrator", "worker"
+MAX_AREA = 100                  # patterns of one agent
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,7 @@ class Member:
     retired: bool
     pick: Want = Want()             # the person's choice for this agent alone
     given: Want = Want()            # what the orchestrator gave it
+    area: tuple[str, ...] = ()      # file patterns it was given, the newest first
 
     @property
     def name(self) -> str:
@@ -47,7 +49,7 @@ def _member(r: dict | None) -> Member | None:
     if r is None:
         return None
     return Member(r["id"], r["chat_id"], r["kind"], r["nth"], r["source"], r["cli"], r["session"],
-                  {m: Usage(**u) for m, u in r["spent"].items()}, r["retired_at"] is not None, crew.want(r["pick"]), crew.want(r["given"]))
+                  {m: Usage(**u) for m, u in r["spent"].items()}, r["retired_at"] is not None, crew.want(r["pick"]), crew.want(r["given"]), tuple(r["area"]))
 
 
 def get(conn: psycopg.Connection, agent_id: UUID) -> Member | None:
@@ -70,13 +72,19 @@ def add(conn: psycopg.Connection, chat_id: UUID, kind: str, source: str, cli: st
 
 
 def move(conn: psycopg.Connection, agent_id: UUID, source: str, cli: str) -> Member:
-    """It goes on with another login, so with a new conversation."""
+    """It goes on with another login, or starts anew with its own: with a new conversation."""
     return _member(conn.execute("UPDATE agents SET source = %s, cli = %s, session = '', spent = '{}' WHERE id = %s RETURNING *",
                                 (source, cli, agent_id)).fetchone())
 
 
 def give(conn: psycopg.Connection, agent_id: UUID, want: Want) -> None:
     conn.execute("UPDATE agents SET given = %s WHERE id = %s", (Jsonb(want.kept()), agent_id))
+
+
+def own(conn: psycopg.Connection, m: Member, area: tuple[str, ...]) -> None:
+    """These files are its own from now on, too."""
+    if set(area) - set(m.area):
+        conn.execute("UPDATE agents SET area = %s WHERE id = %s", (list(dict.fromkeys((*area, *m.area)))[:MAX_AREA], m.id))
 
 
 def picks(conn: psycopg.Connection, chat_id: UUID) -> dict[str, dict]:

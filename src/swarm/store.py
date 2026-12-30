@@ -271,7 +271,7 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
     mine_are = sources.job_sources(job)
     on = {s.name: crew.kind_of(s) for s in mine_are}
     did = _did(conn, [m.id for m in seen if m.kind == team.WORKER], now["position"], objects)
-    known = {m.id: AgentView(m.id, m.name, m.cli, bool(m.session), on.get(m.source, ""), **did.get(m.id, {})) for m in seen}
+    known = {m.id: AgentView(m.id, m.name, m.cli, bool(m.session), on.get(m.source, ""), area=m.area, **did.get(m.id, {})) for m in seen}
     known = {i: a if a.goes_on else replace(a, full=None) for i, a in known.items()}
     # those that came in this round are not there to choose from: the plan would mean somebody else once they are
     mine = {r["agent_id"] for r in conn.execute("SELECT agent_id FROM tasks WHERE job_id = %s AND agent_id IS NOT NULL", (job_id,)).fetchall()}
@@ -284,15 +284,19 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
         work = conn.execute(
             "SELECT t.agent_id, a.result->>'summary' AS said, t.role FROM attempts a JOIN tasks t ON t.id = a.task_id "
             "WHERE a.job_id = %s AND t.kind = 'explore' AND t.role <> 'reply' AND t.agent_id IS NOT NULL ORDER BY a.created_at, a.id", (r["job_id"],)).fetchall()
+        # a plan that had to go back was told to nobody
+        last = next((w for w in reversed(work) if w["role"] == "route"), None)
+        asked = orchestrator.questions(last["said"] or "") if r["outcome_reason"] == "answered" and work and last is work[-1] else ()
         rounds.append(RoundView(r["text"], called.get(r["to_agent"], ""),
-                                tuple((called[w["agent_id"]], orchestrator.without_plan(w["said"] or "")) for w in work),
-                                _told(conn, r["job_id"], called), r["ended"]))
+                                tuple((called[w["agent_id"]], orchestrator.without_plan(w["said"] or "")) for w in work if w["role"] != "route" or w is last),
+                                _told(conn, r["job_id"], called), "It ended with these questions to the person." if asked else r["ended"], asked))
     facts = now["facts"]
     return SwarmView(attached.noted(now["text"], now["files"], now["position"]), known.get(now["to_agent"]), next((known[m.id] for m in seen if m.kind == team.ORCHESTRATOR), None),
                      tuple(known[m.id] for m in seen if m.kind == team.WORKER and m.id not in mine - old), tuple(rounds[-ROUNDS_KNOWN:]),
                      tuple(facts.get("changed", ())[:chats.CHANGED_SHOWN]), bool(facts.get("set_aside")), _told(conn, job_id, called),
                      sources.kinds(conn, mine_are, job["rate_card_version"], at or datetime.now(timezone.utc)), now["picks"],
-                     first_new=max((m.nth + 1 for m in members if m.kind == team.WORKER and m.id not in mine - old), default=0))
+                     first_new=max((m.nth + 1 for m in members if m.kind == team.WORKER and m.id not in mine - old), default=0),
+                     owners=tuple((who and UUID(who), why, fresh) for who, why, fresh in job["plan"]["owners"]) if job["plan"] else None)
 
 
 def _did(conn: psycopg.Connection, agents: list[UUID], before: int, objects: Objects | None) -> dict[UUID, dict[str, Any]]:
@@ -304,16 +308,21 @@ def _did(conn: psycopg.Connection, agents: list[UUID], before: int, objects: Obj
                 SELECT a.id AS attempt_id, a.created_at, t.told->>'brief' AS brief, a.result->>'handoff_digest' AS notes,
                        COALESCE(t.told->>'task', CASE WHEN m.to_agent = g.id THEN m.text END, t.told->>'brief', '') AS task,
                        left(a.result->>'summary', 4000) AS said, v.facts,
-                       CASE WHEN a.state = 'succeeded' AND a.output_digest IS DISTINCT FROM t.parent_digest THEN
-                           (SELECT jsonb_path_query_array(e.metrics, '$.gate.changes[0 to 29].path') FROM evidence e
-                            WHERE e.job_id = a.job_id AND e.artifact_digest = a.output_digest AND e.stage = 'screen'
-                            ORDER BY e.id DESC LIMIT 1) END AS files
+                       CASE WHEN a.state = 'succeeded' AND a.output_digest IS DISTINCT FROM t.parent_digest THEN ARRAY(
+                           SELECT p.path #>> '{}' FROM
+                               (SELECT e.metrics FROM evidence e WHERE e.job_id = a.job_id AND e.artifact_digest = a.output_digest AND e.stage = 'screen'
+                                ORDER BY e.id DESC LIMIT 1) e, jsonb_path_query(e.metrics, '$.gate.changes[*].path') WITH ORDINALITY p(path, n)
+                           -- a patch has what it started from in it, too, and that was somebody else's
+                           WHERE p.path <> ALL (ARRAY(
+                               SELECT jsonb_path_query(b.metrics, '$.gate.changes[*].path') FROM evidence b WHERE b.job_id = a.job_id AND b.stage = 'screen'
+                                   AND (b.artifact_digest = t.parent_digest OR t.told->'joins' ? b.artifact_digest)))
+                           ORDER BY p.n LIMIT %(files)s) END AS files
                 FROM tasks t JOIN attempts a ON a.task_id = t.id JOIN chat_messages m ON m.job_id = a.job_id
                 LEFT JOIN vitals v ON v.attempt_id = a.id
                 WHERE t.agent_id = g.id AND t.role = 'work' AND m.position < %(before)s
                 ORDER BY a.created_at DESC, a.id DESC LIMIT %(n)s) w
             ORDER BY w.created_at DESC, w.attempt_id DESC
-            """, {"agents": agents, "before": before, "n": TURNS_KNOWN}).fetchall():
+            """, {"agents": agents, "before": before, "n": TURNS_KNOWN, "files": FILES_KNOWN}).fetchall():
         turns.setdefault(r["id"], []).append(r)
     out = {}
     for i, mine in turns.items():        # the newest first

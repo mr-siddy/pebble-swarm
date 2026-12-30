@@ -401,7 +401,7 @@ ALTER TABLE agents ADD COLUMN IF NOT EXISTS given JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent_id UUID REFERENCES agents(id);
 CREATE INDEX IF NOT EXISTS tasks_agent ON tasks (agent_id) WHERE agent_id IS NOT NULL;
 ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_role_check;
-ALTER TABLE tasks ADD CONSTRAINT tasks_role_check CHECK (role IN ('work', 'plan', 'route', 'reply'));
+ALTER TABLE tasks ADD CONSTRAINT tasks_role_check CHECK (role IN ('work', 'plan', 'route', 'reply', 'proof', 'check', 'merge'));
 ALTER TABLE chat_messages ALTER COLUMN base_commit DROP NOT NULL;
 ALTER TABLE chat_messages ALTER COLUMN job_id DROP NOT NULL;                           -- the round it started
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS id UUID NOT NULL DEFAULT gen_random_uuid();
@@ -443,6 +443,7 @@ WITH old AS (
            row_number() OVER (PARTITION BY m.chat_id ORDER BY t.created_at, t.id)
            + COALESCE((SELECT max(a.nth) FROM agents a WHERE a.chat_id = m.chat_id AND a.kind = 'worker'), -1) AS nth
     FROM tasks t JOIN chat_messages m ON m.job_id = t.job_id WHERE t.kind = 'explore' AND t.agent_id IS NULL
+      AND t.role NOT IN ('proof', 'check')      -- they are no members of the team
 ), made AS (
     INSERT INTO agents (id, chat_id, kind, nth, source, created_at)
         SELECT agent_id, chat_id, 'worker', nth, source, created_at FROM old RETURNING id
@@ -464,3 +465,62 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     CHECK ((told_at IS NULL) = (told_attempt IS NULL))
 );
 CREATE INDEX IF NOT EXISTS agent_messages_job ON agent_messages (job_id);
+
+-- ---- version 0.2: results that say what was proven ----
+ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_kind_check;
+ALTER TABLE tasks ADD CONSTRAINT tasks_kind_check CHECK (kind IN ('baseline', 'explore', 'merge', 'grade'));
+ALTER TABLE artifacts DROP CONSTRAINT IF EXISTS artifacts_kind_check;
+ALTER TABLE artifacts ADD CONSTRAINT artifacts_kind_check CHECK (kind IN ('patch', 'handoff', 'log', 'report', 'bundle', 'proof', 'shot'));
+ALTER TABLE job_artifacts DROP CONSTRAINT IF EXISTS job_artifacts_kind_check;
+ALTER TABLE job_artifacts ADD CONSTRAINT job_artifacts_kind_check CHECK (kind IN ('patch', 'handoff', 'log', 'report', 'bundle', 'proof', 'shot'));
+-- stage proof: the hidden tests (artifact_digest) on the unchanged project
+ALTER TABLE evidence DROP CONSTRAINT IF EXISTS evidence_stage_check;
+ALTER TABLE evidence ADD CONSTRAINT evidence_stage_check CHECK (stage IN ('proof', 'screen', 'final'));
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS area TEXT[] NOT NULL DEFAULT '{}';      -- file patterns it was given
+
+-- What a project needs beside its own files (swarm.environment): packages in a volume that agents and judge share, read-only
+CREATE TABLE IF NOT EXISTS environments (
+    key         TEXT        PRIMARY KEY,                    -- of the recipe and the content of the package files
+    chat_id     UUID        REFERENCES chats(id),
+    recipe      JSONB       NOT NULL,
+    volume      TEXT,                                       -- NULL: nothing to install, or it failed
+    digest      TEXT,                                       -- of the volume's content
+    ok          BOOLEAN     NOT NULL,
+    log         TEXT        NOT NULL DEFAULT '',            -- the end of what the installation printed, if it failed
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    used_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- how the project is started, once that has worked in a container: {"command", "url"}
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS starts JSONB NOT NULL DEFAULT '{}';
+
+-- What the orchestrator decided beside the requirements, from when the plan is taken: {"assumed", "interfaces", "start", "url", "owners"}
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS plan JSONB;
+-- What the person asked for in a round, one by one (swarm.requirements)
+CREATE TABLE IF NOT EXISTS requirements (
+    job_id    UUID     NOT NULL REFERENCES jobs(id),
+    number    INTEGER  NOT NULL CHECK (number >= 1),
+    words     TEXT     NOT NULL,
+    proof     TEXT     NOT NULL CHECK (proof IN ('test', 'keeps', 'look')),
+    expect    TEXT     NOT NULL DEFAULT '',
+    state     TEXT     NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'proven', 'failed', 'unproven')),
+    why       TEXT     NOT NULL DEFAULT '',
+    settled_by UUID    REFERENCES jobs(id),                 -- a later round that took it up
+    PRIMARY KEY (job_id, number)
+);
+
+-- What agents found out (swarm.findings). Never changed, except that code sets `label` to proven and back.
+CREATE TABLE IF NOT EXISTS findings (
+    id          BIGSERIAL   PRIMARY KEY,
+    chat_id     UUID        NOT NULL REFERENCES chats(id),
+    job_id      UUID        NOT NULL REFERENCES jobs(id),
+    attempt_id  UUID        NOT NULL REFERENCES attempts(id),
+    label       TEXT        NOT NULL CHECK (label IN ('unproven', 'failed', 'proven')),
+    text        TEXT        NOT NULL,
+    files       TEXT[]      NOT NULL DEFAULT '{}',
+    ran         TEXT        NOT NULL DEFAULT '',            -- the command that shows it
+    result      JSONB       NOT NULL DEFAULT '{}',          -- what code saw when it ran that
+    corrects    BIGINT      REFERENCES findings(id),
+    builds_on   BIGINT[]    NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS findings_chat ON findings (chat_id, id);

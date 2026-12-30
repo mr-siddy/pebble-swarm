@@ -90,8 +90,8 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import (agents, attached, bill, capacity, chats, crew, faults, gate, jobs, leases, ledger, metering, orchestrator, receipts, scheduler,
-                   session, settlement, sources, store, strategies, strategy, talk, team)
+from swarm import (agents, attached, bill, capacity, chats, crew, faults, gate, jobs, leases, ledger, metering, orchestrator, receipts, requirements,
+                   scheduler, session, settlement, sources, store, strategies, strategy, talk, team)
 from swarm import grader as grader_mod
 from swarm.agents import AGENT_IMAGE
 from swarm.config import instance_id
@@ -465,6 +465,8 @@ class Runner:
             return True   # a session thread recorded a patch after the screen check: screen it first
         if view.swarm is not None and not view.sessions and self.room is not None:      # for the orchestrator to know
             view = replace(view, swarm=replace(view.swarm, room=self.room.more(capacity.learned(self.conn))))
+        if job["plan"] is None and view.swarm is not None and view.strategy == orchestrator.ORCHESTRATED and (plan := orchestrator.agreed(view)):
+            requirements.keep(self.conn, job_id, plan)
         while True:
             decision = strategies.decide(view, grade_margin_s=strategy.GRADE_MARGIN_S, min_hold_micros=strategy.MIN_HOLD_MICROS)
             if not isinstance(decision, WorkOrder):
@@ -686,11 +688,12 @@ class Runner:
                 if chat_id is not None:
                     if member is None:
                         member = team.add(self.conn, chat_id, team.ORCHESTRATOR if order.role == "route" else team.WORKER, source.name, source.agent, order.nth)
-                    elif (member.source, member.cli) != (source.name, source.agent):
+                    elif order.fresh or (member.source, member.cli) != (source.name, source.agent):
                         member = team.move(self.conn, member.id, source.name, source.agent)
                     given = order.want.over(member.given)
                     if given != member.given and (given.model or given.effort):
                         team.give(self.conn, member.id, given)
+                    team.own(self.conn, member, order.area)
                     use = crew.use(source, self._own_pick(chat_id, member, order), team.picks(self.conn, chat_id) if not self._boss(member, order) else {},
                                    given)
                 task_id = jobs.add_task(self.conn, job_id, "explore", parent_digest=order.parent_digest, role=order.role, lane=order.lane,
@@ -702,6 +705,8 @@ class Runner:
                                           **({"why": order.why} if order.why else {}),
                                           **({"model": use.model, "effort": use.effort, "by": use.by} if chat_id is not None else {}),
                                           **({"joins": list(order.join)} if order.join else {}),
+                                          **{k: list(v) for k, v in (("area", order.area), ("requirements", order.requirements), ("after", order.after)) if v},
+                                          **({"fresh": True} if order.fresh else {}),
                                           **({"answers": str(order.answers)} if order.answers else {})}), task_id))
                 d = scheduler.dispatch(self.conn, task_id, source.supplier, order.hold_micros, now)
                 if order.answers:
@@ -773,7 +778,8 @@ class Runner:
 
     def _joined(self, job_id: UUID, task: Task, order: WorkOrder) -> WorkOrder:
         """Put several results together, as one patch that a session can start from."""
-        patch, conflicts = chats.merged_patch(grader_mod.repo_path(task), task.base_commit, [self.objects.get(d) for d in order.join])
+        patch, conflicts = chats.merged_patch(grader_mod.repo_path(task), task.base_commit, [self.objects.get(d) for d in order.join],
+                                              [d and self.objects.get(d) for d in order.starts])
         digest = self.objects.put(patch)
         store.put_artifact(self.conn, job_id, digest, "patch", list(order.join), None)
         return replace(order, parent_digest=digest, prompt=orchestrator.with_conflicts(order.prompt, conflicts), again=orchestrator.with_conflicts(order.again, conflicts))

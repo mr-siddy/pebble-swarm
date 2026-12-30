@@ -26,7 +26,7 @@ class SessionRecord:
     screen_verdict: str | None       # grader screen verdict, None if not screened
     screen_metrics: dict[str, Any] = field(default_factory=dict)   # public screen stage details
     lost: bool = False               # attempt fenced / lost (crash, lease expiry)
-    role: str = "work"               # work | plan | route | reply (only a work session's patch is kept)
+    role: str = "work"               # work | plan | route | reply | proof | check | merge (only the patch of work and merge is kept)
     lane: int = 0                    # branch / planner / position in the wave
     wave: int = 0                    # adaptive_swarm: which wave
     source: str | None = None        # the connected source it ran on (swarm.sources)
@@ -61,6 +61,7 @@ class AgentView:
     files: tuple[str, ...] = ()      # that its last patches changed, newest first
     notes: str = ""                  # HANDOFF.md of the last session that left one
     full: int | None = None          # how full its memory is, in percent of what it may grow to; None: not known
+    area: tuple[str, ...] = ()       # file patterns it was given before
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,18 @@ class RoundView:
     work: tuple[tuple[str, str], ...] = ()     # who worked, and what they said at the end
     told: tuple[tuple[str, str], ...] = ()     # who was told what meanwhile
     ended: str = ""
+    questions: tuple[str, ...] = ()  # the round ended with these, from the orchestrator to the person
+
+
+@dataclass(frozen=True)
+class FindingView:
+    """An entry of the project's log (swarm.findings)."""
+    id: int
+    label: str                       # unproven | failed | proven
+    by: str                          # the agent's name
+    text: str
+    files: tuple[str, ...] = ()
+    evidence: str = ""               # the command that shows it, and how that ended
 
 
 @dataclass(frozen=True)
@@ -88,6 +101,10 @@ class SwarmView:
     picks: Mapping[str, Any] = field(default_factory=dict)     # the model the person chose for each kind
     room: int | None = None          # how many more agents this computer has memory for now, about
     first_new: int = 0               # the number (swarm.names) of the first agent that is new in this round
+    unproven: tuple[tuple[str, str], ...] = ()     # what earlier rounds left unproven: the person's words, and why
+    findings: tuple[FindingView, ...] = ()         # of before this round, the newest first
+    owners: tuple[tuple[UUID | None, str, bool], ...] | None = None    # who does each part, why, and whether with a new conversation, as it
+    #                                  was decided when the plan was taken (swarm.requirements.keep); None: not yet
 
 
 @dataclass(frozen=True)
@@ -107,6 +124,13 @@ class BaselineRecord:
     check_seconds: float             # wall time of build + visible tests on the base tree
     visible_tests: int | None
     detail: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProofView:
+    """The hidden tests of a round (swarm.proof), once they have been tried on the unchanged project."""
+    digest: str | None               # None: nobody could write them
+    states: Mapping[int, str] = field(default_factory=dict)      # requirement -> "ready" | why it can prove nothing
 
 
 @dataclass(frozen=True)
@@ -134,6 +158,7 @@ class JobView:
     asked: tuple[QuestionView, ...] = ()       # oldest first
     held: frozenset[UUID] = frozenset()        # agents that cannot be woken now: their login is busy
     answering: frozenset[UUID] = frozenset()   # agents that are in a reply (set by swarm.orchestrator)
+    proof: ProofView | None = None   # None: not written, or not tried yet
 
 
 @dataclass(frozen=True)
@@ -153,6 +178,7 @@ class WorkOrder:
     agent: UUID | None = None        # who does it; None: a new agent
     again: str = ""                  # the prompt if that agent's conversation goes on, instead of `prompt`
     join: tuple[str, ...] = ()       # start from these patches put together, instead of `parent_digest`
+    starts: tuple[str | None, ...] = ()        # and what each of them started from; None = base (chats.merged_patch)
     want: Want = Want()              # kind, model and effort the orchestrator asked for
     handed: tuple[tuple[UUID, str], ...] = ()  # the agents whose earlier work it takes over, and what each last did
     why: str = ""                    # why the orchestrator wants a new agent
@@ -160,6 +186,18 @@ class WorkOrder:
     names: tuple[str, ...] = ()      # whom it can write to
     answers: UUID | None = None      # role reply: the message it is woken for
     asker: str = ""                  # and who wrote that
+    fresh: bool = False              # its agent starts a new conversation, under the same name
+    area: tuple[str, ...] = ()       # file patterns that are its own
+    requirements: tuple[int, ...] = ()         # what it has to meet
+    after: tuple[int, ...] = ()      # lanes it waited for
+
+
+@dataclass(frozen=True)
+class Merge:
+    """Put these patches together by code. The result is an attempt like a session's, of task kind `merge` and role `merge`."""
+    patches: tuple[str, ...]
+    wave: int
+    lane: int
 
 
 @dataclass(frozen=True)
@@ -177,4 +215,4 @@ class Wait:
     """Nothing to do now (e.g. a session is still running)."""
 
 
-Decision = WorkOrder | Freeze | Stop | Wait
+Decision = WorkOrder | Merge | Freeze | Stop | Wait
