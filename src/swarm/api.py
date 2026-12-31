@@ -22,7 +22,8 @@ POST /experiments/{id}/pause | resume | cancel
 GET  /jobs/{id}/patches/{digest}/file?path=  a file of the project with that patch applied, as text
 GET  /jobs/{id}/patches/{digest}/project.zip  the whole project with that patch applied
 GET  /chats                the projects' swarms, latest first (swarm.chats)
-POST /chats                the first message to one, with its folder if any; a folder's swarm that exists gets the message
+POST /chats                the first message to one, with its folder if any; a folder's swarm that exists gets the message.
+                          `crew`, here or with a later message: the agents, named by the person (swarm.crew.Mate)
 GET  /chats/{id}           what was said to it, and what became of each message
 POST /chats/{id}/messages  the next message: it starts a round, is told to an agent that works, or waits
 DELETE /chats/{id}/messages/{mid}  take back one that waits
@@ -250,6 +251,18 @@ class FileRequest(BaseModel):
     data: Base64Bytes = b""
 
 
+class MateRequest(BaseModel):
+    """What is missing or wrong is said by crew.enlist."""
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = ""
+    about: str = ""                                # what it is good at: the orchestrator reads it
+    instructions: str = ""                         # how it is to work: the agent reads it
+    kind: str = ""                                 # one of GET /models
+    model: str | None = None                       # None: the usual one
+    tests: bool = False                            # it writes the hidden tests and checks the results
+
+
 class MessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -261,6 +274,7 @@ class MessageRequest(BaseModel):
     to: UUID | None = None                         # the agent it is for; None: the orchestrator
     message_id: UUID | None = None                 # chosen by the client: a repeated request is the same message
     files: list[FileRequest] = []
+    crew: list[MateRequest] | None = None          # the agents, from the next round on; None: as they are
 
 
 class FolderRequest(BaseModel):
@@ -672,14 +686,18 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         with conn_factory() as conn, swarm_errors():
             if req.strategy not in strategies.ALL:      # now, not when its turn comes
                 raise _bad(f"strategy must be one of {list(strategies.ALL)}, got {req.strategy!r}")
+            if req.crew is not None and req.strategy != strategies.ORCHESTRATED:
+                raise _bad(f"a crew works only with the strategy {strategies.ORCHESTRATED}")
             try:
-                sources.select(sources.list_all(conn), req.sources, req.strategy)
-            except sources.SourceError as e:
+                on = {crew.kind_of(s) for s in sources.select(sources.list_all(conn), req.sources, req.strategy)}
+                mates = None if req.crew is None else crew.enlist([m.model_dump() for m in req.crew], tuple(k for k in kinds_now(conn) if k.id in on),
+                                                                  (names.ORCHESTRATOR, *names.HELPERS.values()))
+            except (sources.SourceError, crew.WantError) as e:
                 raise _bad(str(e)) from None
             sent = swarms.send(conn, chat_id, req.text, new=new, folder=folder, to=req.to,
                                message_id=req.message_id or (chat_id if new else None), request=asked,
                                files=[attached.Given(f.label, f.name, f.data, f.path) for f in req.files],
-                               picks={p.who: w.kept() for p in getattr(req, "picks", []) if (w := pick_of(conn, p))})
+                               picks={p.who: w.kept() for p in getattr(req, "picks", []) if (w := pick_of(conn, p))}, mates=mates)
             kept = chats.show(conn, config.tenant, sent.chat_id)
         return {"id": str(sent.chat_id), "message_id": str(sent.message_id), "state": sent.state,
                 "job_id": str(sent.job_id) if sent.job_id else None, "left_out": kept["left_out"], "too_large": kept["too_large"]}

@@ -54,7 +54,9 @@ A project folder has one swarm: its agents, their logins and everything said abo
 
 Agents last longer than their containers. The conversation that Claude Code or Codex keeps is copied out after each turn and put back before the next. To tell an agent something while it works, a small script in its container ([`talk_script.py`](../src/swarm/talk_script.py)) interrupts the CLI and goes on with your words.
 
-Agents of a round can write to each other ([`talk.py`](../src/swarm/talk.py)). An agent runs `swarm-say NAME "text"` in its container, which leaves a file in an outbox. `swarmd` reads it, believes nothing in it and stores the message.
+A client can name the agents itself, with `crew` in `POST /chats` or a later message: one to eight, each with a name, what it is good at, how it is to work, a kind and a model. From the next round on the swarm has these and no others. The orchestrator gives them parts by name, several to one if that fits, which are then done one after the other; a plan that names somebody else goes back. What the person wrote about how an agent works is quoted at the end of its prompt, below its task and the rules. If one of them has `tests`, the turns that write hidden tests and check results have its name, kind, model and instructions; each is still a new conversation, and nobody can write to it. An agent that keeps its name keeps its memory, and one that is no longer named is retired.
+
+Agents of a round can write to each other ([`talk.py`](../src/swarm/talk.py)). An agent runs `swarm-say NAME "text"` in its container, which leaves a file in an outbox. `swarmd` reads it, believes nothing in it and stores the message. `GET /jobs/{id}/detail` lists them all as `talk`, also those that have not arrived.
 
 - An agent that works is told the same way as by you, but when no command of it runs, or after a minute.
 - One that does not work is woken for a short turn of role `reply`. Its conversation goes on, what it changes is thrown away, and its final message is the answer. Such a turn costs like any other, but is no part of the round's work, and the round does not wait for it. It wakes nobody else.
@@ -90,14 +92,14 @@ All in [`src/swarm`](../src/swarm).
 | `local_setup.py`, `ollama.py`, `models.py` | `setup` and local models |
 | `service.py`, `install.py`, `doctor.py` | start, stop and check an installed app |
 | `daemon.py`, `api.py`, `webui.py` | `swarmd`, its HTTP API, the web app's sign-in |
-| `names.py` | what an agent is called: Flint, Opal, ... |
+| `names.py` | what an agent is called: Flint, Opal, ..., or as the person named it |
 | `detail.py` | What the web app draws: one swarm in full, and every swarm with its agents (`GET /world`) |
 | `card.py` | What a result does of what was asked: proven, unproven or failed, and what was assumed. Only from stored facts. Both apps show it |
 | `runner.py`, `strategies.py` | moves each job forward; decides on the next session |
 | `attached.py` | images and files that come with a message: kept in the object store, put into each agent's container under `/work/attached`, outside the project |
 | `orchestrator.py`, `team.py` | who does what, and when; the agents of a project |
 | `plans.py`, `prompts.py`, `areas.py`, `requirements.py` | what a plan can say and what is wrong with it; what agents are told; whose files a pattern means; what was asked for in a round |
-| `crew.py` | what agents can be with the connected logins: kinds, models, effort; and whose choice counts |
+| `crew.py` | what agents can be with the connected logins: kinds, models, effort; whose choice counts; and the agents that a person named |
 | `capacity.py` | measures the computer: how many agents fit, and how large a container and a project may be |
 | `talk.py`, `say_script.py` | what agents write to each other: takes it, gives it to who works, and answers from who was woken; the command `swarm-say` |
 | `session.py`, `agents.py`, `sandbox.py`, `talk_script.py` | runs one turn of an agent in one container, and tells it what you write meanwhile |

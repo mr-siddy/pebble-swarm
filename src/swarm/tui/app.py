@@ -127,7 +127,7 @@ def while_open(job):
     async def run(self, *args) -> None:
         try:
             await job(self, *args)
-        except NoMatches:
+        except (NoMatches, IndexError):        # IndexError: there is no screen left
             if self.is_running:
                 raise
     return run
@@ -417,8 +417,11 @@ class SwarmApp(App[None]):
 
     def addressed(self, text: str) -> tuple[str, dict | None]:
         """@Flint use tabs: the message, and the agent it is for."""
-        name, _, rest = text.removeprefix("@").partition(" ") if text.startswith("@") else ("", "", "")
-        member = next((a for a in self.team if name and a["name"].lower() == name.strip(",:").lower()), None)
+        member, rest = None, ""
+        for a in sorted(self.team, key=lambda a: len(a["name"])):       # a name can have several words; the longest one that fits counts
+            said, after = text[1:len(a["name"]) + 1], text[len(a["name"]) + 1:]
+            if text.startswith("@") and said.lower() == a["name"].lower() and after.lstrip(",:").startswith(" "):
+                member, rest = a, after.lstrip(",:")
         return (rest.strip(), None if member["kind"] == "orchestrator" else member) if member and rest.strip() else (text, None)
 
     @on(Prompt.Sent)
@@ -821,6 +824,9 @@ class SwarmApp(App[None]):
             return
         who = {"orchestrator": "orchestrator", "": ""} | {k["id"]: k["id"] for k in kinds} | {
             a["name"].lower(): a["id"] for a in kept["agents"] if a["kind"] == "worker"}
+        for n in who:           # a name that the person gave can have several words
+            if " " in n and f"{rest.lower()} ".startswith(n + " "):
+                name, more = n, rest[len(n):].split()
         if name.lower() not in who or len(more) > 2:
             self.say(f"Say whose model, then which one, then the effort if you like: /model orchestrator opus high. You have: {', '.join(n for n in who if n)}", RED)
         elif more:

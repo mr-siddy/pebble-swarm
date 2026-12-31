@@ -278,9 +278,10 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
     mine_are = sources.job_sources(job)
     on = {s.name: crew.kind_of(s) for s in mine_are}
     did = _did(conn, [m.id for m in seen if m.kind == team.WORKER], now["position"], objects)
+    mates = crew.mates((now["known"] or {}).get("crew"))
     known = {m.id: AgentView(m.id, m.name, m.cli, bool(m.session), on.get(m.source, ""), area=m.area, **did.get(m.id, {})) for m in seen}
     known = {i: a if a.goes_on else replace(a, full=None) for i, a in known.items()}
-    # those that came in this round are not there to choose from: the plan would mean somebody else once they are
+    # those that came in this round are not there to choose from: the plan would mean somebody else once they are. A crew is there from the start
     mine = {r["agent_id"] for r in conn.execute("SELECT agent_id FROM tasks WHERE job_id = %s AND agent_id IS NOT NULL", (job_id,)).fetchall()}
     old = {r["agent_id"] for r in conn.execute("SELECT DISTINCT agent_id FROM tasks WHERE agent_id = ANY(%s) AND job_id <> %s",
                                                (list(mine), job_id)).fetchall()}
@@ -294,20 +295,20 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
             "WHERE a.job_id = %s AND t.kind = 'explore' AND t.role <> 'reply' AND t.agent_id IS NOT NULL ORDER BY a.created_at, a.id", (r["job_id"],)).fetchall()
         # a plan that had to go back was told to nobody
         last = next((w for w in reversed(work) if w["role"] == "route"), None)
-        asked = orchestrator.questions(last["said"] or "") if r["outcome_reason"] == "answered" and work and last is work[-1] else ()
+        asked = orchestrator.asked(r["outcome_reason"], [(w["role"], w["said"] or "") for w in work])
         rounds.append(RoundView(r["text"], called.get(r["to_agent"], ""),
                                 tuple((called[w["agent_id"]], orchestrator.without_plan(w["said"] or "")) for w in work if w["role"] != "route" or w is last),
                                 _told(conn, r["job_id"], called), "It ended with these questions to the person." if asked else r["ended"], asked,
                                 str(r["job_id"]), r["ended"] == chats.TAKEN_OUT, frozenset(j for j, there in ((r["known"] or {}).get("folder") or {}).items() if not there)))
     facts = now["facts"]
     return SwarmView(attached.noted(now["text"], now["files"], now["position"]), known.get(now["to_agent"]), next((known[m.id] for m in seen if m.kind == team.ORCHESTRATOR), None),
-                     tuple(known[m.id] for m in seen if m.kind == team.WORKER and m.id not in mine - old), tuple(rounds[-ROUNDS_KNOWN:]),
+                     tuple(known[m.id] for m in seen if m.kind == team.WORKER and (mates or m.id not in mine - old)), tuple(rounds[-ROUNDS_KNOWN:]),
                      tuple(facts.get("changed", ())[:chats.CHANGED_SHOWN]), bool(facts.get("set_aside")), _told(conn, job_id, called),
                      sources.kinds(conn, mine_are, job["rate_card_version"], at or datetime.now(timezone.utc)), now["picks"],
                      first_new=max((m.nth + 1 for m in members if m.kind == team.WORKER and m.id not in mine - old), default=0),
                      owners=tuple((who and UUID(who), why, fresh) for who, why, fresh in job["plan"]["owners"]) if job["plan"] else None,
                      unproven=tuple(map(tuple, before["open"])) if "open" in before else requirements.open_of(conn, now["chat_id"], now["position"]),
-                     findings=findings.before(conn, now["chat_id"], now["position"]))
+                     findings=findings.before(conn, now["chat_id"], now["position"]), crew=mates)
 
 
 def _did(conn: psycopg.Connection, agents: list[UUID], before: int, objects: Objects | None) -> dict[UUID, dict[str, Any]]:
@@ -356,7 +357,7 @@ def _asked(conn: psycopg.Connection, job_id: UUID) -> tuple[QuestionView, ...]:
     out = []
     for q in talk.waiting(conn, job_id):
         m = team.get(conn, q["to_agent"])
-        out.append(QuestionView(q["id"], q["from_attempt"], names.called(q["from_kind"], q["from_nth"]),
+        out.append(QuestionView(q["id"], q["from_attempt"], names.called(q["from_kind"], q["from_nth"], q["from_name"]),
                                 AgentView(m.id, m.name, m.cli, bool(m.session)), q["text"], q["tries"]))
     return tuple(out)
 

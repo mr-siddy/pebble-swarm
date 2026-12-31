@@ -70,6 +70,7 @@ class Plan:
     start: str = ""                     # how the project is started, if the orchestrator says so: a command ...
     url: str = ""                       # ... and the address where it answers
     unknown: tuple[tuple[str, str], ...] = ()      # (who, whom): what it names as a part and is none
+    strangers: tuple[str, ...] = ()     # with a crew: names it gives work to that nobody in it has
 
 
 # ---------------------------------------------------------------- reading the plan
@@ -111,8 +112,9 @@ def questions(said: str) -> tuple[str, ...]:
     return plan.questions if plan and plan.do == "ask" else ()
 
 
-def read(said: str, agents: tuple[AgentView, ...], kinds: tuple[Kind, ...] = ()) -> Plan | None:
-    """The plan in the orchestrator's final message; None if there is none that can be followed."""
+def read(said: str, agents: tuple[AgentView, ...], kinds: tuple[Kind, ...] = (), crew_only: bool = False) -> Plan | None:
+    """The plan in the orchestrator's final message; None if there is none that can be followed. `crew_only`: `agents` are all there are.
+    Each can have several parts, one after the other, and what it is was decided by the person."""
     found = _found(said)
     if found is None:
         return None
@@ -134,24 +136,41 @@ def read(said: str, agents: tuple[AgentView, ...], kinds: tuple[Kind, ...] = ())
         return Plan("compete", parts, **more, **_agreed(plan, parts)) if task else None
     if plan["do"] != "work" or not isinstance(given, list) or not given:
         return None
-    known, parts = {a.name.lower(): a for a in agents}, []
+    known, parts, strangers = {a.name.lower(): a for a in agents}, [], []
     for n, g in enumerate(given, 1):
         task = _task(g.get("task")) if isinstance(g, dict) else ""
         if not task:
             return None
-        agent = known.pop(str(g.get("name", "")).strip().lower(), None)     # one agent, one task
+        name = str(g.get("name", "")).strip()
+        agent = known.get(name.lower()) if crew_only else known.pop(name.lower(), None)     # one agent, one task
+        if crew_only and agent is None:
+            strangers.append(_line(name, 80) or "new")
+        again = crew_only and agent is not None and any(p.agent == agent for p in parts)
         mine = ids if len(given) == 1 and "requirements" not in g else tuple(dict.fromkeys(map(_number, _list(g.get("requirements")))))
-        parts.append(Part(task, agent, want=crew.asked(g, kinds, agent.on if agent else ""), given=_given(g.get("from"), agents, agent),
+        parts.append(Part(task, agent, want=Want() if crew_only else crew.asked(g, kinds, agent.on if agent else ""), given=_given(g.get("from"), agents, agent),
                           why="" if agent else _task(g.get("why"))[:WHY_CHARS], area=_area(g.get("area")), requirements=mine,
-                          label=_line(g.get("part"), 80) or (agent.name if agent else str(n))))
+                          label=_line(g.get("part"), 80) or (agent.name if agent and not again else str(n))))
     agreed = _agreed(plan, parts)
     for i, g in enumerate(given):
         after, wrong = _places(g.get("after"), parts)
         parts[i] = replace(parts[i], after=after)
         agreed["unknown"] += tuple((f'The part "{parts[i].label}" waits for', x) for x in wrong)
+    if crew_only:
+        parts = _in_turn(parts)
     check = plan.get("check")
     return Plan("work", tuple(parts), check is True or isinstance(check, dict), crew.asked(check, kinds) if isinstance(check, dict) else Want(),
-                **more, **agreed)
+                **more, **agreed, strangers=tuple(dict.fromkeys(strangers)))
+
+
+def _in_turn(parts: list[Part]) -> list[Part]:
+    """Several parts of one agent are done one after the other, each from the work of the one before."""
+    out, last, needs = list(parts), {}, before(parts)
+    for n in sorted(range(len(parts)), key=lambda n: len(needs[n])):        # none before what it needs, so nothing gets to wait for itself
+        if a := parts[n].agent:
+            if a.id in last and last[a.id] not in needs[n]:
+                out[n] = replace(parts[n], after=(*parts[n].after, last[a.id]))
+            last[a.id] = n
+    return out
 
 
 def _wishes(given: object) -> tuple[Requirement, ...]:
@@ -237,6 +256,9 @@ def problems(plan: Plan, message: str, agents: tuple[AgentView, ...]) -> tuple[s
     out += [f'The part "{p.label}" has a requirement that is not in the list.' for p in plan.parts if set(p.requirements) - set(ids)]
     labels = [p.label.lower() for p in plan.parts]
     out += [f'Several parts are called "{n}".' for n in dict.fromkeys(n for n in labels if labels.count(n) > 1)]
+    if plan.strangers:
+        out.append(f"There is no {' and no '.join(f'"{x}"' for x in plan.strangers)} that can get a part. The person named the agents, and you can start no others: "
+                   f"{', '.join(a.name for a in agents)}.")
     there = {a.name.lower() for a in agents}
     out += [f'{who} "{whom}", ' + ("an agent that has no part in this plan." if whom.lower() in there else "and no part is called so.")
             for who, whom in plan.unknown]
@@ -249,7 +271,7 @@ def problems(plan: Plan, message: str, agents: tuple[AgentView, ...]) -> tuple[s
     if circle := [p.label for i, p in enumerate(plan.parts) if i in needs[i]]:
         out.append(f"Nothing can start here, because each waits for the other: {', '.join(circle)}.")
     out += [f'"{p.label}" waits for "{q.label}", but no interface says what they agree on.' for p in plan.parts for q in (plan.parts[i] for i in p.after)
-            if q is not p and not any({p.label, q.label} <= set(x.between) for x in plan.interfaces)]
+            if q is not p and (p.agent is None or q.agent != p.agent) and not any({p.label, q.label} <= set(x.between) for x in plan.interfaces)]
     return tuple(out)
 
 

@@ -103,7 +103,7 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
     ids = [r["id"] for r in rows]
     found = conn.execute(
         """
-        SELECT a.id, a.job_id, a.state, a.created_at, t.role, t.source, t.parent_digest, t.told, t.agent_id, g.kind, g.nth,
+        SELECT a.id, a.job_id, a.state, a.created_at, t.role, t.source, t.parent_digest, t.told, t.agent_id, g.kind, g.nth, g.name,
                g.retired_at IS NOT NULL AS retired,
                CASE WHEN a.state = 'succeeded' AND t.role NOT IN ('proof', 'check') THEN NULLIF(a.output_digest, '') END AS patch,
                (SELECT e.verdict FROM evidence e WHERE e.job_id = a.job_id AND e.stage = 'screen'
@@ -114,6 +114,7 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
         FROM attempts a JOIN tasks t ON t.id = a.task_id LEFT JOIN agents g ON g.id = t.agent_id
         WHERE a.job_id = ANY(%s) AND t.kind IN ('explore', 'merge') ORDER BY a.created_at, a.id
         """, (ids,)).fetchall()
+    tester = names.testers(conn, ids)
     maker: dict[tuple[UUID, str], str] = {}     # who first handed in a patch, in each round
     for a in sorted((a for a in found if a["patch"]), key=lambda a: a["ended_at"] or now):
         maker.setdefault((a["job_id"], a["patch"]), str(a["agent_id"] or a["id"]))
@@ -144,7 +145,7 @@ def world(conn: psycopg.Connection, tenant: str, now: datetime) -> dict:
             parts = [maker[a["job_id"], x] for x in (a["told"] or {}).get("joins", []) if (a["job_id"], x) in maker]
             by = parts[0] if parts else maker.get((a["job_id"], a["parent_digest"]))
             s["agents"][aid] = {
-                "id": aid, "name": names.called(a["kind"], a["nth"]) if a["kind"] else names.HELPERS.get(a["role"]) or names.agent_name(sum(
+                "id": aid, "name": names.called(a["kind"], a["nth"], a["name"]) if a["kind"] else names.helper(a["role"], tester.get(a["job_id"])) or names.agent_name(sum(
                     x["role"] not in names.HELPERS for x in s["agents"].values())),
                 "role": a["role"], "source": a["source"], "state": a["state"], "retired": bool(a["retired"]),
                 "started_at": old["started_at"] if old else _iso(a["created_at"]), "ended_at": _iso(a["ended_at"]),
@@ -218,7 +219,7 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
             "patch_digest": (r["output_digest"] or None) if done else None, "parent_digest": r["parent_digest"], "verdict": r["verdict"] if done else None,
             "told": {k: told[k] for k in ("model", "effort", "by") if told.get(k)}, "vitals": doing.get(r["id"], {}), "steps": _steps(steps.get(r["id"], []), r["role"]),
             "said": words[r["id"]], "noted": noted[r["id"]]})
-    said = conn.execute(f"SELECT m.*, {chats.WAITS} AS waits, 'worker' AS kind, 0 AS nth FROM chat_messages m WHERE m.to_agent = %(a)s "
+    said = conn.execute(f"SELECT m.*, {chats.WAITS} AS waits, 'worker' AS kind, 0 AS nth, NULL AS name FROM chat_messages m WHERE m.to_agent = %(a)s "
                         "OR (m.to_agent IS NULL AND m.chat_id = %(c)s AND m.position > %(p)s) ORDER BY m.position DESC LIMIT 50",
                         {"a": agent_id, "c": g["chat_id"] if g and g["kind"] == "orchestrator" else None,
                          "p": g["fresh_from"] if g and g["retired_at"] is None else 0}).fetchall()[::-1]
@@ -228,7 +229,7 @@ def agent(conn: psycopg.Connection, tenant: str, agent_id: UUID, now: datetime) 
         return out | {"chat_id": None, "project": chats.name_of(alone) if alone["chat_id"] else job_name(alone["task_path"]), "folder": None, "kind": "worker",
                       "name": names.of_job(conn, alone["job_id"]).get(agent_id, ""), "source": alone["source"], "remembers": False, "can_talk": False}
     return out | {"chat_id": str(g["merged_into"] or g["chat_id"]), "project": chats.name_of(g), "folder": g["folder"], "kind": g["kind"],
-                  "name": names.called(g["kind"], g["nth"]), "source": g["source"], "remembers": bool(g["session"]), "can_talk": g["retired_at"] is None}
+                  "name": names.called(g["kind"], g["nth"], g["name"]), "source": g["source"], "remembers": bool(g["session"]), "can_talk": g["retired_at"] is None}
 
 
 def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: ObjectStore,
@@ -267,7 +268,7 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
 
     called = names.of_job(conn, jid)
     steps, doing = activity.of_attempts(conn, list(called)), vitals.of_attempts(conn, list(called))
-    attempts = []
+    attempts, turns = [], []
     for a in conn.execute(
             """
             SELECT a.id, a.state, a.epoch, a.supplier, a.created_at, a.output_digest, a.result,
@@ -296,6 +297,8 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
                     "summary": orchestrator.without_plan(res.get("summary") or ""), "error": res.get("error"),
                     "notes": _notes(objects, a["handoff_digest"])}
         attempts.append(out)
+        if a["kind"] == "explore" and a["role"] != "reply" and a["agent_id"]:
+            turns.append((a["role"], res.get("summary") or ""))
 
     frozen = conn.execute("SELECT parent_digest FROM tasks WHERE job_id = %s AND kind = 'grade' "
                           "ORDER BY created_at, id LIMIT 1", (jid,)).fetchone()
@@ -324,6 +327,8 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
         "evidence": checks,
         "card": card.of_job(conn, job),
         "messages": messages(attempts, checks, events, job, typed, told, talk.heard(conn, jid)),
+        "talk": talk.of_job(conn, jid),
+        "questions": list(orchestrator.asked(job["outcome_reason"], turns)),       # to the person, who has to answer them
         "findings": findings.of_job(conn, jid),
         "frozen_digest": frozen["parent_digest"] if frozen else None,
         "events": [{"id": e["id"], "topic": e["topic"], "at": _iso(e["created_at"]),

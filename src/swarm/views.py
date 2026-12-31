@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any, Mapping
 from uuid import UUID
 
-from swarm.crew import Kind, Want
+from swarm.crew import Kind, Mate, Want
 
 
 @dataclass(frozen=True)
@@ -113,6 +113,7 @@ class SwarmView:
     findings: tuple[FindingView, ...] = ()         # of before this round, the newest first
     owners: tuple[tuple[UUID | None, str, bool], ...] | None = None    # who does each part, why, and whether with a new conversation, as it
     #                                  was decided when the plan was taken (swarm.requirements.keep); None: not yet
+    crew: tuple[Mate, ...] = ()      # the agents that the person named: then there are no others, and `agents` has those that build
 
 
 @dataclass(frozen=True)

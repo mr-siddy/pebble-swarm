@@ -602,12 +602,12 @@ class Runner:
         blocked, running = sources.blocked_names(self.conn, available, now), self._sessions_by_source()
         if order.role == "reply":       # only with the login its conversation is with: with another one it would remember nothing
             return next((s for s in available if s.name == member.source and s.name not in blocked and not sources.busy(s, running)), None)
-        if order.role == "proof":
+        if order.role == "proof" and not order.want.on:
             return sources.another(available, order.other_than, blocked, running)
-        role = "work" if order.role in ("route", "check") else order.role
+        role = "work" if order.role in ("route", "check", "proof") else order.role
         chat_id = self._chat(job["id"]) if view.swarm is not None else None
         at = {s.name: crew.kind_of(s) for s in available}
-        on = self._own_pick(chat_id, member, order).on if chat_id is not None else ""
+        on = self._own_pick(chat_id, member, order, view.swarm.crew).on if chat_id is not None else ""
         if on not in at.values():
             on = "" if member else order.want.on
         if member is not None and member.source and (not on or at.get(member.source) == on):
@@ -643,9 +643,12 @@ class Runner:
         """The memory that a session of it takes, about."""
         return capacity.learned(self.conn, source.name) + int(self._project(job_id, task) * capacity.COPY)
 
-    def _own_pick(self, chat_id: UUID, member: team.Member | None, order: WorkOrder) -> crew.Want:
+    def _own_pick(self, chat_id: UUID, member: team.Member | None, order: WorkOrder, mates: tuple[crew.Mate, ...]) -> crew.Want:
         """What the person chose for this very agent."""
-        return crew.want(team.picks(self.conn, chat_id).get(crew.ORCHESTRATOR)) if self._boss(member, order) else member.pick if member else crew.Want()
+        if self._boss(member, order):
+            return crew.want(team.picks(self.conn, chat_id).get(crew.ORCHESTRATOR))
+        mate = crew.named(mates, member.name) if member else crew.tester(mates) if order.role in names.TESTS else None
+        return member and member.pick or (mate.want if mate else crew.Want())
 
     @staticmethod
     def _boss(member: team.Member | None, order: WorkOrder) -> bool:
@@ -1164,7 +1167,8 @@ class Runner:
         try:
             with self.conn.transaction():
                 if order.role in names.HELPERS:         # new each time, and no agent of the project: nobody can write to it
-                    use = crew.use(source, crew.Want(), team.picks(self.conn, chat_id) if chat_id is not None else {}, order.want)
+                    own = self._own_pick(chat_id, None, order, view.swarm.crew) if chat_id is not None else crew.Want()
+                    use = crew.use(source, own, team.picks(self.conn, chat_id) if chat_id is not None else {}, order.want)
                 elif chat_id is not None:
                     if member is None:
                         member = team.add(self.conn, chat_id, team.ORCHESTRATOR if order.role == "route" else team.WORKER, source.name, source.agent, order.nth)
@@ -1174,7 +1178,7 @@ class Runner:
                     if given != member.given and (given.model or given.effort):
                         team.give(self.conn, member.id, given)
                     team.own(self.conn, member, order.area)
-                    use = crew.use(source, self._own_pick(chat_id, member, order), team.picks(self.conn, chat_id) if not self._boss(member, order) else {},
+                    use = crew.use(source, self._own_pick(chat_id, member, order, view.swarm.crew), team.picks(self.conn, chat_id) if not self._boss(member, order) else {},
                                    given)
                 task_id = jobs.add_task(self.conn, job_id, "explore", parent_digest=order.parent_digest, role=order.role, lane=order.lane,
                                         wave=order.wave, source=source.name, agent_id=member.id if member else None)

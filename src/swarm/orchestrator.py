@@ -51,6 +51,11 @@ Together with the builders starts one that builds nothing, role `proof`: it writ
 there. Only a `whole` result is held against them, and until they are there it counts as one that is still being made
 (`held`). `proofs` says when nothing more will come: its turn was lost twice, or there is no money, time or login for it.
 
+With a crew (`SwarmView.crew`) the person named the agents, and there are no others: a plan that gives work to somebody else goes
+back like any other mistake, nobody competes, and several parts of one agent follow each other (plans.read). Without a plan the
+first of them gets the message. The one that tests is who writes the hidden tests and checks: its kind, model and instructions
+count then, and everything else is as without it.
+
 Work sessions carry wave 1 and their part as lane, also when they repair a part that others wait for; later ones a higher wave,
 and as lane what they are for. In rounds from before version 0.2 an agent put the parts together: role `work`, lane JOIN.
 
@@ -68,11 +73,11 @@ from uuid import UUID
 
 from swarm import areas, plans, proof
 from swarm.attached import without
-from swarm.crew import Want
+from swarm.crew import Want, tester
 from swarm.names import agent_name
 from swarm.plans import Part, Plan, questions, read, without_plan  # noqa: F401 - used through this module
 from swarm.prompts import (_brief, _others, back_prompt, check_prompt, compete_prompt, finish_prompt, named_files, proof_prompt, repair_prompt, reply_prompt,
-                           learned, route_prompt, task_prompt, with_conflicts, with_log, with_start, wrong_with)
+                           learned, manner, route_prompt, task_prompt, with_conflicts, with_log, with_start, wrong_with)
 from swarm.strategy import CANDIDATE_VERDICTS, best_candidate, best_failed, deadline_guard, failure
 from swarm.views import AgentView, Decision, Freeze, JobView, Merge, ProofView, RunningSession, SessionRecord, Stop, Wait, WorkOrder
 
@@ -118,11 +123,17 @@ def agreed(view: JobView) -> Plan | None:
 
 def _as_it_is(view: JobView) -> Plan:
     swarm = view.swarm
-    return plans.whole(Plan("work", (Part(swarm.message, swarm.to, direct=swarm.to is not None),)), without(swarm.message))
+    who = swarm.to or (swarm.agents[0] if swarm.crew else None)
+    return plans.whole(Plan("work", (Part(swarm.message, who, direct=swarm.to is not None),)), without(swarm.message))
+
+
+def asked(reason: str | None, turns: list[tuple[str, str]]) -> tuple[str, ...]:
+    """The questions to the person that a round ended with. `reason`: why it ended; `turns`: role and last words of its agents' turns, oldest first."""
+    return questions(turns[-1][1]) if reason == "answered" and turns and turns[-1][0] == "route" else ()
 
 
 def _read(view: JobView, s: SessionRecord) -> Plan | None:
-    plan = None if s.lost else read(s.said, view.swarm.agents, view.swarm.kinds)
+    plan = None if s.lost else read(s.said, view.swarm.agents, view.swarm.kinds, bool(view.swarm.crew))
     return plans.alone(plan) if plan and _small(view) else plan
 
 
@@ -137,6 +148,8 @@ def _wrong(view: JobView, plan: Plan) -> tuple[str, ...]:
     swarm = view.swarm
     if plan.do == "ask" and swarm.rounds and swarm.rounds[-1].questions:
         return ("The person has just answered your questions, so do not ask again. Decide with what you know, and say in \"assumed\" what you take for granted.",)
+    if plan.do == "compete" and swarm.crew:
+        return ("The person named the agents, and they do not compete. Give each its own part, by name.",)
     said = [swarm.message, *(text for name, text in swarm.told if swarm.orchestrator and name == swarm.orchestrator.name), *(words for words, _ in swarm.unproven)]
     for r in reversed(swarm.rounds):
         if not r.questions:
@@ -164,7 +177,18 @@ def building(view: JobView) -> JobView:
 def decide(view: JobView, compete, *, grade_margin_s: int, min_hold_micros: int) -> Decision:
     """`compete(view)`: the rules for two agents on one task (swarm.strategies)."""
     order = _decide(without_replies(view), compete, grade_margin_s=grade_margin_s, min_hold_micros=min_hold_micros)
-    return _reply(view, grade_margin_s, min_hold_micros) or order if isinstance(order, Wait) else order
+    order = _reply(view, grade_margin_s, min_hold_micros) or order if isinstance(order, Wait) else order
+    return _of_crew(view, order) if view.swarm.crew and isinstance(order, WorkOrder) else order
+
+
+def _of_crew(view: JobView, order: WorkOrder) -> WorkOrder:
+    """For a member of the crew, with what the person says about how it works. Nobody new is started: what would be for one is for
+    a member whose login may use its model, as far as that is known."""
+    if order.role == "work" and order.agent is None:
+        refused = {s.agent for s in view.sessions if s.ended_by == REFUSED}
+        order = replace(order, agent=next((a.id for a in view.swarm.agents if a.id not in refused), view.swarm.agents[0].id), again="")
+    how = manner(view.swarm, order)
+    return replace(order, prompt=order.prompt + how, again=order.again and order.again + how)
 
 
 def _reply(view: JobView, margin: int, least: int) -> WorkOrder | None:
@@ -243,9 +267,15 @@ def _proof(view: JobView, plan: Plan, margin: int, least: int) -> WorkOrder | No
     hold, takes = _share(view, PROOF_PERCENT, 1, least), min(PROOF_TIMEOUT_S, view.session_timeout_s)
     if not hold or _full(replace(view, session_timeout_s=takes), margin):
         return None
-    return WorkOrder(parent_digest=None, prompt=proof_prompt(view, plan, asked, wrong or None), handoff="", hold_micros=hold, role="proof", wave=1,
+    return WorkOrder(parent_digest=None, prompt=proof_prompt(view, plan, asked, wrong or None), handoff="", hold_micros=hold, role="proof", wave=1, want=_tests_as(view),
                      session_timeout_s=takes, other_than=next(filter(None, builders), None), requirements=tuple(r.id for r in asked),
                      brief="put the hidden tests right" if wrong else "write hidden tests of what was asked")
+
+
+def _tests_as(view: JobView, otherwise: Want = Want()) -> Want:
+    """Kind and model of who tests, if the person named somebody."""
+    mate = tester(view.swarm.crew)
+    return mate.want if mate else otherwise
 
 
 def writer(view: JobView, margin: int, least: int) -> WorkOrder | None:
@@ -503,7 +533,7 @@ def _whole(view: JobView, plan: Plan, at: _Parts, later: list[SessionRecord], ma
             most = max(range(len(plan.parts)), key=lambda n: (len(at.changed(n)), -n))
             maker = last.source if last.role != "merge" else at.made(most) and at.made(most).source
             return WorkOrder(parent_digest=last.patch_digest, prompt=check_prompt(view, plan, last, twice), role="check", lane=CHECK, other_than=maker,
-                             want=plan.checker, brief="check this result, without changing it", proofs=twice, session_timeout_s=within.session_timeout_s,
+                             want=_tests_as(view, plan.checker), brief="check this result, without changing it", proofs=twice, session_timeout_s=within.session_timeout_s,
                              **{**more, "hold_micros": money})
     if good:
         return Freeze(last.patch_digest)
@@ -716,7 +746,7 @@ def _owners(view: JobView, parts: tuple[Part, ...]) -> tuple[Part, ...]:
         a, why = p.agent or chosen.get(n), p.why
         if n in chosen:
             why = f"{a.name} has worked on these files" + (f' (the orchestrator wanted a new agent: "{p.why}")' if p.why else "")
-        if full := a is not None and _nearly_full(a):
+        if full := a is not None and _nearly_full(a) and not any(parts[m].agent == a for m in p.after):       # once in a round
             why += "; " * bool(why) + f"its memory was {a.full}% full, so it starts with a new conversation"
         out.append(_given_to(p, a, why, full))
     return tuple(out)

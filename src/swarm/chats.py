@@ -623,10 +623,11 @@ class Chats:
 
     def send(self, conn: psycopg.Connection, chat_id: UUID, text: str, *, new: bool = False, folder: Path | None = None,
              to: UUID | None = None, message_id: UUID | None = None, request: dict | None = None,
-             files: Sequence[attached.Given] = (), picks: dict[str, dict] | None = None) -> Sent:
+             files: Sequence[attached.Given] = (), picks: dict[str, dict] | None = None,
+             mates: list[dict] | None = None) -> Sent:
         """Take a message. `new`: make the chat if it is not there; the swarm of `folder` if it has one already.
         `to`: the agent it is for; None is the orchestrator. The same `message_id` twice is one message.
-        `picks`: the models chosen before there was a chat (swarm.crew)."""
+        `picks`: the models chosen before there was a chat (swarm.crew). `mates`: the crew from the next round on (crew.enlist); None leaves it."""
         text = text.strip()
         if not text:
             raise ChatError("write what you want done first")
@@ -652,10 +653,16 @@ class Chats:
                 _lock(conn, chat_id)
             for who, pick in (picks or {}).items():
                 team.picked(conn, chat_id, who, crew.want(pick))
+            if mates is not None:           # said last, so it counts more than an earlier /model
+                chat["crew"] = mates
+                conn.execute("UPDATE chats SET crew = %s WHERE id = %s", (Jsonb(mates), chat_id))
+                conn.execute("UPDATE agents SET pick = '{}' WHERE chat_id = %s AND kind = %s", (chat_id, team.WORKER))
             member = self._member(conn, chat_id, to)
             # what is for the orchestrator reaches it at once only while it decides; later it is a round of its own
             hears = member or next((m for m in team.of_chat(conn, chat_id) if m.kind == team.ORCHESTRATOR), None)
             attempt = team.running(conn, hears.id) if hears else None
+            if attempt is None and chat["crew"] and member and member.kind == team.WORKER and not crew.named(crew.builders(crew.mates(chat["crew"])), member.name):
+                raise ChatError(f"{member.name} is not in the crew any more, and takes no more messages")
             waits = not made and (conn.execute(OPEN_ROUND, (chat_id,)).fetchone() is not None or self._next(conn, chat_id) is not None)
             m = conn.execute(
                 "INSERT INTO chat_messages (id, chat_id, position, text, to_agent, attempt_id, request, files, created_at) "
@@ -760,12 +767,19 @@ class Chats:
         now = self._look(conn, chat) if look else Synced(_rev(repo, "refs/heads/main"), LeftOut(chat["left_out"], chat["too_large"]))
         task = self._root(chat["id"]) / "tasks" / str(m["position"]) / slug(m["text"])
         write_task(task, now.base, build_prompt(attached.noted(m["text"], m["files"], m["position"]), rounds(conn, chat["id"], chat["fresh_from"]), now.left_out.large))
+        if chat["crew"]:
+            from swarm.orchestrator import ORCHESTRATED      # as in _plain
+            if m["request"].get("strategy", ORCHESTRATED) != ORCHESTRATED:
+                raise ChatError(f"this project has a crew, and that works only with the strategy {ORCHESTRATED}")
+            team.follow(conn, chat["id"], crew.mates(chat["crew"]), self.clock())
+            # one that waited for somebody who is not there any more is for the orchestrator
+            conn.execute("UPDATE chat_messages m SET to_agent = NULL FROM agents g WHERE m.id = %s AND g.id = m.to_agent AND g.retired_at IS NOT NULL", (m["id"],))
         job_id = self.submit(conn, task, f"chat-{chat['id']}-{m['position']}", m["request"])
         # ahead: it starts from earlier results that are not in the folder, so its own one needs them there first
         facts = now.facts() | ({"ahead": not same_files(repo, now.base, "refs/heads/folder")} if chat["folder"] else {})
         known = {"folder": {str(r["job_id"]): r["in_folder"] for r in conn.execute(
                      "SELECT job_id, in_folder FROM chat_messages WHERE chat_id = %s AND position > %s AND in_folder IS NOT NULL", (chat["id"], chat["fresh_from"])).fetchall()},
-                 "open": requirements.open_of(conn, chat["id"], m["position"])}
+                 "open": requirements.open_of(conn, chat["id"], m["position"])} | ({"crew": chat["crew"]} if chat["crew"] else {})
         conn.execute("UPDATE chat_messages SET job_id = %s, base_commit = %s, attempt_id = NULL, facts = %s, known = %s WHERE id = %s",
                      (job_id, now.base, Jsonb(facts), Jsonb(known), m["id"]))
         return job_id
@@ -877,7 +891,7 @@ def show(conn: psycopg.Connection, tenant: str, chat_id: UUID) -> dict | None:
     if chat is None:
         return None
     said = conn.execute(
-        f"SELECT m.*, {WAITS} AS waits, j.state AS round, g.kind, g.nth FROM chat_messages m LEFT JOIN jobs j ON j.id = m.job_id "
+        f"SELECT m.*, {WAITS} AS waits, j.state AS round, g.kind, g.nth, g.name FROM chat_messages m LEFT JOIN jobs j ON j.id = m.job_id "
         "LEFT JOIN agents g ON g.id = m.to_agent WHERE m.chat_id = %s ORDER BY m.position", (chat["id"],)).fetchall()
     return {"id": str(chat["id"]), "title": chat["title"], "name": name_of(chat), "folder": chat["folder"], "left_out": chat["left_out"],
             "too_large": chat["too_large"], "fresh_from": chat["fresh_from"], "picks": chat["picks"],
@@ -894,6 +908,6 @@ def message(m: dict) -> dict:
     return {"id": str(m["id"]), "position": m["position"], "text": m["text"], "at": m["created_at"].isoformat(), "state": state,
             "job_id": str(m["job_id"]) if m["job_id"] else None,
             "attempt_id": str(m["attempt_id"]) if m["attempt_id"] else None,
-            "to": str(m["to_agent"]) if m["to_agent"] else None, "to_name": names.called(m["kind"], m["nth"]) if m["to_agent"] else None,
+            "to": str(m["to_agent"]) if m["to_agent"] else None, "to_name": names.called(m["kind"], m["nth"], m["name"]) if m["to_agent"] else None,
             "told_at": m["told_at"].isoformat() if m["told_at"] else None, "facts": m["facts"],
             "files": [{k: f[k] for k in ("label", "path", "size") if k in f} for f in m["files"]]}

@@ -8,6 +8,7 @@ Who decides on model and effort, first match wins:
   2. what they chose for all agents of its kind
   3. what the orchestrator asked for now, or when it gave this agent work before
   4. the model of the login
+With a crew (`Mate`) the person's choice for a member comes after 1, and what the orchestrator asked for does not count.
 
 The models are those that the CLIs in the agent image know, or that the providers name for them. A plan may refuse
 one: that is known only once it was tried, and is then kept with the login (sources.refused).
@@ -15,7 +16,8 @@ one: that is known only once it was tried, and is then kept with the login (sour
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import asdict, dataclass
 from typing import Any, Collection, Iterable, Mapping
 
 ORCHESTRATOR = "orchestrator"
@@ -41,6 +43,10 @@ MODELS = {
               ("gpt-6.1-sol", "the Sol before")),
 }
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}")
+
+
+CREW, NAME_CHARS, ABOUT_CHARS, HOW_CHARS = 8, 40, 300, 10_000      # members, and what is said of one
+_NAME = re.compile(r"[^\W_](?:[^\W_]|[ -])*")
 
 
 class WantError(ValueError):
@@ -159,6 +165,71 @@ def chosen(of: tuple[Kind, ...], model: str, effort: str = "", only: str | None 
     elif effort not in kind.efforts:
         raise WantError(f"the effort for {kind.id} is one of: default, {', '.join(kind.efforts)}" if kind.efforts else f"{kind.id} has no effort levels")
     return Want(kind.id, model or kind.default, effort)
+
+
+@dataclass(frozen=True)
+class Mate:
+    """A member of a crew: an agent that the person named."""
+    name: str
+    about: str = ""                             # what it is good at, for the orchestrator
+    instructions: str = ""                      # how it is to work, for itself
+    kind: str = ""
+    model: str | None = None                    # None: the usual one
+    tests: bool = False                         # it writes the hidden tests and checks the results, and builds nothing
+
+    @property
+    def want(self) -> Want:
+        return Want(self.kind, self.model or "")
+
+
+def mates(kept: Iterable[Mapping[str, Any]] | None) -> tuple[Mate, ...]:
+    return tuple(Mate(**m) for m in kept or ())
+
+
+def builders(crew: Iterable[Mate]) -> tuple[Mate, ...]:
+    return tuple(m for m in crew if not m.tests)
+
+
+def tester(crew: Iterable[Mate]) -> Mate | None:
+    return next((m for m in crew if m.tests), None)
+
+
+def named(crew: Iterable[Mate], name: str) -> Mate | None:
+    return next((m for m in crew if m.name.lower() == name.lower()), None)
+
+
+def enlist(given: Iterable[Mapping[str, Any]], of: tuple[Kind, ...], taken: Collection[str]) -> list[dict[str, Any]]:
+    """The crew that the person sent, checked, to be kept. `taken`: names that nobody can have."""
+    out: list[Mate] = []
+    for n, g in enumerate(given, 1):
+        name = " ".join(unicodedata.normalize("NFC", g["name"]).split())
+        about, how = " ".join(_plain(g["about"]).split()), _plain(g["instructions"]).strip()
+        who = f"the {n}. member of the crew" if not name else repr(name[:NAME_CHARS])
+        if not _NAME.fullmatch(name) or len(name) > NAME_CHARS:
+            raise WantError(f"{who} needs a name of letters, digits, spaces and hyphens, at most {NAME_CHARS} characters, that begins with a letter or digit")
+        if name.casefold() in {t.casefold() for t in taken}:
+            raise WantError(f"no member of the crew can be called {name!r}: the swarm uses this name itself")
+        if name.casefold() in {m.name.casefold() for m in out}:
+            raise WantError(f"two members of the crew are called {name!r}")
+        for what, text, most in (("description", about, ABOUT_CHARS), ("instructions", how, HOW_CHARS)):
+            if len(text) > most:
+                raise WantError(f"the {what} of {name!r} can have at most {most:,} characters")
+        if g["kind"] not in [k.id for k in of]:
+            raise WantError(f"{name!r} cannot be of the kind {g['kind'][:100]!r}. You can choose: {', '.join(k.id for k in of) or 'none, because nothing is connected'}")
+        model = chosen(of, g["model"], only=g["kind"]).model if g["model"] else None
+        out.append(Mate(name, about, how, g["kind"], model, g["tests"]))
+    if not 1 <= len(out) <= CREW:
+        raise WantError(f"a crew has 1 to {CREW} members, not {len(out)}")
+    if sum(m.tests for m in out) > 1:
+        raise WantError("only one member of the crew can be the one that tests")
+    if not builders(out):
+        raise WantError("the crew needs somebody who builds: at least one member without tests")
+    return [asdict(m) for m in out]
+
+
+def _plain(text: str) -> str:
+    """Without what is no text: control characters, and halves of characters, which JSON can hold."""
+    return "".join(c for c in text if c.isprintable() or c in "\n\t")
 
 
 @dataclass(frozen=True)

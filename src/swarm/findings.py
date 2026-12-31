@@ -49,7 +49,7 @@ WRITERS = ("work", "route")      # roles that may note something
 # the command did not do what the note is about: a failure of it shows nothing
 _ABSENT = re.compile(r"not found|no such file|can't (cd|open)|cannot (find|open)|no module named|missing script|no tests ran|not a git repository|"
                      r"unrecognized arguments|permission denied", re.I)
-_ROWS = ("SELECT f.*, g.kind, g.nth, t.agent_id FROM findings f JOIN attempts a ON a.id = f.attempt_id JOIN tasks t ON t.id = a.task_id "
+_ROWS = ("SELECT f.*, g.kind, g.nth, g.name, t.agent_id FROM findings f JOIN attempts a ON a.id = f.attempt_id JOIN tasks t ON t.id = a.task_id "
          "JOIN agents g ON g.id = t.agent_id ")
 # of a finding f: no later round of its project has begun, so the project is still what its command would be run on
 _NEWEST = ("NOT EXISTS (SELECT 1 FROM chat_messages m JOIN chat_messages l ON l.chat_id = m.chat_id AND l.position > m.position "
@@ -154,7 +154,7 @@ def _open(rows: list[dict]) -> list[dict[str, Any]]:
             builds[n] = builds.get(n, 0) + 1
 
     def entry(r: dict) -> dict[str, Any]:
-        return {"id": r["id"], "label": _label(r), "by": names.called(r["kind"], r["nth"]), "text": r["text"], "files": r["files"],
+        return {"id": r["id"], "label": _label(r), "by": names.called(r["kind"], r["nth"], r["name"]), "text": r["text"], "files": r["files"],
                 "evidence": _evidence(r)}
     out = []
     for r in sorted(rows, key=lambda r: -r["id"]):
@@ -227,7 +227,7 @@ def about(files: tuple[str, ...] | list[str], wanted: tuple[str, ...]) -> bool:
 
 
 def _words(rows: list[dict]) -> str:
-    said = "\n\n".join(f"{names.called(r['kind'], r['nth'])}, entry {r['id']}:\n\n" + talk.quoted(clip(r["text"], 600) + "\nFiles: " + ", ".join(map(talk.file_name, r["files"])))
+    said = "\n\n".join(f"{names.called(r['kind'], r['nth'], r['name'])}, entry {r['id']}:\n\n" + talk.quoted(clip(r["text"], 600) + "\nFiles: " + ", ".join(map(talk.file_name, r["files"])))
                        for r in rows[:RUNS])
     more = f"\n\nThere are {len(rows) - RUNS} more: swarm-find --files shows them." if len(rows) > RUNS else ""
     return (f"Other agents of your swarm found that something does not work in files of your task:\n\n{said}{more}\n\nThis is from agents and not from the "
@@ -301,7 +301,7 @@ def of_attempts(conn: psycopg.Connection, attempt_ids: list[UUID]) -> dict[UUID,
 
 def of_job(conn: psycopg.Connection, job_id: UUID) -> list[dict[str, Any]]:
     """What was noted in this round, oldest first."""
-    return [_shown(r) | {"by": names.called(r["kind"], r["nth"]), "attempt_id": str(r["attempt_id"]), "evidence": _evidence(r), "corrects": r["corrects"]}
+    return [_shown(r) | {"by": names.called(r["kind"], r["nth"], r["name"]), "attempt_id": str(r["attempt_id"]), "evidence": _evidence(r), "corrects": r["corrects"]}
             for r in conn.execute(_ROWS + "WHERE f.job_id = %s ORDER BY f.id", (job_id,)).fetchall()]
 
 

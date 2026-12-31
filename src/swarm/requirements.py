@@ -32,7 +32,7 @@ def keep(conn: psycopg.Connection, job_id: UUID, plan: Plan) -> None:
     nothing, so a runner that was stopped writes it again."""
     called = {p.label: p.name for p in plan.parts}
     rest = {"assumed": list(plan.assumed), "start": plan.start, "url": plan.url,
-            "interfaces": [{"name": x.name, "between": [called[n] for n in x.between], "spec": x.spec} for x in plan.interfaces],
+            "interfaces": [{"name": x.name, "between": list(dict.fromkeys(called[n] for n in x.between)), "spec": x.spec} for x in plan.interfaces],
             "owners": [[str(p.agent.id) if p.agent else None, p.why, p.fresh] for p in plan.parts]}
     with conn.transaction():
         if conn.execute("UPDATE jobs SET plan = %s WHERE id = %s AND plan IS NULL", (Jsonb(rest), job_id)).rowcount:

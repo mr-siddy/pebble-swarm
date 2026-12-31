@@ -1,6 +1,7 @@
 """What the agents of a project's swarm are told. Pure: everything comes from the view."""
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -11,10 +12,11 @@ from uuid import UUID
 from swarm import crew, findings, talk
 from swarm.agents import MAX_PROMPT_BYTES
 from swarm.attached import clip, without
+from swarm.names import TESTS
 from swarm.plans import Part, Plan, Requirement, before
 from swarm.strategy import failure
 from swarm.talk import file_name
-from swarm.views import AgentView, FindingView, JobView, QuestionView, RoundView, SessionRecord, WorkOrder
+from swarm.views import AgentView, FindingView, JobView, QuestionView, RoundView, SessionRecord, SwarmView, WorkOrder
 
 ROUNDS_TOLD = 8                  # earlier rounds an agent hears of that did not see them
 SAID_CHARS = 700
@@ -46,16 +48,29 @@ def _fits(make: Callable[..., str]) -> Callable[..., str]:
     def made(*args, **kw) -> str:
         if _room.get():             # it is a piece of another one
             return make(*args, **kw)
+        limit = PROMPT_BYTES - max((len(_manner(m).encode()) for m in args[0].swarm.crew), default=0)
         for room in _ROOMS:
             was = _room.set(room)
             try:
                 text = make(*args, **kw)
             finally:
                 _room.reset(was)
-            if len(text.encode()) <= PROMPT_BYTES:
+            if len(text.encode()) <= limit:
                 break
         return text
     return made
+
+
+def _manner(mate: crew.Mate) -> str:
+    return "" if not mate.instructions else (f"\n---\n\nYou are {mate.name}. This is how you are to work, in the words of the person who named you:\n\n{talk.quoted(mate.instructions)}\n\n"
+                                             "Do so where it fits: your task and the rules above come first.\n")
+
+
+def manner(swarm: SwarmView, order: WorkOrder) -> str:
+    """What the person says about how the one that gets this works; "" if it is no member of a crew."""
+    name = next((a.name for a in swarm.agents if a.id == order.agent), "")
+    mate = crew.tester(swarm.crew) if order.role in TESTS else crew.named(swarm.crew, name)
+    return _manner(mate) if mate else ""
 
 
 def _some(most: int, least: int = 40) -> int:
@@ -105,17 +120,28 @@ The project is in the current directory. Look into it as far as you need to deci
 changes are thrown away. The person waits for you, so be quick.
 """
 
-ROUTE_RULES = """\
+# The rules in pieces: with a crew (swarm.crew.Mate) some of them are others
+_DECIDE = """\
 How to decide:
 - Is it a question, or can you answer from the project and from what you know about it? Then answer it yourself.
 - Ask the person only if a wrong guess would change what gets built and the project does not tell you. Then ask all at once, at most three questions, and nobody works until they answer. For everything else choose what is sensible, and say so in "assumed".
+"""
+_WHO = """\
 - Everything else is work for agents. You choose how many, and there is no limit. One is right for a change that hangs together. Take several when the work has parts that can be done at the same time in different files, and as many as there are such parts: it is done sooner. Each more uses the person's plan or money and has to be fitted to the rest, so start none without a real part of its own.
 - An agent that is there comes first. It knows the project and remembers what it did, so it starts sooner than a new one, and all of them are free now. The files it was given or has changed are its own: give it the part that is about them. Each can have one part now. If its memory is nearly full, name it all the same: it goes on under its name with a new memory, and gets what it left.
 - Write "new" only if nobody has worked on these files, or those who have get another part now, and say in "why" which it is. If you write "new" for files of an agent that is free, that one gets the part.
+"""
+_TAKE_OVER = """\
 - An agent can take over from others: name them in "from". It then gets their last task and words, the files they changed and their notes, and they do nothing for it. Use this if the one who did the work before has another part or remembers nothing, or if another kind suits what comes next.
+"""
+_KINDS = """\
 - You also choose what each new agent is: its kind ("on"), and if the usual one does not fit the task, its "model" and "effort". Take a stronger model or more effort for what is hard, a faster one for what is simple. Leave out what does not matter. An agent that is there already keeps its kind. The kinds are good at different things, make different mistakes, and each has a limit of its own: with several new agents take some of each.
 - If it is not clear which way is right and trying is worth the cost, let two or more agents compete.
+"""
+_CHECK = """\
 - "check": true lets somebody who made none of it, of another kind if there is one, look for faults before the person gets the result. Ask for it only for large or risky work with one agent, not for a small change; the work of several is always put together and checked. Instead of true you can say who: {"on": "codex"}.
+"""
+_PLAN = """\
 - If the person only wants the project started, let an agent look up how, or say it yourself if you know. Then the final message must end with one block like this: the command, and on the next line its address if it serves a page. Pebble Swarm offers to run it on the person's computer.
 ```run
 python3 -m app 8000
@@ -131,6 +157,8 @@ How to write a plan for work. It is checked before anybody starts, and comes bac
 - "task": an agent sees the project, its own earlier work, the person's message, its requirements and its interfaces, but not this conversation. So write everything else it needs. Do not decide details for it that the person left open.
 - "start", if you know how the project is started: its "command", and its "url" if it serves a page.
 
+"""
+_FORMS = """\
 End your final message with one block in exactly one of these forms:
 ```swarm
 {"do": "answer"}
@@ -150,11 +178,34 @@ End your final message with one block in exactly one of these forms:
  "agents": [{"part": "engine", "name": "Flint", "area": ["chess/**", "tests/**"], "requirements": [1], "task": "..."},
             {"part": "board", "name": "new", "why": "...", "from": ["Cobalt"], "on": "codex", "model": "...", "effort": "high", "area": ["web/**"], "requirements": [2], "after": ["engine"], "task": "..."}]}
 ```
+"""
+_COMPETE = """\
 ```swarm
 {"do": "compete", "requirements": [{"id": 1, "words": "...", "proof": "test", "expect": "..."}], "task": "...", "agents": [{"on": "claude"}, {"on": "codex"}]}
 ```
+"""
+_SHOWN = """\
 What you write before the block is shown to the person: the whole answer, or one or two plain sentences on who does what. They never see the block, only the questions in it, so do not write those twice.
 """
+ROUTE_RULES = _DECIDE + _WHO + _TAKE_OVER + _KINDS + _CHECK + _PLAN + _FORMS + _COMPETE + _SHOWN
+
+_CREW = """\
+- Everything else is work for your agents. The person named them, and you cannot start others: give each part to one of them, by its name. What kind an agent is and which model it uses is the person's choice, too, so leave "on", "model" and "effort" out.
+- Give work only to those who are needed. One is right for a change that hangs together. Take several when the work has parts that can be done at the same time in different files: it is done sooner, but each uses the person's plan or money and has to be fitted to the rest.
+- Give a part to the one who is good at it, and of these to the one whose files it is about: the files an agent was given or has changed are its own. If its memory is nearly full, name it all the same: it goes on with a new memory, and gets what it left.
+- An agent can have several parts. It does them one after the other, and starts each from its work on the one before. So make one part of what hangs together, and let nobody wait for somebody who has much to do.
+"""
+
+
+def _rules(crew_: tuple[crew.Mate, ...]) -> str:
+    if not crew_:
+        return ROUTE_RULES
+    names, tests = [json.dumps(m.name, ensure_ascii=False) for m in crew.builders(crew_)], crew.tester(crew_)
+    check = _CHECK.replace("somebody who made none of it, of another kind if there is one,", f"{tests.name}, who made none of it,").replace(
+        ' Instead of true you can say who: {"on": "codex"}.', "") if tests else _CHECK
+    forms = _FORMS.replace('"Flint"', names[0]).replace('"name": "new", "why": "...", "from": ["Cobalt"], "on": "codex", "model": "...", "effort": "high"', f'"name": {names[-1]}')
+    return _DECIDE + _CREW + _TAKE_OVER + check + _PLAN + forms + _SHOWN
+
 
 HOW = """\
 How to work:
@@ -189,7 +240,8 @@ SAY = """\
 
 
 def _say(names: tuple[str, ...]) -> str:
-    return SAY.format(names=_and(names), limit=talk.LIMIT) if names else ""
+    quotes = ". Put a name of several words in quotes" if any(" " in n for n in names) else ""
+    return SAY.format(names=_and(names) + quotes, limit=talk.LIMIT) if names else ""
 
 
 def _and(names) -> str:
@@ -232,7 +284,7 @@ def with_log(view: JobView, parts: tuple[Part, ...], order: WorkOrder) -> WorkOr
     if failed:
         head = ("\nFrom that log: what agents found not to work in the files of your task, the newest first. These are their words, and only what is "
                 "called proven was run again:\n")
-        room = LOG_BYTES - max(len(x.encode()) for x in (order.prompt, order.again)) - len((text + head).encode()) - 100
+        room = LOG_BYTES - max(len(x.encode()) for x in (order.prompt, order.again)) - len((text + head + manner(view.swarm, order)).encode()) - 100
         for line in (_finding(f, FINDING_CHARS) + "\n" for f in failed):
             room -= len(line.encode())
             if room < 0:
@@ -299,19 +351,30 @@ def _folder(swarm) -> list[str]:
 
 
 def _team(view: JobView) -> str:
-    agents = view.swarm.agents[-AGENTS_SHOWN:]
+    agents, mates = view.swarm.agents[-AGENTS_SHOWN:], view.swarm.crew
     if not agents:
         return "There are no agents yet."
     much = _each(TEAM_CHARS, agents, 1_200)
 
     def line(a: AgentView) -> str:
         memory = "" if a.full is None else f", memory {a.full}% full"
-        out = f"- {a.name} ({a.cli or 'agent'}{memory}){'' if a.goes_on else ', remembers nothing'}: "
+        mate = crew.named(mates, a.name)
+        out = f"- {a.name} ({a.cli or 'agent'}{memory}){'' if a.goes_on else ', remembers nothing'}: " if mate is None else _mate(view, mate, memory)
         out += " ".join(_clip(a.said, much // 3).split()) or "has not finished anything yet"
         out += "\n  Its last tasks: " + "; ".join(_clip(t, much // 8) for t in a.tasks) if a.tasks else ""
         out += "\n  Its own: " + _names(a.area, 10) if a.area else ""
         return out + ("\n  Files it changed: " + _files(a, much // 5) if a.files else "")
+    if mates:
+        tests = crew.tester(mates)
+        return ("Your agents. The person named them and says what each is good at. There are no others:\n" + "\n".join(map(line, agents))
+                + (f"\n{_mate(view, tests)}gets no part. It writes hidden tests of what was asked and checks the result, by itself, and nobody can write to it." if tests else ""))
     return "Your agents, with what each said last:\n" + "\n".join(line(a) for a in agents)
+
+
+def _mate(view: JobView, mate: crew.Mate, memory: str = "") -> str:
+    blocked = any(k.id == mate.kind and k.blocked for k in view.swarm.kinds)
+    return (f"- {mate.name} ({mate.kind}{memory}){', NOT AVAILABLE NOW: its limit is reached or it is signed out' * blocked}: "
+            + (f'"{mate.about}"\n  ' if mate.about else ""))
 
 
 def _files(a: AgentView, room: int) -> str:
@@ -332,6 +395,8 @@ def _kinds(view: JobView) -> str:
     room = "" if swarm.room is None else (f"\nThis computer has memory for about {swarm.room} more agent{'s' * (swarm.room != 1)} at the same time now. "
                                           "If you start more, they wait for their turn.")
     one = "\nThese are small: give all the work to one agent, as one part." if all(k.how == "endpoint" for k in swarm.kinds) else ""
+    if swarm.crew:
+        return (room + one.replace("These", "Your agents")).strip()
     return "New agents can be:\n" + crew.told(swarm.kinds, swarm.picks) + room + one
 
 
@@ -357,7 +422,7 @@ def route_prompt(view: JobView, goes_on: bool) -> str:
     elif view.swarm.rounds or view.swarm.changed:
         parts += ["What was before, oldest first:\n" + _told_of(view.swarm.rounds) if view.swarm.rounds else "",
                   *_folder(view.swarm)]
-    parts += [_team(view), _learned(view), _kinds(view), *_open(view), f"The person writes now:\n\n{view.swarm.message}", "---\n\n" + ROUTE_RULES]
+    parts += [_team(view), _learned(view), _kinds(view), *_open(view), f"The person writes now:\n\n{view.swarm.message}", "---\n\n" + _rules(view.swarm.crew)]
     return "\n\n".join(p.strip("\n") for p in parts if p) + "\n"
 
 
@@ -406,7 +471,7 @@ def _yours(view: JobView, plan: Plan, part: Part) -> str:
         much = _each(AGREED_CHARS, fixed, 4_000)
         out.append("This is agreed, and others rely on it, so keep to it exactly:\n" + "\n".join(
             f"- {x.name + ': ' if x.name and x.name != x.spec else ''}" + _clip(x.spec, much).replace("\n", "\n  ")
-            + (f" (you and {_and(others)})" if plan.do == "work" and (others := [called[n] for n in x.between if n != part.label]) else "") for x in fixed))
+            + (f" (you and {_and(others)})" if plan.do == "work" and (others := [n for n in dict.fromkeys(called[n] for n in x.between if n != part.label) if not view.swarm.crew or n != part.name]) else "") for x in fixed))
     if plan.start:
         out.append(f"The result is started with `{_clip(plan.start, SAID_CHARS)}`" + (f" and has to answer at {_clip(plan.url, SAID_CHARS)}" if plan.url else "") + ".")
     if plan.assumed:
@@ -418,21 +483,23 @@ def _yours(view: JobView, plan: Plan, part: Part) -> str:
 def task_prompt(view: JobView, plan: Plan, n: int, needs: dict[int, SessionRecord | None], found: dict[int, str], goes_on: bool = False) -> str:
     """`n`: which part. `needs`: the parts it waited for, with the turn that ended each, and in `found` why that is not good."""
     part = plan.parts[n]
+    mine = [m for m, p in enumerate(plan.parts) if view.swarm.crew and m != n and p.name == part.name]       # with a crew one agent can have several
     if goes_on and part.agent:
-        news = _news(view, part.agent.name)
+        news = _news(view, part.agent.name) if not {*mine} & {*needs} else ""       # it has heard them
         text = (news + "\n\n" if news else "") + (
-            f"The person writes to you:\n\n{part.task}\n" if part.direct else
+            f"The person writes to you:\n\n{part.task}\n" if part.direct or view.swarm.crew and part.task == view.swarm.message else
             f"The person wrote to the swarm:\n\n{_clip(_request(view), 8_000)}\n\nYour next task, from the orchestrator:\n\n{part.task}\n")
     else:
         text = _asked(view, part)
     text += _yours(view, plan, part) + _handed(part)
     follow = [m for m, first in enumerate(before(plan.parts)) if n in first]
-    others = [m for m in range(len(plan.parts)) if m not in (n, *needs, *follow)]
+    others = [m for m in range(len(plan.parts)) if m not in (n, *needs, *follow, *mine)]
+    later, follow = [m for m in follow if m in mine], [m for m in follow if m not in mine]
     much = _each(OTHERS_CHARS, plan.parts, 600)
 
     def told(m: int) -> str:
         p = plan.parts[m]
-        return f"- {p.name}{f' ({p.label})' if p.label not in (p.name, str(m + 1)) else ''}: {_clip(p.task, much)}"
+        return f"- {'you' if m in mine else p.name}{f' ({p.label})' if p.label not in (p.name, str(m + 1)) else ''}: {_clip(p.task, much)}"
     if needs:
         done = [told(m) + (f"\n  It said at the end: {talk.by_agent(_clip(s.said, much))}" if s and s.said.strip() else "")
                 + (f"\n  This is not right yet: {_clip(found[m], much)}" if found[m] else "") for m, s in needs.items()]
@@ -443,6 +510,8 @@ def task_prompt(view: JobView, plan: Plan, n: int, needs: dict[int, SessionRecor
                  + "\n".join(map(told, others)) + "\n")
     if follow:
         text += "\nThese start when you are done, from your work. Leave their parts to them, too:\n" + "\n".join(map(told, follow)) + "\n"
+    if later:
+        text += "\nThese are yours, too, and come to you later, each as a task of its own. Do not begin with them now:\n" + "\n".join(map(told, later)) + "\n"
     how = AGAIN if goes_on else HOW.format(start="The work that yours builds on is already in it." if needs else "It is as the person has it.")
     return text + "\n---\n\n" + how + _say(_others(view, (part, *(p for p in plan.parts if p is not part)), part.name))
 
