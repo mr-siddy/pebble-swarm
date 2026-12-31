@@ -101,6 +101,7 @@ All in [`src/swarm`](../src/swarm).
 | `plans.py`, `prompts.py`, `areas.py`, `requirements.py` | what a plan can say and what is wrong with it; what agents are told; whose files a pattern means; what was asked for in a round |
 | `crew.py` | what agents can be with the connected logins: kinds, models, effort; whose choice counts; and the agents that a person named |
 | `people.py` | several people on one `swarmd`, kept apart: whose logins, projects and results a request may see; off unless `SWARM_PEOPLE` is set |
+| `terminal.py` | how a terminal for one of several people, or a CLI's sign-in, has to be run |
 | `capacity.py` | measures the computer: how many agents fit, and how large a container and a project may be |
 | `talk.py`, `say_script.py` | what agents write to each other: takes it, gives it to who works, and answers from who was woken; the command `swarm-say` |
 | `session.py`, `agents.py`, `sandbox.py`, `talk_script.py` | runs one turn of an agent in one container, and tells it what you write meanwhile |
