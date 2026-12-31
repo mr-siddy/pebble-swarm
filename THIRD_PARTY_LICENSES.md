@@ -51,7 +51,7 @@ The fonts are IBM Plex Sans and IBM Plex Mono, as those packages deliver them, u
 | [click](https://pypi.org/project/click/8.5.1/) | 8.5.1 | BSD-3-Clause |
 | [colorama](https://pypi.org/project/colorama/0.4.6/) | 0.4.6 | BSD-3-Clause |
 | [docker](https://pypi.org/project/docker/7.2.0/) | 7.2.0 | Apache-2.0 |
-| [fastapi](https://pypi.org/project/fastapi/0.168.3/) | 0.168.3 | MIT |
+| [fastapi](https://pypi.org/project/fastapi/0.168.5/) | 0.168.5 | MIT |
 | [h11](https://pypi.org/project/h11/0.16.0/) | 0.16.0 | MIT |
 | [httpcore](https://pypi.org/project/httpcore/1.0.9/) | 1.0.9 | BSD-3-Clause |
 | [httpx](https://pypi.org/project/httpx/0.29.0/) | 0.29.0 | BSD-3-Clause |
@@ -75,7 +75,7 @@ The fonts are IBM Plex Sans and IBM Plex Mono, as those packages deliver them, u
 | [shellingham](https://pypi.org/project/shellingham/1.5.4/) | 1.5.4 | ISC |
 | [starlette](https://pypi.org/project/starlette/1.11.2/) | 1.11.2 | BSD-3-Clause |
 | [textual](https://pypi.org/project/textual/8.2.8/) | 8.2.8 | MIT |
-| [typer](https://pypi.org/project/typer/0.29.5/) | 0.29.5 | MIT |
+| [typer](https://pypi.org/project/typer/0.30.1/) | 0.30.1 | MIT |
 | [typing-extensions](https://pypi.org/project/typing-extensions/4.16.0/) | 4.16.0 | PSF-2.0 |
 | [typing-inspection](https://pypi.org/project/typing-inspection/0.4.5/) | 0.4.5 | MIT |
 | [tzdata](https://pypi.org/project/tzdata/2026.6/) | 2026.6 | Apache-2.0 |
