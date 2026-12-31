@@ -57,7 +57,7 @@ def start(db, home, clock, bugfix):  # noqa: F811
 
     def _start(name, sessions, grader=None, task=None, parallel=2, max_sessions=8, cap=5_000_000):
         task = task or bugfix
-        spec = JobSpec(tenant="t1", task_digest=task.digest, agent="claude", auth_mode="api",
+        spec = JobSpec(tenant="local", task_digest=task.digest, agent="claude", auth_mode="api",
                        rate_card_version="v1", cap_micros=cap, grading_reserve_micros=1_000_000,
                        deadline=clock() + timedelta(hours=4), idempotency_key=uuid4().hex, strategy=name,
                        task_path=str(task.root), model="m1",

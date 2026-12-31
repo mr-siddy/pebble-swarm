@@ -50,6 +50,32 @@ def test_an_unknown_machine_gets_one_agent_at_a_time():
     assert c.host() is None and c.why_not(GB, []) is None and "one agent" in c.why_not(GB, [Usage()])
 
 
+def group(folder, most: str, anon: int, shmem: int, file: int = 0):
+    folder.mkdir(exist_ok=True)
+    (folder / "memory.max").write_text(most + "\n")
+    (folder / "memory.stat").write_text(f"anon {anon}\nfile {file}\nshmem {shmem}\n")
+    return folder
+
+
+def test_agents_that_share_a_limit_get_no_more_than_that(tmp_path):
+    whole = Host(2, 8 * GB, 7 * GB, 0.0)
+    assert how_many(whole, 1 * GB) == 6
+    inside = capacity.within(whole, group(tmp_path / "agents.slice", str(5 * GB), 0, 0))
+    assert (inside.memory, inside.free) == (5 * GB, 5 * GB) and how_many(inside, 1 * GB) == 4
+    # what the containers hold is gone; cached files are not
+    used = capacity.within(whole, group(tmp_path / "agents.slice", str(5 * GB), 2 * GB, 1 * GB, file=2 * GB))
+    assert used.free == 2 * GB
+    # the machine itself may have less
+    assert capacity.within(Host(2, 8 * GB, 1 * GB, 0.0), tmp_path / "agents.slice").free == 1 * GB
+    assert capacity.within(whole, group(tmp_path / "agents.slice", "max", GB, 0)) == whole
+    assert capacity.within(whole, group(tmp_path / "agents.slice", str(GB), 2 * GB, 0)).free == 0
+
+
+def test_a_shared_limit_that_cannot_be_read_gives_one_agent_at_a_time(tmp_path):
+    c = Capacity(lambda: PROC, lambda: 4, group=tmp_path / "no.slice")
+    assert c.host() is None and c.why_not(GB, []) is None and "one agent" in c.why_not(GB, [Usage()])
+
+
 def test_the_machine_is_not_asked_all_the_time():
     asked, now = [], [0.0]
     c = Capacity(lambda: asked.append(1) or PROC, lambda: 14, clock=lambda: now[0])

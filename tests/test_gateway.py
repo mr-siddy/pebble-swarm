@@ -1334,7 +1334,7 @@ def lease_at_real_time(db):
     from swarm.jobs import JobSpec, create_job
 
     real_now = utcnow()
-    spec = JobSpec(tenant="t1", task_digest="d" * 64, agent="claude", auth_mode="api",
+    spec = JobSpec(tenant="local", task_digest="d" * 64, agent="claude", auth_mode="api",
                    rate_card_version="v1", cap_micros=5_000_000, grading_reserve_micros=1_000_000,
                    deadline=real_now + timedelta(minutes=30), idempotency_key=uuid4().hex)
     job_id = create_job(db, spec, real_now)[0]

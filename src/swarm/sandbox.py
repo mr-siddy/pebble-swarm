@@ -187,11 +187,13 @@ def _exec_result(out: dict) -> ExecResult:
 
 class DockerSandbox:
     """`labels` are added to every container this sandbox creates (swarmd passes its instance
-    label, swarm.instance=<id>, so its sweeps never touch another swarmd's containers)."""
+    label, swarm.instance=<id>, so its sweeps never touch another swarmd's containers). With `cgroup_parent`
+    they are all in this control group, whose limits hold for all of them together."""
 
     def __init__(self, client: docker.DockerClient | None = None, api_timeout_s: int = API_TIMEOUT_S,
-                 labels: dict[str, str] | None = None) -> None:
+                 labels: dict[str, str] | None = None, cgroup_parent: str | None = None) -> None:
         self.client = client or docker.from_env(timeout=api_timeout_s)
+        self.cgroup_parent = cgroup_parent
         self.labels = dict(labels or {})
 
     def image_id(self, image: str) -> str:
@@ -205,7 +207,7 @@ class DockerSandbox:
             nano_cpus=int(spec.cpus * 1e9), mem_limit=spec.memory, memswap_limit=spec.memory,
             # if the machine runs out of memory, these end before the database, the gateway and other people's containers
             cpu_shares=CPU_SHARES if spec.background else None, oom_score_adj=OOM_SCORE,
-            pids_limit=spec.pids_limit, sysctls=NO_IPC_SYSCTLS, shm_size=SHM_SIZE,
+            cgroup_parent=self.cgroup_parent, pids_limit=spec.pids_limit, sysctls=NO_IPC_SYSCTLS, shm_size=SHM_SIZE,
             ulimits=[Ulimit(name="nofile", soft=NOFILE_LIMIT, hard=NOFILE_LIMIT),
                      Ulimit(name="fsize", soft=spec.largest_file, hard=spec.largest_file)],
             tmpfs={"/tmp": f"size={spec.tmp_size},mode=1777,exec",

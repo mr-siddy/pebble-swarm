@@ -95,7 +95,7 @@ def make_job(db, now):
 
     def _make(cap=5_000_000, reserve=1_000_000, minutes=30):
         spec = JobSpec(
-            tenant="t1", task_digest="d" * 64, agent="claude", auth_mode="api",
+            tenant="local", task_digest="d" * 64, agent="claude", auth_mode="api",
             rate_card_version="v1", cap_micros=cap, grading_reserve_micros=reserve,
             deadline=now + timedelta(minutes=minutes), idempotency_key=uuid4().hex,
         )

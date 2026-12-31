@@ -47,6 +47,10 @@ same machine can reach loopback too: cross-site requests and DNS rebinding):
     the token at <home>/api-token (32 random bytes, urlsafe base64; file 0600, home 0700) on
     first start; the CLI reads it from $SWARM_HOME. Compared in constant time.
 
+Several people (swarm.people): with SWARM_PEOPLE set, the holder of the API token can say for whom a request is, with
+`X-Swarm-Person`. A route that gives its function `person` answers for them, with what is theirs; what is not answers 404. Every
+other route is only for the one who runs swarmd, and answers 404 to a request for somebody else. A browser session cannot say it.
+
 Bounds (Limits; defaults overridable via SWARM_MAX_CAP_USD, SWARM_MAX_TTL, SWARM_MAX_SESSION_TIMEOUT,
 SWARM_MAX_SESSIONS, SWARM_MAX_TURNS): cap <= $50 and above the reserve, ttl <= 7 days,
 session_timeout <= ttl and <= 2 h, idle_timeout <= session_timeout, max_sessions <= 50,
@@ -74,23 +78,25 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from functools import partial
+from inspect import signature
+from typing import Annotated, Callable
 from uuid import UUID
 
 import psycopg
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import Base64Bytes, BaseModel, ConfigDict, Field
 
-from swarm import attached, capacity, card, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, peek, sources, store, strategies, webui
+from swarm import attached, capacity, card, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, peek, people, sources, store, strategies, webui
 from swarm.agents import AGENT_IMAGE, AGENTS, AUTH_MODES
 from swarm.config import Settings, command, instance_id
 from swarm.money import format_micros, usd_to_micros
 from swarm.objects import ObjectStore
+from swarm.people import LOCAL
 from swarm.rates import SUPPLIERS
 from swarm.tasks import Task, TaskError, load_task, parse_duration
 
-TENANT = "local"
 DEFAULT_RESERVE_MICROS = 500_000      # grading reserve when the request names none ($0.50)
 MIN_SESSION_HOLD_MICROS = 50_000      # = strategy.decide's default min_hold: below it no session fits
 KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
@@ -172,6 +178,13 @@ def task_roots_from_env(env=None) -> tuple[Path, ...]:
     return tuple(Path(p).expanduser() for p in (env.get("SWARM_TASK_ROOTS") or "").split(":") if p.strip())
 
 
+def people_from_env(env=None) -> Path | None:
+    text = (os.environ if env is None else env).get("SWARM_PEOPLE", "").strip()
+    if text and not Path(text).is_absolute():
+        raise ValueError(f"SWARM_PEOPLE must be a folder's full path, not {text!r}")
+    return Path(text) if text else None
+
+
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -212,11 +225,11 @@ class ApiConfig:
     subscription_models: dict[str, str] = field(default_factory=dict)      # the same for a plan, where it differs
     agent_image: str = AGENT_IMAGE
     default_reserve_micros: int = DEFAULT_RESERVE_MICROS
-    tenant: str = TENANT
     api_token: str = ""                            # required: create_app refuses an empty token
     port: int = DEFAULT_API_PORT                   # the Host / Origin checks name it
     limits: Limits = field(default_factory=Limits)
     task_roots: tuple[Path, ...] = ()              # empty: any absolute task folder
+    people: Path | None = None                     # the folder with one folder for each person (swarm.people); None: only LOCAL
     endpoint_key_envs: frozenset[str] = frozenset()   # endpoint key variables the gateway was given
     instance: str = ""                             # names the login volumes (swarm.logins)
     ui_dir: Path | None = None                     # the built web UI; None: swarm.webui.ui_dir()
@@ -408,9 +421,19 @@ def _project_folder(text: str | None, roots: tuple[Path, ...]) -> Path | None:
     return real
 
 
-def _patch(conn_factory: Callable[[], psycopg.Connection], jid: UUID, digest: str, objects: ObjectStore) -> bytes:
-    with conn_factory() as conn:
-        patch = detail.patch_bytes(conn, jid, digest, objects)
+def _own_folder(text: str | None, root: Path, person: str) -> Path | None:
+    """A project folder of one of several people: only inside their own, and nothing is said about what is elsewhere."""
+    if text is None or not text.strip():
+        return None
+    p = Path(text.strip())
+    found = people.folder_of(root, person, p) if p.is_absolute() else None
+    if found is None or not found.is_dir():
+        raise _bad(f"there is no folder {text} among this person's")
+    return found
+
+
+def _patch(conn: psycopg.Connection, jid: UUID, digest: str, objects: ObjectStore) -> bytes:
+    patch = detail.patch_bytes(conn, jid, digest, objects)
     if patch is None:
         raise HTTPException(status_code=404, detail=f"job {jid} has no patch {digest[:12]}")
     return patch
@@ -495,13 +518,19 @@ def access_guard(config: ApiConfig, ui_sessions: webui.Sessions):
         origin = request.headers.get("origin")
         if origin is not None and origin.lower() not in origins:
             return _deny(403, f"cross-origin request from {origin!r} refused")
-        path = request.url.path
+        path, request.state.person = request.url.path, LOCAL
         if path not in UNAUTHENTICATED_PATHS and not webui.is_static(request.method, path):
             got = request.headers.get("authorization", "")
-            if not (hmac.compare_digest(got.encode(), expected)
-                    or path not in API_TOKEN_ONLY_PATHS and ui_sessions.valid(got.removeprefix("Bearer "))):
+            holder = hmac.compare_digest(got.encode(), expected)
+            if not (holder or path not in API_TOKEN_ONLY_PATHS and ui_sessions.valid(got.removeprefix("Bearer "))):
                 return _deny(401, "missing or wrong API token (Authorization: Bearer <token> from "
                                   "$SWARM_HOME/api-token)", **{"WWW-Authenticate": "Bearer"})
+            if said := request.headers.getlist(people.HEADER):
+                if not holder or config.people is None:
+                    return _deny(403, "this swarmd does not serve other people (SWARM_PEOPLE)" if holder else "only the API token can speak for a person")
+                if len(said) != 1 or not people.valid(said[0]):
+                    return _deny(400, f"{people.HEADER} must be one id of small letters, digits and dashes")
+                request.state.person = said[0]
         has_body = (request.headers.get("transfer-encoding") is not None
                     or request.headers.get("content-length", "0") not in ("", "0"))
         if request.method == "POST" and request.url.path == "/jobs" or has_body:
@@ -511,6 +540,18 @@ def access_guard(config: ApiConfig, ui_sessions: webui.Sessions):
         return await call_next(request)
 
     return guard
+
+
+def _person(request: Request) -> str:
+    return request.state.person
+
+
+Person = Annotated[str, Depends(_person)]
+
+
+def _for_whom(request: Request) -> None:
+    if request.state.person != LOCAL and "person" not in signature(request.scope["route"].endpoint).parameters:
+        raise HTTPException(status_code=404, detail="only the one who runs swarmd can do this")
 
 
 def create_app(settings: Settings, *, config: ApiConfig | None = None,
@@ -533,7 +574,7 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
     if not config.api_token:
         raise ValueError("ApiConfig.api_token is required (see load_or_create_api_token)")
 
-    app = FastAPI(title="swarmd", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="swarmd", docs_url=None, redoc_url=None, openapi_url=None, dependencies=[Depends(_for_whom)])
     app.state.clock = clock
     app.state.config = config
     ui_sessions = webui.Sessions()
@@ -571,19 +612,19 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         return {"tasks": _tasks(config)}
 
     @app.get("/jobs")
-    def list_jobs() -> dict:
+    def list_jobs(person: Person) -> dict:
         with conn_factory() as conn:
-            return {"jobs": detail.list_jobs(conn, config.tenant)}
+            return {"jobs": detail.list_jobs(conn, person)}
 
     @app.get("/world")
-    def world(request: Request) -> dict:
+    def world(person: Person, request: Request) -> dict:
         t = now(request)
         with conn_factory() as conn, conn.transaction():
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")   # one snapshot
-            return detail.world(conn, config.tenant, t)
+            return detail.world(conn, person, t)
 
     def plan_job(conn: psycopg.Connection, req: SubmitRequest, t: datetime, roots: tuple[Path, ...] = config.task_roots,
-                 allowed: tuple[str, ...] = strategies.STRATEGIES) -> tuple[jobs.JobSpec, bool]:
+                 allowed: tuple[str, ...] = strategies.STRATEGIES, person: str = LOCAL) -> tuple[jobs.JobSpec, bool]:
         """The job a request means, checked; and whether its idempotency key is still unused."""
         if req.agent is None:
             if req.auth_mode is not None or req.model is not None:
@@ -616,7 +657,7 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         agent = req.agent
         if agent is None:
             try:
-                chosen = sources.select(sources.list_all(conn), req.sources, req.strategy)
+                chosen = sources.select(sources.list_all(conn, person), req.sources, req.strategy)
             except sources.SourceError as e:
                 raise _bad(str(e)) from None
             job_settings["sources"] = sources.snapshot(chosen)
@@ -624,9 +665,9 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             auth_mode = sources.common(s.auth_mode for s in chosen)
             model = chosen[0].model if len({s.model for s in chosen}) == 1 else None
         existing = conn.execute("SELECT deadline FROM jobs WHERE tenant = %s AND idempotency_key = %s",
-                                (config.tenant, key)).fetchone()
+                                (person, key)).fetchone()
         spec = jobs.JobSpec(
-            tenant=config.tenant, task_digest=task.digest, agent=agent, auth_mode=auth_mode,
+            tenant=person, task_digest=task.digest, agent=agent, auth_mode=auth_mode,
             rate_card_version=config.rate_version, cap_micros=cap, grading_reserve_micros=reserve,
             # A retry keeps the first deadline: the deadline is derived, the ttl is the request.
             deadline=existing["deadline"] if existing else t + timedelta(seconds=ttl_s),
@@ -656,16 +697,18 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
 
     # ---- chats ----
 
-    def start_round(conn: psycopg.Connection, task: Path, key: str, asked: dict) -> UUID:
+    def start_round(person: str, conn: psycopg.Connection, task: Path, key: str, asked: dict) -> UUID:
         t = app.state.clock()
         try:
             # swarmd wrote this folder itself, under its home: SWARM_TASK_ROOTS is about other people's
-            spec, _ = plan_job(conn, SubmitRequest(task_path=str(task), idempotency_key=key, **asked), t, (), strategies.ALL)
+            spec, _ = plan_job(conn, SubmitRequest(task_path=str(task), idempotency_key=key, **asked), t, (), strategies.ALL, person)
             return create_job(conn, spec, t)[0]
         except HTTPException as e:
             raise chats.Refused(str(e.detail), e.status_code) from None
 
-    swarms = chats.Chats(config.home, objects, config.tenant, start_round, lambda: app.state.clock(), project_room)
+    def swarms(person: str) -> chats.Chats:
+        return chats.Chats(config.home, objects, person, partial(start_round, person), lambda: app.state.clock(), project_room)
+
     app.state.chat_driver = chats.Driver(conn_factory, swarms)
 
     @contextmanager
@@ -681,7 +724,7 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         except LookupError:
             raise HTTPException(status_code=404, detail="no such chat") from None
 
-    def send(req: MessageRequest, chat_id: UUID, folder: Path | None, new: bool) -> dict:
+    def send(person: str, req: MessageRequest, chat_id: UUID, folder: Path | None, new: bool) -> dict:
         asked = {"sources": req.sources, "strategy": req.strategy, "max_sessions": req.max_sessions, "cap_usd": req.cap_usd}
         with conn_factory() as conn, swarm_errors():
             if req.strategy not in strategies.ALL:      # now, not when its turn comes
@@ -689,107 +732,108 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             if req.crew is not None and req.strategy != strategies.ORCHESTRATED:
                 raise _bad(f"a crew works only with the strategy {strategies.ORCHESTRATED}")
             try:
-                on = {crew.kind_of(s) for s in sources.select(sources.list_all(conn), req.sources, req.strategy)}
-                mates = None if req.crew is None else crew.enlist([m.model_dump() for m in req.crew], tuple(k for k in kinds_now(conn) if k.id in on),
+                on = {crew.kind_of(s) for s in sources.select(sources.list_all(conn, person), req.sources, req.strategy)}
+                mates = None if req.crew is None else crew.enlist([m.model_dump() for m in req.crew], tuple(k for k in kinds_now(conn, person) if k.id in on),
                                                                   (names.ORCHESTRATOR, *names.HELPERS.values()))
             except (sources.SourceError, crew.WantError) as e:
                 raise _bad(str(e)) from None
-            sent = swarms.send(conn, chat_id, req.text, new=new, folder=folder, to=req.to,
+            sent = swarms(person).send(conn, chat_id, req.text, new=new, folder=folder, to=req.to,
                                message_id=req.message_id or (chat_id if new else None), request=asked,
                                files=[attached.Given(f.label, f.name, f.data, f.path) for f in req.files],
-                               picks={p.who: w.kept() for p in getattr(req, "picks", []) if (w := pick_of(conn, p))}, mates=mates)
-            kept = chats.show(conn, config.tenant, sent.chat_id)
+                               picks={p.who: w.kept() for p in getattr(req, "picks", []) if (w := pick_of(conn, person, p))}, mates=mates)
+            kept = chats.show(conn, person, sent.chat_id)
         return {"id": str(sent.chat_id), "message_id": str(sent.message_id), "state": sent.state,
                 "job_id": str(sent.job_id) if sent.job_id else None, "left_out": kept["left_out"], "too_large": kept["too_large"]}
 
-    def kinds_now(conn: psycopg.Connection) -> tuple[crew.Kind, ...]:
-        return sources.kinds(conn, sources.list_all(conn), config.rate_version, app.state.clock())
+    def kinds_now(conn: psycopg.Connection, person: str) -> tuple[crew.Kind, ...]:
+        return sources.kinds(conn, sources.list_all(conn, person), config.rate_version, app.state.clock(), person)
 
-    def pick_of(conn: psycopg.Connection, p: PickRequest) -> crew.Want | None:
+    def pick_of(conn: psycopg.Connection, person: str, p: PickRequest) -> crew.Want | None:
         if p.model is None:
             return None
-        kinds = kinds_now(conn)
+        kinds = kinds_now(conn, person)
         try:
             return crew.chosen(kinds, p.model, p.effort, p.who if p.who in [k.id for k in kinds] else None)
         except crew.WantError as e:
             raise _bad(str(e)) from None
 
     @app.get("/models")
-    def list_models() -> dict:
+    def list_models(person: Person) -> dict:
         with conn_factory() as conn:
             return {"kinds": [{"id": k.id, "cli": k.cli, "how": k.how, "logins": list(k.logins), "default": k.default, "efforts": list(k.efforts),
                                "at_once": k.at_once, "blocked": k.blocked,
-                               "models": [{"id": m, "about": about, "refused": m in k.refused} for m, about in k.models]} for k in kinds_now(conn)]}
+                               "models": [{"id": m, "about": about, "refused": m in k.refused} for m, about in k.models]} for k in kinds_now(conn, person)]}
 
     @app.post("/models")
-    def check_model(req: PickRequest) -> dict:
+    def check_model(person: Person, req: PickRequest) -> dict:
         """Whether this can be chosen; for a chat that does not exist yet."""
         with conn_factory() as conn:
-            want = pick_of(conn, req)
+            want = pick_of(conn, person, req)
         return {"pick": want.kept() if want else None}
 
     @app.post("/chats/{chat_id}/model")
-    def pick_model(chat_id: UUID, req: PickRequest) -> dict:
+    def pick_model(person: Person, chat_id: UUID, req: PickRequest) -> dict:
         with conn_factory() as conn, swarm_errors():
-            want = pick_of(conn, req)
-            if req.who != crew.ORCHESTRATOR and req.who not in [k.id for k in kinds_now(conn)] and not _is_uuid(req.who):
+            want = pick_of(conn, person, req)
+            if req.who != crew.ORCHESTRATOR and req.who not in [k.id for k in kinds_now(conn, person)] and not _is_uuid(req.who):
                 raise _bad(f"there is no agent or kind of agents {req.who[:100]!r}")
-            swarms.pick(conn, chat_id, req.who, want)
+            swarms(person).pick(conn, chat_id, req.who, want)
         return {"pick": want.kept() if want else None}
 
     @app.get("/chats")
-    def list_chats() -> dict:
+    def list_chats(person: Person) -> dict:
         with conn_factory() as conn:
-            return {"chats": chats.list_chats(conn, config.tenant)}
+            return {"chats": chats.list_chats(conn, person)}
 
     @app.post("/chats")
-    def start_chat(req: ChatRequest) -> dict:
-        return send(req, req.id, _project_folder(req.folder, config.task_roots), True)
+    def start_chat(person: Person, req: ChatRequest) -> dict:
+        folder = _project_folder(req.folder, config.task_roots) if person == LOCAL else _own_folder(req.folder, config.people, person)
+        return send(person, req, req.id, folder, True)
 
     @app.get("/chats/{chat_id}")
-    def show_chat(chat_id: UUID) -> dict:
+    def show_chat(person: Person, chat_id: UUID) -> dict:
         with conn_factory() as conn:
-            found = chats.show(conn, config.tenant, chat_id)
+            found = chats.show(conn, person, chat_id)
         if found is None:
             raise HTTPException(status_code=404, detail="no such chat")
         return found
 
     @app.post("/chats/{chat_id}/messages")
-    def send_message(chat_id: UUID, req: MessageRequest) -> dict:
-        return send(req, chat_id, None, False)
+    def send_message(person: Person, chat_id: UUID, req: MessageRequest) -> dict:
+        return send(person, req, chat_id, None, False)
 
     @app.delete("/chats/{chat_id}/messages/{message_id}")
-    def drop_message(chat_id: UUID, message_id: UUID) -> dict:
+    def drop_message(person: Person, chat_id: UUID, message_id: UUID) -> dict:
         with conn_factory() as conn:
-            if not swarms.drop(conn, chat_id, message_id):
+            if not swarms(person).drop(conn, chat_id, message_id):
                 raise HTTPException(status_code=409, detail="this message is no longer waiting")
         return {"ok": True}
 
     @app.post("/chats/{chat_id}/folder")
-    def look_at_folder(chat_id: UUID, body: FolderRequest | None = None) -> dict:
+    def look_at_folder(person: Person, chat_id: UUID, body: FolderRequest | None = None) -> dict:
         with conn_factory() as conn, swarm_errors():
-            return {"looked": swarms.look_at_folder(conn, chat_id, *((body.applied, body.undone) if body else ()))}
+            return {"looked": swarms(person).look_at_folder(conn, chat_id, *((body.applied, body.undone) if body else ()))}
 
     @app.post("/chats/{chat_id}/fresh")
-    def start_anew(chat_id: UUID) -> dict:
+    def start_anew(person: Person, chat_id: UUID) -> dict:
         with conn_factory() as conn, swarm_errors():
-            swarms.start_anew(conn, chat_id)
+            swarms(person).start_anew(conn, chat_id)
         return {"ok": True}
 
     @app.get("/agents/{agent_id}")
-    def show_agent(agent_id: UUID, request: Request) -> dict:
+    def show_agent(person: Person, agent_id: UUID, request: Request) -> dict:
         t = now(request)
         with conn_factory() as conn, conn.transaction():
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")   # one snapshot
-            found = detail.agent(conn, config.tenant, agent_id, t)
+            found = detail.agent(conn, person, agent_id, t)
         if found is None:
             raise HTTPException(status_code=404, detail="no such agent")
         return found
 
     @app.get("/agents/{agent_id}/files")
-    def agent_files(agent_id: UUID, path: str = Query("", max_length=1_000)) -> dict:
+    def agent_files(person: Person, agent_id: UUID, path: str = Query("", max_length=1_000)) -> dict:
         with conn_factory() as conn:
-            turn = peek.at_work(conn, config.tenant, agent_id)
+            turn = peek.at_work(conn, person, agent_id)
         if turn is None or look is None:
             raise HTTPException(status_code=404, detail="this agent is not at work now")
         try:
@@ -888,9 +932,9 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             return {"id": str(found), "state": experiments.get(conn, found)["state"]}
 
     @app.get("/sources")
-    def list_sources(request: Request) -> dict:
+    def list_sources(person: Person, request: Request) -> dict:
         with conn_factory() as conn:
-            return {"sources": [_source(conn, config, s, now(request)) for s in sources.list_all(conn)],
+            return {"sources": [_source(conn, config, s, now(request)) for s in sources.list_all(conn, person)],
                     "agent_image": config.agent_image}
 
     def signed_in(source: sources.Source) -> bool:
@@ -899,10 +943,10 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         return logged_in(source.agent, sources.login_volume(config.instance, source.supplier), config.agent_image)
 
     @app.get("/logins/{agent}")
-    def where_to_sign_in(agent: str, name: str | None = None) -> dict:
+    def where_to_sign_in(person: Person, agent: str, name: str | None = None) -> dict:
         """Where `connect` lets the CLI store a login of this name, if it may be used."""
         try:
-            source = sources.build(kind="subscription", agent=agent, model="-", name=name)
+            source = sources.build(kind="subscription", agent=agent, model="-", name=name, tenant=person)
             with conn_factory() as conn:
                 source = sources.resolve(conn, source)
         except sources.SourceConflict as e:
@@ -913,18 +957,18 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
                 "image": config.agent_image}
 
     @app.post("/sources/{name}/check")
-    def check_source(name: str) -> dict:
+    def check_source(person: Person, name: str) -> dict:
         """Whether a subscription's CLI has a login stored. It asks the CLI offline, so a login that the
         provider has ended meanwhile still counts."""
         with conn_factory() as conn:
-            source = sources.get(conn, name)
+            source = sources.get(conn, name, person)
         if source is None:
             raise HTTPException(status_code=404, detail=f"no connected source named {name!r}")
         if source.kind != "subscription":
             raise _bad(f"{name} is not a subscription: it has no login to check")
         return {"name": name, "logged_in": signed_in(source)}
 
-    def connect(req: ConnectRequest, t: datetime) -> dict:
+    def connect(req: ConnectRequest, t: datetime, person: str = LOCAL) -> dict:
         model = req.model or (_default_model(config, req.agent, req.kind == "subscription")
                               if req.kind != "endpoint" else None)
         try:
@@ -932,7 +976,7 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
                 kind=req.kind, agent=req.agent, model=model, name=req.name, base_url=req.base_url,
                 key_env=req.key_env, context_window=req.context_window, max_parallel=req.max_parallel,
                 input_per_mtok=_price(req.input_usd_per_mtok, "input price"),
-                output_per_mtok=_price(req.output_usd_per_mtok, "output price"))
+                output_per_mtok=_price(req.output_usd_per_mtok, "output price"), tenant=person)
         except sources.SourceError as e:
             raise _bad(str(e)) from None
         with conn_factory() as conn:
@@ -953,8 +997,8 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             return _source(conn, config, source, t)
 
     @app.post("/sources")
-    def connect_source(req: ConnectRequest, request: Request) -> dict:
-        return connect(req, now(request))
+    def connect_source(person: Person, req: ConnectRequest, request: Request) -> dict:
+        return connect(req, now(request), person)
 
     local = connecting.Connector(conn_factory, lambda fields: connect(ConnectRequest(**fields), app.state.clock()),
                                  unreached)
@@ -978,10 +1022,10 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             raise HTTPException(status_code=409, detail=str(e)) from None
 
     @app.delete("/sources/{name}")
-    def disconnect_source(name: str) -> dict:
+    def disconnect_source(person: Person, name: str) -> dict:
         with conn_factory() as conn:
             try:
-                source = sources.remove(conn, name)
+                source = sources.remove(conn, name, person)
             except sources.SourceConflict as e:
                 raise HTTPException(status_code=409, detail=str(e)) from None
         if source is None:
@@ -989,19 +1033,27 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         return {"name": name, "login_volume": (sources.login_volume(config.instance, source.supplier)
                                                if source.kind == "subscription" else None)}
 
+    def job_of(conn: psycopg.Connection, person: str, job_id: str) -> dict:
+        """The job, if it is this person's."""
+        job = jobs.get_job(conn, _job_uuid(job_id))
+        if job is None or job["tenant"] != person:
+            raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
+        return job
+
     @app.get("/jobs/{job_id}")
-    def status(job_id: str, request: Request) -> dict:
-        jid = _job_uuid(job_id)
+    def status(person: Person, job_id: str, request: Request) -> dict:
         with conn_factory() as conn:
+            jid = job_of(conn, person, job_id)["id"]
             return job_status(conn, jid, now(request))
 
     @app.get("/jobs/{job_id}/detail")
-    def job_detail(job_id: str, request: Request) -> dict:
-        jid, t = _job_uuid(job_id), now(request)
+    def job_detail(person: Person, job_id: str, request: Request) -> dict:
+        t = now(request)
         with conn_factory() as conn, conn.transaction():
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")   # one snapshot
+            job = job_of(conn, person, job_id)
+            jid = job["id"]
             out = job_status(conn, jid, t)
-            job = jobs.get_job(conn, jid)
             try:
                 task = load_task(Path(job["task_path"])) if job["task_path"] else None
             except (TaskError, OSError):
@@ -1009,27 +1061,26 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             return out | detail.job_detail(conn, job, task, objects, t)
 
     @app.get("/jobs/{job_id}/patches/{digest}")
-    def job_patch(job_id: str, digest: str) -> PlainTextResponse:
-        jid = _job_uuid(job_id)
-        text = _patch(conn_factory, jid, digest, objects).decode("utf-8", "replace")
+    def job_patch(person: Person, job_id: str, digest: str) -> PlainTextResponse:
+        with conn_factory() as conn:
+            text = _patch(conn, job_of(conn, person, job_id)["id"], digest, objects).decode("utf-8", "replace")
         return PlainTextResponse(text, headers={"X-Content-Type-Options": "nosniff"})
 
     @app.get("/jobs/{job_id}/shots/{digest}")
-    def job_shot(job_id: str, digest: str) -> Response:
+    def job_shot(person: Person, job_id: str, digest: str) -> Response:
         """Only ever a picture: a page made by an agent was on the screen, so nothing in it may run here."""
-        jid = _job_uuid(job_id)
         with conn_factory() as conn:
+            jid = job_of(conn, person, job_id)["id"]
             data = card.shot(conn, jid, digest, objects)
         if data is None:
             raise HTTPException(status_code=404, detail=f"job {jid} has no picture {digest[:12]}")
         return Response(data, media_type="image/png", headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox"})
 
-    def patched(job_id: str, digest: str) -> tuple[Task, bytes]:
+    def patched(person: str, job_id: str, digest: str) -> tuple[Task, bytes]:
         """The job's task, and its project with the patch applied."""
-        jid = _job_uuid(job_id)
-        patch = _patch(conn_factory, jid, digest, objects)
         with conn_factory() as conn:
-            job = jobs.get_job(conn, jid)
+            job = job_of(conn, person, job_id)
+            patch = _patch(conn, job["id"], digest, objects)
         try:
             task = load_task(Path(job["task_path"]))
             if task.digest != job["task_digest"]:
@@ -1042,8 +1093,8 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         return task, tree
 
     @app.get("/jobs/{job_id}/patches/{digest}/file")
-    def job_file(job_id: str, digest: str, path: str) -> PlainTextResponse:
-        data = detail.file_in(patched(job_id, digest)[1], path)
+    def job_file(person: Person, job_id: str, digest: str, path: str) -> PlainTextResponse:
+        data = detail.file_in(patched(person, job_id, digest)[1], path)
         if data is None:
             raise HTTPException(status_code=404, detail=f"no file {path!r} in this result")
         if b"\0" in data[:8192]:
@@ -1053,29 +1104,24 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
         return PlainTextResponse(data.decode("utf-8", "replace"), headers={"X-Content-Type-Options": "nosniff"})
 
     @app.get("/jobs/{job_id}/patches/{digest}/project.zip")
-    def job_project(job_id: str, digest: str) -> Response:
-        task, tree = patched(job_id, digest)
+    def job_project(person: Person, job_id: str, digest: str) -> Response:
+        task, tree = patched(person, job_id, digest)
         return Response(detail.as_zip(tree, chats.slug(task.name)), media_type="application/zip",
                         headers={"X-Content-Type-Options": "nosniff"})
 
     @app.post("/jobs/{job_id}/cancel")
-    def cancel(job_id: str, request: Request) -> dict:
-        jid = _job_uuid(job_id)
+    def cancel(person: Person, job_id: str, request: Request) -> dict:
         with conn_factory() as conn:
-            job = jobs.get_job(conn, jid)
-            if job is None:
-                raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
+            jid = job_of(conn, person, job_id)["id"]
             if not store.request_cancel(conn, jid, now(request)):
                 raise HTTPException(status_code=409, detail=f"job {job_id} is already closed")
             return {"ok": True, "job_id": job_id, "state": jobs.get_job(conn, jid)["state"]}
 
     @app.get("/jobs/{job_id}/result")
-    def result(job_id: str) -> dict:
-        jid = _job_uuid(job_id)
+    def result(person: Person, job_id: str) -> dict:
         with conn_factory() as conn:
-            job = jobs.get_job(conn, jid)
-            if job is None:
-                raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
+            job = job_of(conn, person, job_id)
+            jid = job["id"]
             if job["state"] != "closed":
                 raise HTTPException(status_code=404, detail=f"job {job_id} is {job['state']}; no result yet")
             row = conn.execute("SELECT payload, signature FROM receipts WHERE job_id = %s", (jid,)).fetchone()

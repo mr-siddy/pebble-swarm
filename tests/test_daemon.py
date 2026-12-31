@@ -17,6 +17,7 @@ import pytest
 from swarm import daemon, sources
 from swarm.config import Settings
 from swarm.network import remove_network
+from swarm.sandbox import DockerSandbox, SandboxSpec
 from tests import fakeollama
 from tests.conftest import TEST_DATABASE_URL
 
@@ -82,6 +83,10 @@ def test_options_from_env():
     assert (t.runner_poll_s, t.stale_after_s) == (0.5, 5)
     assert d.max_parallel_sessions is None
     assert daemon.options_from_env({"SWARM_MAX_PARALLEL_SESSIONS": "4"}).max_parallel_sessions == 4
+    assert d.agents_slice is None and daemon.options_from_env({"SWARM_AGENTS_SLICE": "agents.slice"}).agents_slice == "agents.slice"
+    for bad in ("agents", "../x.slice", "a/b.slice", "a-b.slice", ".slice"):        # a dash would be a folder in another one
+        with pytest.raises(ValueError, match="SWARM_AGENTS_SLICE"):
+            daemon.options_from_env({"SWARM_AGENTS_SLICE": bad})
 
 
 @dataclass(frozen=True)
@@ -95,6 +100,8 @@ class FakeRunnerConfig:
     max_parallel_sessions: int = 2
     owner_tokens: dict = field(default_factory=dict)
     stale_after_s: int = 660
+    max_per_person: int | None = None
+    people_network: str = "swarm-people"
 
 
 def test_make_runner_passes_runner_tuning(tmp_path, monkeypatch):
@@ -103,7 +110,8 @@ def test_make_runner_passes_runner_tuning(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "swarm.runner", fake)
     settings = Settings(TEST_DATABASE_URL, tmp_path / "home")
     r = daemon.make_runner(settings, object(), daemon.read_secrets({}), poll_s=0.25, stale_after_s=3,
-                           max_parallel_sessions=4)
+                           max_parallel_sessions=4, max_per_person=2)
+    assert r.args[0].max_per_person == 2
     assert (r.args[0].poll_s, r.args[0].stale_after_s, r.args[0].max_parallel_sessions) == (0.25, 3, 4)
 
 
@@ -115,7 +123,7 @@ def test_make_runner_follows_the_runner_contract(tmp_path, monkeypatch):
     sandbox = object()
     r = daemon.make_runner(settings, sandbox, daemon.read_secrets(TOKENS), network="net-x")
     config, sb, grader, objects, key = r.args
-    assert config == FakeRunnerConfig(TEST_DATABASE_URL, tmp_path / "home", "http://gateway:8787", "net-x",
+    assert config == FakeRunnerConfig(TEST_DATABASE_URL, tmp_path / "home", "http://gateway:8787", "net-x", people_network="net-x-people",
                                       owner_tokens={"claude": TOKENS["SWARM_OWNER_TOKEN_CLAUDE"],
                                                     "codex": TOKENS["SWARM_OWNER_TOKEN_CODEX"]})
     assert sb is sandbox and grader.sandbox is sandbox and objects.root == tmp_path / "home" / "objects"
@@ -448,6 +456,7 @@ def _cleanup(client):
     for c in client.containers.list(all=True, filters={"name": PREFIX}):
         c.remove(force=True)
     remove_network(client, INTERNAL)
+    remove_network(client, f"{INTERNAL}-people")
 
 
 @pytest.mark.docker
@@ -465,7 +474,7 @@ def test_startup_with_docker(sandbox, task_image, db, tmp_path, caplog, monkeypa
     foreign = client.containers.create(task_image, ["true"], name=f"{PREFIX}-foreign",
                                        labels={"swarm": "1", "swarm.instance": "someone-else", **TEST_LABELS})
     options = daemon.DaemonOptions(gateway_container=GATEWAY, gateway_image=GATEWAY_TAG, internal_network=INTERNAL,
-                                   sweep_labels=TEST_LABELS, agent_image=task_image, task_base_image=task_image)
+                                   sweep_labels=TEST_LABELS, agent_image=task_image, task_base_image=task_image, people=tmp_path / "people")
     secrets = daemon.read_secrets({**KEYS, **TOKENS})
     started = None
     try:
@@ -482,6 +491,8 @@ def test_startup_with_docker(sandbox, task_image, db, tmp_path, caplog, monkeypa
         assert started.app.state.config.owner_token_agents == {"claude", "codex"}
         net = client.networks.get(INTERNAL)
         assert net.attrs["Internal"] is True
+        apart = client.networks.get(started.runner.args[0].people_network)
+        assert apart.attrs["Options"]["com.docker.network.bridge.enable_icc"] == "false" and started.app.state.config.people == tmp_path / "people"
 
         gw = client.containers.get(GATEWAY)
         assert gw.status == "running"
@@ -577,3 +588,17 @@ def test_endpoint_keys_come_only_from_the_named_variables(db):
     s = daemon.with_endpoint_keys(db, daemon.Secrets(), env={"MY_KEY": "hush", "OTHER": "no"})
     assert s.endpoint_keys == {"MY_KEY": "hush"} and "hush" not in repr(s)
     assert daemon.with_endpoint_keys(db, daemon.Secrets(), env={}).endpoint_keys == {}
+
+
+def test_every_container_goes_into_the_shared_group():
+    asked = []
+
+    class Containers:
+        def run(self, *a, **kw):
+            asked.append(kw)
+            raise RuntimeError("enough")
+    client = type("Client", (), {"containers": Containers()})()
+    for group in (None, "agents.slice"):
+        with pytest.raises(RuntimeError):
+            DockerSandbox(client, cgroup_parent=group).create(SandboxSpec(image="x", name="y"))
+    assert [kw["cgroup_parent"] for kw in asked] == [None, "agents.slice"]

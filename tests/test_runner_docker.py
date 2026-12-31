@@ -28,7 +28,7 @@ def test_real_grader_accepts_a_real_fix(db, sandbox, task_image, tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     now = datetime.now(timezone.utc)
-    spec = JobSpec(tenant="t1", task_digest=task.digest, agent="claude", auth_mode="api",
+    spec = JobSpec(tenant="local", task_digest=task.digest, agent="claude", auth_mode="api",
                    rate_card_version="v1", cap_micros=5_000_000, grading_reserve_micros=1_000_000,
                    deadline=now + timedelta(hours=2), idempotency_key=uuid4().hex, task_path=str(task.root),
                    model="m1", settings={"max_sessions": 2, "session_timeout_s": 600})

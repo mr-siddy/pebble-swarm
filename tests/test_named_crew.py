@@ -299,7 +299,7 @@ def test_a_crew_that_comes_while_a_round_runs_counts_from_the_next(swarm, client
     d = lab.client.get(f"/jobs/{first['job_id']}/detail").json()
     assert {a["name"] for a in d["attempts"] if a["kind"] == "explore" and a["role"] != "route"} == {"Jade", "Cobalt"} and set(lab.agents()) == {"Orchestrator", "Jade", "Big Basalt"}
 
-    waits = client.app.state.chat_driver.chats
+    waits = client.app.state.chat_driver.of("local")
     monkeypatch.setattr(waits, "_just_ended", lambda *_: False)
     assert waits.start_waiting(swarm.db) == 1 and set(lab.agents()) == {"Orchestrator", "Onyx"}
     second = lab.client.get(f"/chats/{lab.id}").json()["messages"][1]

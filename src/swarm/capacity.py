@@ -9,6 +9,7 @@ Three questions are answered here, for whatever computer it is and whatever else
 
 "This computer" is where Docker runs its containers: on a Mac that is a virtual machine with its own memory. It is
 asked through /proc in a container of ours, which shows the whole machine, other people's containers included.
+On a server agents can have a limit that they share (SWARM_AGENTS_SLICE): then only what is left of it counts.
 
 What an agent needs is learned: a session reports how much memory its programs really took, and the next ones are
 planned with that. If the machine cannot be asked, one agent at a time still runs.
@@ -19,7 +20,8 @@ import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 import psycopg
@@ -36,6 +38,7 @@ COPY = 2.2                       # a project in an agent's memory: its files, an
 SETTLING_S = 30.0                # a new agent is not in the load average yet
 LEAST_ROOM = 50 * MB             # a project of this size is taken by any computer
 AGENTS_BESIDE = 2                # agents that must fit at once with the largest project
+CGROUPS = Path("/sys/fs/cgroup")
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,16 @@ def parse(proc: str, cpus: int) -> Host:
     """/proc/meminfo followed by /proc/loadavg."""
     kb = {k: int(v.split()[0]) for k, _, v in (line.partition(":") for line in proc.splitlines()) if v.strip().endswith("kB")}
     return Host(cpus, kb["MemTotal"] * 1024, kb["MemAvailable"] * 1024, float(proc.strip().splitlines()[-1].split()[0]))
+
+
+def within(host: Host, group: Path) -> Host:
+    """The part of the machine that a control group (cgroup v2) with a limit for its memory leaves."""
+    most = (group / "memory.max").read_text().strip()
+    if most == "max":
+        return host
+    kinds = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
+    left = int(most) - int(kinds["anon"]) - int(kinds["shmem"])         # not cached files: the kernel takes them back
+    return replace(host, memory=min(host.memory, int(most)), free=max(0, min(host.free, left)))
 
 
 def reserve(host: Host) -> int:
@@ -128,26 +141,28 @@ def learned(conn: psycopg.Connection, source: str | None = None) -> int:
 class Capacity:
     """Asks the machine, not more often than every LOOK_S."""
 
-    def __init__(self, ask: Callable[[], str], cpus: Callable[[], int], clock: Callable[[], float] = time.monotonic) -> None:
-        self._ask, self._cpus, self._clock = ask, cpus, clock
+    def __init__(self, ask: Callable[[], str], cpus: Callable[[], int], clock: Callable[[], float] = time.monotonic,
+                 group: Path | None = None) -> None:
+        self._ask, self._cpus, self._clock, self._group = ask, cpus, clock, group
         self._lock = threading.Lock()
         self._host: Host | None = None
         self._at = float("-inf")
 
     @classmethod
-    def of_docker(cls, client: Any, container_name: str) -> "Capacity":
+    def of_docker(cls, client: Any, container_name: str, group: Path | None = None) -> "Capacity":
         def ask() -> str:
             code, out = client.containers.get(container_name).exec_run(["cat", "/proc/meminfo", "/proc/loadavg"])
             if code != 0:
                 raise RuntimeError(f"cat exited {code}")
             return out.decode()
-        return cls(ask, lambda: int(client.info()["NCPU"]))
+        return cls(ask, lambda: int(client.info()["NCPU"]), group=group)
 
     def host(self) -> Host | None:
         with self._lock:
             if self._clock() - self._at >= LOOK_S:
                 try:
-                    self._host = parse(self._ask(), self._host.cpus if self._host else self._cpus())
+                    host = parse(self._ask(), self._host.cpus if self._host else self._cpus())
+                    self._host = within(host, self._group) if self._group else host
                 except Exception as e:  # noqa: BLE001 - an unknown machine gets one agent at a time
                     if self._host is not None:
                         log.warning("cannot see how busy this computer is: %r", e)

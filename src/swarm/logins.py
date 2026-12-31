@@ -7,6 +7,7 @@ whether it is logged in (`logged_in`); sessions mount the volume at agents.LOGIN
 from __future__ import annotations
 
 from swarm.agents import AGENTS, CODEX_HOME, HOME, LOGIN_DIR
+from swarm.people import LOCAL
 
 _CODEX = (f"mkdir -p {CODEX_HOME} && ln -s {LOGIN_DIR}/auth.json {CODEX_HOME}/auth.json && "
           f"printf 'cli_auth_credentials_store = \"file\"\\n' > {CODEX_HOME}/config.toml && ")
@@ -17,11 +18,12 @@ _STATUS = {"claude": "claude auth status", "codex": _CODEX + "codex login status
 _ENV = {"HOME": HOME, "CODEX_HOME": CODEX_HOME, "CLAUDE_SECURESTORAGE_CONFIG_DIR": LOGIN_DIR}
 
 
-def volume_name(instance: str, agent: str, session: str = "") -> str:
-    """`session` names one of several logins of the same CLI; the one called like the CLI has none."""
+def volume_name(instance: str, agent: str, session: str = "", tenant: str = LOCAL) -> str:
+    """`session` names one of several logins of the same CLI; the one called like the CLI has none. The dot after another
+    person's id is in no other part, so two people never get the same name."""
     if agent not in AGENTS:
         raise ValueError(f"unknown agent {agent!r}")
-    return f"swarm-login-{instance}-{agent}" + (f"-{session}" if session else "")
+    return f"swarm-login-{instance}-" + (f"{tenant}." if tenant != LOCAL else "") + agent + (f"-{session}" if session else "")
 
 
 def prepare_argv(volume: str, image: str) -> list[str]:

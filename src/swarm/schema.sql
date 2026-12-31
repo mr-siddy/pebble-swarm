@@ -533,3 +533,14 @@ CREATE TABLE IF NOT EXISTS findings (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS findings_chat ON findings (chat_id, id);
+
+-- Several people on one swarmd (swarm.people): a login is one person's, and so is its name
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT 'local';
+DO $$
+BEGIN
+    IF (SELECT array_length(conkey, 1) FROM pg_constraint WHERE conrelid = 'sources'::regclass AND contype = 'p') = 1 THEN
+        ALTER TABLE sources DROP CONSTRAINT sources_pkey;
+        ALTER TABLE sources ADD PRIMARY KEY (tenant, name);
+    END IF;
+END
+$$;
