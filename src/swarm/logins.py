@@ -13,9 +13,9 @@ _CODEX = (f"mkdir -p {CODEX_HOME} && ln -s {LOGIN_DIR}/auth.json {CODEX_HOME}/au
           f"printf 'cli_auth_credentials_store = \"file\"\\n' > {CODEX_HOME}/config.toml && ")
 # `codex login` first removes auth.json, our link, and then saves a plain file: that one goes into the volume
 _KEEP = f" && {{ [ -L {CODEX_HOME}/auth.json ] || mv -f {CODEX_HOME}/auth.json {LOGIN_DIR}/auth.json; }}"
-_LOGIN = {"claude": "claude auth login", "codex": _CODEX + "codex login --device-auth" + _KEEP}
+LOGIN = {"claude": "claude auth login", "codex": _CODEX + "codex login --device-auth" + _KEEP}
 _STATUS = {"claude": "claude auth status", "codex": _CODEX + "codex login status"}
-_ENV = {"HOME": HOME, "CODEX_HOME": CODEX_HOME, "CLAUDE_SECURESTORAGE_CONFIG_DIR": LOGIN_DIR}
+ENV = {"HOME": HOME, "CODEX_HOME": CODEX_HOME, "CLAUDE_SECURESTORAGE_CONFIG_DIR": LOGIN_DIR}
 
 
 def volume_name(instance: str, agent: str, session: str = "", tenant: str = LOCAL) -> str:
@@ -33,10 +33,10 @@ def prepare_argv(volume: str, image: str) -> list[str]:
 
 
 def login_argv(agent: str, volume: str, image: str) -> list[str]:
-    env = [x for k, v in _ENV.items() for x in ("-e", f"{k}={v}")]
+    env = [x for k, v in ENV.items() for x in ("-e", f"{k}={v}")]
     return ["docker", "run", "--rm", "-it", "--user", "1000", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "-v", f"{volume}:{LOGIN_DIR}", *env,
-            "--entrypoint", "sh", image, "-c", _LOGIN[agent]]
+            "--entrypoint", "sh", image, "-c", LOGIN[agent]]
 
 
 def logged_in(client, agent: str, volume: str, image: str) -> bool:
@@ -46,7 +46,7 @@ def logged_in(client, agent: str, volume: str, image: str) -> bool:
     try:
         client.containers.run(image, ["-c", _STATUS[agent]], entrypoint="sh", remove=True, user="1000",
                               network_mode="none", cap_drop=["ALL"], security_opt=["no-new-privileges"],
-                              environment=_ENV, volumes={volume: {"bind": LOGIN_DIR, "mode": "rw"}})
+                              environment=ENV, volumes={volume: {"bind": LOGIN_DIR, "mode": "rw"}})
         return True
     except ContainerError:
         return False

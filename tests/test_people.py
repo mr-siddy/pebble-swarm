@@ -125,7 +125,7 @@ def test_every_route_is_a_persons_or_refuses_them(server):
 
 
 LISTS = {("GET", "/jobs"), ("GET", "/world"), ("GET", "/chats"), ("POST", "/chats"), ("GET", "/models"), ("POST", "/models"),
-         ("GET", "/sources"), ("POST", "/sources"), ("GET", "/logins/{agent}")}
+         ("GET", "/sources"), ("POST", "/sources"), ("GET", "/logins/{agent}"), ("POST", "/terminal")}
 SOURCES = {("DELETE", "/sources/{name}"), ("POST", "/sources/{name}/check")}
 THINGS = [
     (("GET", "/chats/{chat_id}"), None), (("POST", "/chats/{chat_id}/messages"), {"text": "hello"}),

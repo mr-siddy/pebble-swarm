@@ -88,10 +88,11 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import Base64Bytes, BaseModel, ConfigDict, Field
 
-from swarm import attached, capacity, card, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, peek, people, sources, store, strategies, webui
+from swarm import attached, capacity, card, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, peek, people, sources, store, strategies, terminal, webui
 from swarm.agents import AGENT_IMAGE, AGENTS, AUTH_MODES
 from swarm.config import Settings, command, instance_id
 from swarm.money import format_micros, usd_to_micros
+from swarm.network import PEOPLE_NETWORK
 from swarm.objects import ObjectStore
 from swarm.people import LOCAL
 from swarm.rates import SUPPLIERS
@@ -232,6 +233,8 @@ class ApiConfig:
     people: Path | None = None                     # the folder with one folder for each person (swarm.people); None: only LOCAL
     endpoint_key_envs: frozenset[str] = frozenset()   # endpoint key variables the gateway was given
     instance: str = ""                             # names the login volumes (swarm.logins)
+    people_network: str = PEOPLE_NETWORK           # for their terminals (swarm.terminal)
+    agents_slice: str | None = None
     ui_dir: Path | None = None                     # the built web UI; None: swarm.webui.ui_dir()
 
 
@@ -328,6 +331,13 @@ class ExperimentRequest(BaseModel):
     session_timeout: str | int | None = None
     idle_timeout: str | int | None = None
     dry_run: bool = False
+
+
+class TerminalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    folder: str | None = None                      # the person's home: a shell there
+    sign_in: str | None = None                     # or an agent: its CLI's sign-in
 
 
 class ConnectRequest(BaseModel):
@@ -955,6 +965,30 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             raise _bad(str(e)) from None
         return {"name": source.name, "volume": sources.login_volume(config.instance, source.supplier),
                 "image": config.agent_image}
+
+    @app.post("/terminal")
+    def how_to_open_a_terminal(person: Person, req: TerminalRequest) -> dict:
+        """What to run for a person's terminal (swarm.terminal). Nothing is started here."""
+        if person == LOCAL:
+            raise _bad("whoever runs swarmd has a terminal already; this is for the people it serves")
+        if (req.folder is None) == (req.sign_in is None):
+            raise _bad("give a folder or an agent to sign in to")
+        if req.sign_in is not None:
+            at = where_to_sign_in(person, req.sign_in)
+            made = terminal.sign_in(config.instance, person, req.sign_in, at["volume"], at["image"], config.people_network, config.agents_slice)
+        else:
+            folder = _own_folder(req.folder, config.people, person)
+            if folder is None:
+                raise _bad("give a folder")
+            with conn_factory() as conn:
+                claude = next((s for s in sources.list_all(conn, person) if s.kind == "subscription" and s.agent == "claude"), None)
+            try:
+                made = terminal.shell(config.instance, person, folder, config.agent_image, config.people_network,
+                                      sources.login_volume(config.instance, claude.supplier) if claude else logins.volume_name(config.instance, "claude", tenant=person),
+                                      config.agents_slice)
+            except ValueError as e:
+                raise _bad(str(e)) from None
+        return {"container": made.container, "prepare": made.prepare, "run": made.run}
 
     @app.post("/sources/{name}/check")
     def check_source(person: Person, name: str) -> dict:

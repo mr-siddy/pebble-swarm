@@ -448,7 +448,7 @@ def project_room(settings: Settings, room: Capacity) -> Callable[[], int]:
 
 
 def api_config(settings: Settings, rf: RateFile, secrets: Secrets, agent_image: str = AGENT_IMAGE,
-               port: int = API_PORT, env=None, people: Path | None = None) -> ApiConfig:
+               port: int = API_PORT, env=None, people: Path | None = None, **more) -> ApiConfig:
     """The API's configuration; creates <home>/api-token on first start."""
     return ApiConfig(home=settings.home, rate_version=rf.version, default_models=rf.default_models,
                      subscription_models=rf.subscription_models,
@@ -457,7 +457,7 @@ def api_config(settings: Settings, rf: RateFile, secrets: Secrets, agent_image: 
                      endpoint_key_envs=frozenset(secrets.endpoint_keys),
                      instance=instance_id(settings.home, settings.database_url),
                      api_token=load_or_create_api_token(settings.home), port=port,
-                     limits=limits_from_env(env), task_roots=task_roots_from_env(env), people=people)
+                     limits=limits_from_env(env), task_roots=task_roots_from_env(env), people=people, **more)
 
 
 # ---------------------------------------------------------------- serving
@@ -628,7 +628,8 @@ def startup(settings: Settings, options: DaemonOptions, secrets: Secrets, *, san
             secrets=secrets, name=options.gateway_container, image=options.gateway_image,
             network=options.internal_network, extra_networks=options.gateway_networks,
             upstreams=options.upstreams, labels={**own, **options.extra_gateway_labels})
-        app = create_app(settings, config=api_config(settings, rf, secrets, options.agent_image, options.api_port, people=options.people),
+        app = create_app(settings, config=api_config(settings, rf, secrets, options.agent_image, options.api_port, people=options.people,
+                                                              people_network=people_network(options.internal_network), agents_slice=options.agents_slice),
                          unreached=reach_check(client, settings, instance), project_room=project_room(settings, room),
                          look=peek.looker(client, container_of))
     except BaseException:
