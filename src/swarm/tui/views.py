@@ -513,7 +513,7 @@ class Panel(View):
         n = len(self.files.files or []) + self.files.more
         keys = Text(no_wrap=True, overflow="ellipsis").append_text(link(f"{KEY} {'closes ' if self.files.display else ''}files", "screen.side", SAND))
         keys.append(f" {n}" if n else "", GREEN)
-        keys.append((" · enter sends" if d["can_talk"] else f" · {name} takes no messages{'' if name in HELPERS.values() else ' any more'}") +
+        keys.append((" · enter sends" if d["can_talk"] else f" · {name} takes no messages{'' if turn and turn['role'] in HELPERS else ' any more'}") +
                     " · ↑↓ scroll · ←→ other agents · ctrl+d its changes · ctrl+o everything · esc back", MUTED)
         self.query_one("#keys", Static).update(keys)
 

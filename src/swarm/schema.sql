@@ -495,11 +495,15 @@ ALTER TABLE chats ADD COLUMN IF NOT EXISTS starts JSONB NOT NULL DEFAULT '{}';
 
 -- Whether the person has this round's result in the folder, as their terminal app says; NULL: it did not say
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS in_folder BOOLEAN;
--- What was known of the rounds before when this one began, so that it stays the same while it runs: {"folder", "open"}
+-- What was known of the rounds before when this one began, so that it stays the same while it runs: {"folder", "open", "crew"}
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS known JSONB;
 
 -- What the orchestrator decided beside the requirements, from when the plan is taken: {"assumed", "interfaces", "start", "url", "owners"}
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS plan JSONB;
+-- The agents that the person named (swarm.crew.Mate): [{"name", "about", "instructions", "kind", "model", "tests"}]; NULL: nobody. It counts
+-- from the next round on; what a round began with is in chat_messages.known ("crew"). A builder is an agent with that name
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS crew JSONB;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS name TEXT;                              -- NULL: it follows from nth
 -- What the person asked for in a round, one by one (swarm.requirements)
 CREATE TABLE IF NOT EXISTS requirements (
     job_id    UUID     NOT NULL REFERENCES jobs(id),

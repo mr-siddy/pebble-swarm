@@ -109,11 +109,14 @@ def talk(s: dict, details: dict[str, dict], d: dict | None) -> list[dict]:
 
 def tint(name: object) -> str:
     """An agent has the same colour everywhere; it goes with its name."""
-    name, _, again = str(name or "").partition("-")
+    whole = str(name or "")
+    name, _, again = whole.partition("-")
     if name == ORCHESTRATOR:
         return SAND
     if name in HELPERS.values():
         return MUTED
+    if whole and (name not in NAMES or again and not again.isdecimal()):       # the person named it
+        return agent_colour(sum(map(ord, whole.lower())))
     return agent_colour((NAMES.index(name) if name in NAMES else 0) + len(NAMES) * (int(again) - 1 if again.isdecimal() else 0))
 
 

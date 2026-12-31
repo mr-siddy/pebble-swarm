@@ -18,7 +18,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from swarm import attached, crew, names
-from swarm.crew import Want
+from swarm.crew import Mate, Want
 from swarm.money import Usage
 
 ORCHESTRATOR, WORKER = "orchestrator", "worker"
@@ -39,17 +39,18 @@ class Member:
     pick: Want = Want()             # the person's choice for this agent alone
     given: Want = Want()            # what the orchestrator gave it
     area: tuple[str, ...] = ()      # file patterns it was given, the newest first
+    named: str | None = None        # by the person, for a member of a crew
 
     @property
     def name(self) -> str:
-        return names.called(self.kind, self.nth)
+        return names.called(self.kind, self.nth, self.named)
 
 
 def _member(r: dict | None) -> Member | None:
     if r is None:
         return None
     return Member(r["id"], r["chat_id"], r["kind"], r["nth"], r["source"], r["cli"], r["session"],
-                  {m: Usage(**u) for m, u in r["spent"].items()}, r["retired_at"] is not None, crew.want(r["pick"]), crew.want(r["given"]), tuple(r["area"]))
+                  {m: Usage(**u) for m, u in r["spent"].items()}, r["retired_at"] is not None, crew.want(r["pick"]), crew.want(r["given"]), tuple(r["area"]), r["name"])
 
 
 def get(conn: psycopg.Connection, agent_id: UUID) -> Member | None:
@@ -69,6 +70,16 @@ def add(conn: psycopg.Connection, chat_id: UUID, kind: str, source: str, cli: st
         "THEN COALESCE(max(nth) + 1, 0) ELSE %(n)s END, %(s)s, %(a)s "
         "FROM agents WHERE chat_id = %(c)s AND kind = %(k)s RETURNING *",
         {"c": chat_id, "k": kind, "s": source, "a": cli, "n": nth}).fetchone())
+
+
+def follow(conn: psycopg.Connection, chat_id: UUID, mates: tuple[Mate, ...], now: datetime) -> None:
+    """From now on the project has these agents and no others. One that keeps its name keeps what it remembers."""
+    there, stay = [m for m in of_chat(conn, chat_id) if m.kind == WORKER], []
+    for mate in crew.builders(mates):
+        m = next((m for m in there if m.name.lower() == mate.name.lower()), None) or add(conn, chat_id, WORKER, "", "")
+        conn.execute("UPDATE agents SET name = %s, given = '{}' WHERE id = %s", (mate.name, m.id))
+        stay.append(m.id)
+    conn.execute("UPDATE agents SET retired_at = %s WHERE id = ANY(%s)", (now, [m.id for m in there if m.id not in stay]))
 
 
 def move(conn: psycopg.Connection, agent_id: UUID, source: str, cli: str) -> Member:

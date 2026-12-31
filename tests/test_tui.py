@@ -747,6 +747,19 @@ def with_team(swarmd, working=True) -> dict:
     return c
 
 
+def test_an_agent_whose_name_has_several_words(swarmd, tmp_path):
+    c = with_team(swarmd)
+    c["agents"] += [{"id": "b", "name": "Flint Big", "kind": "worker", "source": "spare", "working": False}]
+
+    async def script(app, pilot, type_):
+        for text, to in (("@flint big, use tabs", ("use tabs", "b")), ("@Flint use tabs", ("use tabs", "f")), ("@Flint Bigger", ("Bigger", "f")), ("@Flint", ("@Flint", None))):
+            said, member = app.addressed(text)
+            assert (said, member and member["id"]) == to
+        await type_("/model Flint Big nonsense more words")
+        assert "flint big" in screen(app)                                      # who there is to choose from
+    drive(swarmd, tmp_path, script)
+
+
 def test_one_agent_can_be_written_to_by_name(swarmd, tmp_path):
     c = with_team(swarmd)
 
@@ -2284,3 +2297,17 @@ def test_who_goes_on_from_a_result_that_a_hidden_test_refused_repairs_it():
     assert "repairs its result" in again and "checks" not in again
     assert "repairs the joined result" in says(flint, merge, agent("Opal", parent_digest="d2", wave=3))
     assert "repairs Flint's result" in says(flint, agent("Opal", parent_digest="d1", wave=2))
+
+
+def test_work_beside_the_keys_that_meets_a_closed_app_is_no_error():
+    import asyncio
+    from types import SimpleNamespace
+
+    from swarm.tui.app import while_open
+
+    @while_open
+    async def late(self):
+        self.screen_stack[0]
+    asyncio.run(late(SimpleNamespace(is_running=False, screen_stack=[])))
+    with pytest.raises(IndexError):
+        asyncio.run(late(SimpleNamespace(is_running=True, screen_stack=[])))

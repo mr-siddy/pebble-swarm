@@ -190,12 +190,16 @@ def test_questions_and_their_answer(swarm):
     d = swarm.round("Make a shop", asks, outcome="no_candidate")
     assert d["reason"] == "answered" and swarm.who() == ["Orchestrator"] and swarm.wishes == []
     assert [a["summary"] for a in d["attempts"] if a["kind"] == "explore"] == ["So be it.\n\n1. Which colour?\n2. For whom?"]
-    swarm.round("Blue, for me", asks, gives(part("cart")))
+    assert d["questions"] == ["Which colour?", "For whom?"]
+    d = swarm.round("Blue, for me", asks, gives(part("cart")))
+    assert d["questions"] == []                                          # that plan went back: nobody was asked
     assert swarm.who() == ["Orchestrator", "Orchestrator", "Flint", "Checker"]
     assert "The last round ended with questions" in swarm.work.seen[0]["prompt"] and "do not ask again" in swarm.work.seen[1]["prompt"]
     assert swarm.wishes[0]["words"] == "Make a shop"                     # said before the questions
     first, second = swarm.now().rounds
     assert first.questions == ("Which colour?", "For whom?") and second.questions == ()
+    d = swarm.round("What is it?", says(do="answer"), outcome="no_candidate")
+    assert d["reason"] == "answered" and d["questions"] == []
 
 
 # ---- owners ----
