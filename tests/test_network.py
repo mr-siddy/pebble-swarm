@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 from docker.errors import NotFound
 
-from swarm.network import INTERNAL_NETWORK, attach, ensure_internal_network, remove_network
+from swarm.network import INTERNAL_NETWORK, attach, ensure_internal_network, ensure_people_network, remove_network
 
 pytestmark = pytest.mark.docker
 
@@ -94,3 +94,36 @@ def test_remove_network_disconnects_and_is_idempotent(sandbox, task_image, net, 
     with pytest.raises(NotFound):
         sandbox.client.networks.get(net)
     remove_network(sandbox.client, net)
+
+
+ASK = ("import socket, sys\n"
+       "try:\n"
+       "    socket.create_connection((sys.argv[1], int(sys.argv[2])), 4).close(); print('reached')\n"
+       "except OSError:\n"
+       "    print('no')\n")
+
+
+def test_people_reach_the_internet_but_not_each_other(sandbox, task_image, net, containers):
+    def asks(network, host, port):
+        c = containers(task_image, ["python3", "-c", ASK, host, str(port)], network)
+        c.wait(timeout=60)
+        return c.logs().decode().strip()
+
+    def serves(network):
+        c = containers(task_image, ["python3", "-m", "http.server", "8787"], network)
+        for _ in range(50):
+            if c.exec_run(["python3", "-c", ASK, "127.0.0.1", "8787"]).output.strip() == b"reached":
+                break
+        c.reload()
+        return c.attrs["NetworkSettings"]["Networks"][network]["IPAddress"]
+    assert ensure_people_network(sandbox.client, net) == ensure_people_network(sandbox.client, net) == net
+    on_it, beside = serves(net), serves("bridge")
+    assert asks("bridge", beside, 8787) == "reached"            # so the question itself works
+    assert asks(net, on_it, 8787) == "no" and asks(net, beside, 8787) == "no" and asks("bridge", on_it, 8787) == "no"
+    assert asks(net, "1.1.1.1", 443) == "reached"
+
+
+def test_a_people_network_that_is_open_is_refused(sandbox, net):
+    sandbox.client.networks.create(net, driver="bridge", labels=LABELS)
+    with pytest.raises(RuntimeError, match="reach one another"):
+        ensure_people_network(sandbox.client, net)

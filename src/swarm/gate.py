@@ -84,8 +84,13 @@ def matches(path: str, patterns: tuple[str, ...]) -> bool:
     return any(_glob_regex(p).match(path) for p in patterns)
 
 
+# We never fetch. But a repository's own settings can make git do that for an object that is missing, with a command they name.
+# GIT_ALLOW_PROTOCOL counts more than those settings; git older than 2.44 knows only that one
+NO_FETCH = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
+
+
 def _env(env: dict[str, str] | None = None) -> dict[str, str]:
-    return {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C", **(env or {})}
+    return {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C", **NO_FETCH, **(env or {})}
 
 
 def _command(repo: Path, *args: str) -> list[str]:

@@ -55,6 +55,7 @@ from psycopg.types.json import Jsonb
 from swarm import resources
 from swarm.chats import SKIP_DIRS
 from swarm.db import connect
+from swarm.people import beneath
 from swarm.sandbox import RUNNER_UID, DockerSandbox, Mount, SandboxSpec, tar_bytes
 
 log = logging.getLogger("swarm.environment")
@@ -233,7 +234,7 @@ def _persons(folder: Path | None, at: str) -> bytes:
     if folder is None:
         return b""
     try:
-        with open(os.open(folder / at / ".npmrc", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        with beneath(folder) as there, open(there.open(f"{at}/.npmrc" if at not in ("", ".") else ".npmrc", os.O_NONBLOCK), "rb") as f:
             return f.read(MAX_NPMRC) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else b""
     except OSError:
         return b""

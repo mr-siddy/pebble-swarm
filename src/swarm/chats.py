@@ -41,17 +41,18 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Callable, Collection, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterator, Mapping, Sequence
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import attached, card, crew, findings, gate, names, requirements, talk, team
+from swarm import attached, card, crew, findings, gate, names, people, requirements, talk, team
 from swarm.attached import clip as _clip
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.sandbox import FSIZE_LIMIT
@@ -208,20 +209,21 @@ def _quoted(name: str) -> bytes:
     return b'"' + os.fsencode(name).replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n") + b'"'
 
 
-def _import(repo: Path, folder: Path, files: list[_File], *, first: bool) -> None:
-    """The folder as it is, as a commit on the branch `folder`: read once, and no second copy next to git's own."""
+def _import(repo: Path, folder: Path, files: list[_File], *, first: bool, shared: bool = False) -> None:
+    """The folder as it is, as a commit on the branch `folder`: read once, and no second copy next to git's own.
+    `shared`: it is one of several people's (swarm.people), who may change what is above it, too."""
     with tempfile.TemporaryFile() as err:
         p = subprocess.Popen(gate._command(repo, "-c", "pack.compression=1", "-c", "core.compression=1", "fast-import",
                                            "--quiet", "--done", "--force", "--depth=0"),
                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err, env=gate._env())
         try:
-            with p.stdin as to:
+            with _opened(folder, shared) as there, p.stdin as to:
                 to.write(b"commit refs/heads/folder\ncommitter %s <%s> %d +0000\ndata 6\nFolder\n" % (
                     IDENTITY["GIT_COMMITTER_NAME"].encode(), IDENTITY["GIT_COMMITTER_EMAIL"].encode(), int(time.time())))
                 if not first:
                     to.write(b"from refs/heads/folder^0\ndeleteall\n")
                 for f in files:
-                    data = _content(folder / f.name, f)
+                    data = _content(there, folder / f.name, f)
                     to.write(b"M %s inline %s\ndata %d\n" % (f.mode.encode(), _quoted(f.name), len(data)))
                     to.write(data)
                     to.write(b"\n")
@@ -237,18 +239,28 @@ def _import(repo: Path, folder: Path, files: list[_File], *, first: bool) -> Non
             raise RuntimeError(f"git fast-import failed: {err.read()[-500:].decode('utf-8', 'replace')}")
 
 
-def _content(path: Path, f: _File) -> bytes:
+@contextmanager
+def _opened(folder: Path, shared: bool) -> Iterator[people.Beneath]:
+    try:
+        there = people.Beneath(folder, from_top=shared)
+    except OSError as e:
+        raise ChatError(f"cannot read {folder}: {e.strerror}") from None
+    with closing(there):
+        yield there
+
+
+def _content(there: people.Beneath, path: Path, f: _File) -> bytes:
     try:
         if f.mode == "120000":
-            return os.fsencode(os.readlink(path))
-        # not a link that took its place since; and not more than was counted
-        with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as src:
+            return os.fsencode(there.link(f.name))
+        # not a link that took its place since, or that of a folder above it; and not more than was counted
+        with open(there.open(f.name, os.O_NONBLOCK), "rb") as src:
             return src.read(f.size)
     except OSError as e:
         raise ChatError(f"cannot read {path}: {e.strerror}") from None
 
 
-def make_repo(repo: Path, folder: Path | None, room: int | None = None) -> LeftOut:
+def make_repo(repo: Path, folder: Path | None, room: int | None = None, *, shared: bool = False) -> LeftOut:
     """Create the chat's repository; it has commits, and no work tree. It appears complete or not at all."""
     files, left_out = choose_files(folder, room) if folder is not None else ([], LeftOut())
     repo.parent.mkdir(parents=True, exist_ok=True)
@@ -256,7 +268,7 @@ def make_repo(repo: Path, folder: Path | None, room: int | None = None) -> LeftO
     try:
         gate._git(tmp, "init", "-q", "-b", "main")
         if folder is not None:
-            _import(tmp, folder, files, first=True)
+            _import(tmp, folder, files, first=True, shared=shared)
             gate._git(tmp, "update-ref", "refs/heads/main", "refs/heads/folder")
         else:
             gate._git(tmp, "commit", "-q", "--no-verify", "--allow-empty", "-m", "Start", env=IDENTITY)
@@ -351,7 +363,7 @@ class Synced:
         return {k: v for k, v in (("changed", self.changed), ("set_aside", self.set_aside)) if v}
 
 
-def sync(repo: Path, folder: Path, room: int | None) -> Synced:
+def sync(repo: Path, folder: Path, room: int | None, *, shared: bool = False) -> Synced:
     """Take over what changed in the person's folder."""
     files, left_out = choose_files(folder, room)
     main = _rev(repo, "refs/heads/main")
@@ -359,7 +371,7 @@ def sync(repo: Path, folder: Path, room: int | None) -> Synced:
     if before is None:                  # made before there was this branch: the first commit is the folder
         before = gate._git(repo, "rev-list", "--max-parents=0", main).stdout.decode().split()[0]
         gate._git(repo, "update-ref", "refs/heads/folder", before)
-    _import(repo, folder, files, first=False)
+    _import(repo, folder, files, first=False, shared=shared)
     now = _rev(repo, "refs/heads/folder")
 
     def tree(commit: str) -> str:
@@ -618,6 +630,10 @@ class Chats:
                  room: Callable[[], int | None] = lambda: None) -> None:
         self.home, self.objects, self.tenant, self.submit, self.clock, self.room = Path(home).resolve(), objects, tenant, submit, clock, room
 
+    @property
+    def shared(self) -> bool:
+        return self.tenant != people.LOCAL
+
     def _root(self, chat_id: UUID) -> Path:
         return self.home / "chats" / str(chat_id)
 
@@ -681,10 +697,11 @@ class Chats:
                 raise
 
     def _known(self, conn: psycopg.Connection, message_id: UUID, text: str) -> Sent | None:
-        m = conn.execute(f"SELECT m.*, {WAITS} AS waits FROM chat_messages m WHERE m.id = %s", (message_id,)).fetchone()
+        m = conn.execute(f"SELECT m.*, {WAITS} AS waits, (SELECT c.tenant FROM chats c WHERE c.id = m.chat_id) AS tenant "
+                         "FROM chat_messages m WHERE m.id = %s", (message_id,)).fetchone()
         if m is None:
             return None
-        if m["text"] != text:
+        if m["tenant"] != self.tenant or m["text"] != text:
             raise ChatBusy("this id is that of another message already")
         return Sent(m["chat_id"], m["id"], m["job_id"], "started" if m["job_id"] else "waiting" if m["waits"] else "telling")
 
@@ -719,7 +736,7 @@ class Chats:
         root = self._root(chat_id)
         shutil.rmtree(root, ignore_errors=True)    # left by a crash: no chat has it
         try:
-            left_out = make_repo(root / "repo", folder, self.room() if folder else None)
+            left_out = make_repo(root / "repo", folder, self.room() if folder else None, shared=self.shared)
         except BaseException:
             shutil.rmtree(root, ignore_errors=True)
             raise
@@ -757,7 +774,9 @@ class Chats:
             return Synced(main, LeftOut(chat["left_out"], chat["too_large"]))
         if not Path(chat["folder"]).is_dir():
             raise ChatError(f"there is no folder {chat['folder']} any more")
-        found = sync(repo, Path(chat["folder"]), self.room())
+        if self.shared and os.path.realpath(chat["folder"]) != chat["folder"]:      # a link now, maybe to somebody else's
+            raise ChatError(f"{chat['folder']} is not the folder it was")
+        found = sync(repo, Path(chat["folder"]), self.room(), shared=self.shared)
         findings.project_is_now(conn, chat["id"], lambda: contents(repo, found.base))
         conn.execute("UPDATE chats SET left_out = %s, too_large = %s WHERE id = %s", (found.left_out.secrets, found.left_out.large, chat["id"]))
         return found
@@ -802,6 +821,8 @@ class Chats:
         """Take back a message that waits. False if it is too late."""
         with conn.transaction():
             _lock(conn, chat_id)
+            if find(conn, self.tenant, chat_id) is None:
+                return False
             return conn.execute(f"UPDATE chat_messages m SET dropped_at = %s WHERE m.chat_id = %s AND m.id = %s AND {WAITS}",
                                 (self.clock(), chat_id, message_id)).rowcount == 1
 
@@ -845,15 +866,27 @@ class Chats:
 class Driver:
     """Starts the messages that waited, in swarmd."""
 
-    def __init__(self, conn_factory: Callable[[], psycopg.Connection], chats: Chats) -> None:
-        self.conn_factory, self.chats = conn_factory, chats
+    def __init__(self, conn_factory: Callable[[], psycopg.Connection], of: Callable[[str], Chats]) -> None:
+        """`of`: the projects of one person (swarm.people)."""
+        self.conn_factory, self.of = conn_factory, of
+
+    def step(self, conn: psycopg.Connection) -> int:
+        started = 0
+        for r in conn.execute(f"SELECT DISTINCT c.tenant FROM chat_messages m JOIN chats c ON c.id = m.chat_id WHERE {WAITS}").fetchall():
+            try:
+                started += self.of(r["tenant"]).start_waiting(conn)
+            except psycopg.OperationalError:
+                raise
+            except Exception:  # noqa: BLE001 - what one person sent holds up nobody else
+                log.exception("a waiting message could not be started")
+        return started
 
     def run_forever(self, stop: threading.Event) -> None:
         conn = None
         while not stop.is_set():
             try:
                 conn = conn or self.conn_factory()
-                self.chats.start_waiting(conn)
+                self.step(conn)
             except Exception:  # noqa: BLE001 - keep going; the next step retries
                 log.exception("a waiting message could not be started")
                 if conn is not None:

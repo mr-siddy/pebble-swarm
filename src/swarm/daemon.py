@@ -55,10 +55,13 @@ check_gateway_database), SWARM_UPSTREAM_ANTHROPIC / SWARM_UPSTREAM_OPENAI
 (passed through to the gateway), SWARM_SWEEP_LABELS (extra label filter "k=v,k2=v2", added to
 the instance filter), SWARM_AGENT_IMAGE, SWARM_TASK_BASE_IMAGE, SWARM_RATE_FILE, SWARM_RUNNER_POLL_S
 (runner idle poll, default 15 s), SWARM_MAX_PARALLEL_SESSIONS (the most agent sessions at once
-across all jobs; by default the computer's free memory and processors decide, swarm.capacity), SWARM_STALE_AFTER_S (age at which an unsettled gateway
+across all jobs; by default the computer's free memory and processors decide, swarm.capacity), SWARM_AGENTS_SLICE
+(Linux with systemd: a slice, like agents.slice, for the containers of agents and checks. It has to exist before
+swarmd starts. Its MemoryMax then counts instead of the computer's memory), SWARM_STALE_AFTER_S (age at which an unsettled gateway
 reservation is charged at worst case, default 660 s; test-only: lower it only when no live request
 can be that old). API bounds and task roots: SWARM_MAX_CAP_USD, SWARM_MAX_TTL,
-SWARM_MAX_SESSION_TIMEOUT, SWARM_MAX_SESSIONS, SWARM_MAX_TURNS, SWARM_TASK_ROOTS (swarm.api).
+SWARM_MAX_SESSION_TIMEOUT, SWARM_MAX_SESSIONS, SWARM_MAX_TURNS, SWARM_TASK_ROOTS (swarm.api). Several people (swarm.people): SWARM_PEOPLE (the folder with
+one folder for each; without it there is only the one who runs swarmd), SWARM_MAX_PER_PERSON (agents of one person at once).
 
 Exit codes: 0 clean shutdown; 1 error (or the runner crashed); 3 another swarmd holds the lock.
 """
@@ -67,6 +70,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -81,13 +85,13 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from swarm import capacity, db, peek, relay, resources, sources
 from swarm.agents import AGENT_IMAGE
-from swarm.api import (DEFAULT_API_PORT, KEY_ENV, OWNER_TOKEN_ENV, ApiConfig, create_app, limits_from_env,
+from swarm.api import (DEFAULT_API_PORT, KEY_ENV, OWNER_TOKEN_ENV, ApiConfig, create_app, limits_from_env, people_from_env,
                        load_or_create_api_token, task_roots_from_env)
 from swarm.capacity import Capacity
 from swarm.config import Settings, instance_id, load_settings
 from swarm.gateway import DEFAULT_PORT as GATEWAY_PORT
 from swarm.gateway import GATEWAY_IMAGE, build_image
-from swarm.network import INTERNAL_NETWORK, attach, ensure_internal_network
+from swarm.network import INTERNAL_NETWORK, attach, ensure_internal_network, ensure_people_network
 from swarm.rates import RateFile, load_rate_file, seed_if_missing
 
 log = logging.getLogger("swarm.daemon")
@@ -158,6 +162,9 @@ class DaemonOptions:
     runner_poll_s: float | None = None          # None: the RunnerConfig default
     stale_after_s: int | None = None            # None: the RunnerConfig default
     max_parallel_sessions: int | None = None    # None: as many as the computer has room for
+    agents_slice: str | None = None             # None: Docker's own place
+    people: Path | None = None                  # None: nobody but the one who runs swarmd
+    max_per_person: int | None = None
 
 
 def _labels(text: str) -> dict[str, str]:
@@ -166,6 +173,13 @@ def _labels(text: str) -> dict[str, str]:
         k, _, v = item.partition("=")
         out[k] = v
     return out
+
+
+def _slice(name: str) -> str | None:
+    """A slice at the top: with a dash in its name systemd would put it into another one, where we do not look."""
+    if name and not re.fullmatch(r"[a-z0-9_]+\.slice", name):
+        raise ValueError(f"SWARM_AGENTS_SLICE must be a name like agents.slice, without a dash, not {name!r}")
+    return name or None
 
 
 def options_from_env(env=None) -> DaemonOptions:
@@ -186,6 +200,9 @@ def options_from_env(env=None) -> DaemonOptions:
         stale_after_s=int(env["SWARM_STALE_AFTER_S"]) if env.get("SWARM_STALE_AFTER_S") else None,
         max_parallel_sessions=(max(1, int(env["SWARM_MAX_PARALLEL_SESSIONS"]))
                                if env.get("SWARM_MAX_PARALLEL_SESSIONS") else None),
+        agents_slice=_slice(env.get("SWARM_AGENTS_SLICE", "")),
+        people=people_from_env(env),
+        max_per_person=max(1, int(env["SWARM_MAX_PER_PERSON"])) if env.get("SWARM_MAX_PER_PERSON") else None,
     )
 
 
@@ -404,7 +421,8 @@ def reach_check(client, settings: Settings, instance: str, wait_s: float = REACH
 def make_runner(settings: Settings, sandbox, secrets: Secrets, *, network: str = INTERNAL_NETWORK,
                 gateway_url: str = GATEWAY_URL, agent_image: str = AGENT_IMAGE,
                 poll_s: float | None = None, stale_after_s: int | None = None,
-                max_parallel_sessions: int | None = None, room: Capacity | None = None):
+                max_parallel_sessions: int | None = None, room: Capacity | None = None,
+                max_per_person: int | None = None):
     """Construct the job runner. Imported here so the API and CLI
     never import the runner. poll_s / stale_after_s: None keeps the RunnerConfig defaults."""
     from swarm.grader import Grader
@@ -413,12 +431,16 @@ def make_runner(settings: Settings, sandbox, secrets: Secrets, *, network: str =
     from swarm.runner import Runner, RunnerConfig
 
     tuning = {k: v for k, v in (("poll_s", poll_s), ("stale_after_s", stale_after_s),
-                              ("max_parallel_sessions", max_parallel_sessions)) if v is not None}
+                              ("max_parallel_sessions", max_parallel_sessions), ("max_per_person", max_per_person)) if v is not None}
     config = RunnerConfig(database_url=settings.database_url, home=settings.home, gateway_url=gateway_url,
-                          network=network, agent_image=agent_image, owner_tokens=dict(secrets.owner_tokens),
+                          network=network, people_network=people_network(network), agent_image=agent_image, owner_tokens=dict(secrets.owner_tokens),
                           **tuning)
     return Runner(config, sandbox, Grader(sandbox), ObjectStore(settings.objects_dir),
                   load_or_create_key(settings.home), room=room)
+
+
+def people_network(internal: str) -> str:
+    return f"{internal}-people"
 
 
 def project_room(settings: Settings, room: Capacity) -> Callable[[], int]:
@@ -426,7 +448,7 @@ def project_room(settings: Settings, room: Capacity) -> Callable[[], int]:
 
 
 def api_config(settings: Settings, rf: RateFile, secrets: Secrets, agent_image: str = AGENT_IMAGE,
-               port: int = API_PORT, env=None) -> ApiConfig:
+               port: int = API_PORT, env=None, people: Path | None = None) -> ApiConfig:
     """The API's configuration; creates <home>/api-token on first start."""
     return ApiConfig(home=settings.home, rate_version=rf.version, default_models=rf.default_models,
                      subscription_models=rf.subscription_models,
@@ -435,7 +457,7 @@ def api_config(settings: Settings, rf: RateFile, secrets: Secrets, agent_image: 
                      endpoint_key_envs=frozenset(secrets.endpoint_keys),
                      instance=instance_id(settings.home, settings.database_url),
                      api_token=load_or_create_api_token(settings.home), port=port,
-                     limits=limits_from_env(env), task_roots=task_roots_from_env(env))
+                     limits=limits_from_env(env), task_roots=task_roots_from_env(env), people=people)
 
 
 # ---------------------------------------------------------------- serving
@@ -582,20 +604,23 @@ def startup(settings: Settings, options: DaemonOptions, secrets: Secrets, *, san
         conn.close()
     instance = instance_id(settings.home, settings.database_url)
     own = {INSTANCE_LABEL: instance, **options.sweep_labels}     # on every container we start
-    sandbox = sandbox or DockerSandbox(labels=own)
+    sandbox = sandbox or DockerSandbox(labels=own, cgroup_parent=options.agents_slice)
     client = sandbox.client
-    room = Capacity.of_docker(client, options.gateway_container)
+    room = Capacity.of_docker(client, options.gateway_container, options.agents_slice and capacity.CGROUPS / options.agents_slice)
     # The runner first: it takes the swarmd lock, so a second swarmd on this database stops
     # here, before its sweep or gateway could touch the first one's containers.
     runner = (runner_factory or make_runner)(settings, sandbox, secrets, network=options.internal_network,
                                              gateway_url=GATEWAY_URL, agent_image=options.agent_image,
                                              poll_s=options.runner_poll_s, stale_after_s=options.stale_after_s,
-                                             max_parallel_sessions=options.max_parallel_sessions, room=room)
+                                             max_parallel_sessions=options.max_parallel_sessions, room=room,
+                                             **({"max_per_person": options.max_per_person} if options.max_per_person else {}))
     gateway_started = False
     try:
         runner.recover()
         sweep(sandbox, own)
         ensure_internal_network(client, options.internal_network)
+        if options.people:
+            ensure_people_network(client, people_network(options.internal_network))
         ensure_agent_image(client, options.agent_image, options.task_base_image)
         gateway_started = True
         gateway = start_gateway(
@@ -603,7 +628,7 @@ def startup(settings: Settings, options: DaemonOptions, secrets: Secrets, *, san
             secrets=secrets, name=options.gateway_container, image=options.gateway_image,
             network=options.internal_network, extra_networks=options.gateway_networks,
             upstreams=options.upstreams, labels={**own, **options.extra_gateway_labels})
-        app = create_app(settings, config=api_config(settings, rf, secrets, options.agent_image, options.api_port),
+        app = create_app(settings, config=api_config(settings, rf, secrets, options.agent_image, options.api_port, people=options.people),
                          unreached=reach_check(client, settings, instance), project_room=project_room(settings, room),
                          look=peek.looker(client, container_of))
     except BaseException:

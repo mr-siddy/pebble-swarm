@@ -238,7 +238,7 @@ def test_schema_update_from_one_login_per_cli(db):
 
 def make_job(db, task, now, srcs, strategy="independent_branches", **settings):  # noqa: F811
     chosen = select(srcs, None, strategy)
-    spec = JobSpec(tenant="t1", task_digest=task.digest, agent=sources.common(s.agent for s in chosen),
+    spec = JobSpec(tenant="local", task_digest=task.digest, agent=sources.common(s.agent for s in chosen),
                    auth_mode=sources.common(s.auth_mode for s in chosen), rate_card_version="v1",
                    cap_micros=5_000_000, grading_reserve_micros=1_000_000, deadline=now + timedelta(hours=4),
                    idempotency_key=uuid4().hex, strategy=strategy, task_path=str(task.root),

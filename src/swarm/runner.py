@@ -113,7 +113,9 @@ from swarm.agents import AGENT_IMAGE
 from swarm.config import instance_id
 from swarm.db import connect
 from swarm.grader import Baseline, GradeResult, Stage
+from swarm.network import PEOPLE_NETWORK
 from swarm.objects import ObjectStore
+from swarm.people import LOCAL
 from swarm.session import SessionResult, SessionSpec
 from swarm.tasks import Task, load_task
 from swarm.views import BaselineRecord, Freeze, JobView, Merge, Stop, Wait, WorkOrder
@@ -173,6 +175,8 @@ class RunnerConfig:
     # Keep it above the gateway's request timeout; tests (the crash matrix) shorten it so a
     # reservation orphaned by a killed swarmd/gateway does not hold settlement for 11 minutes.
     stale_after_s: int = settlement.STALE_AFTER_S
+    max_per_person: int | None = None   # agents of one person at once; not for those of LOCAL. None: only the limits above
+    people_network: str = PEOPLE_NETWORK
     check_workers: int | None = None    # background baseline/screen/final-grade threads; None: by the computer
 
 
@@ -187,6 +191,7 @@ class _Running:
     supplier: str                 # the provider whose prices shadow usage is shown at
     role: str = "work"
     source: str = ""
+    tenant: str = LOCAL           # whose work it is (swarm.people)
     throttle: str = ""            # connected subscription: the supplier key to block when it gives up
     handoff: str = ""             # the notes it was given
     usage: capacity.Usage = field(default_factory=capacity.Usage)
@@ -358,8 +363,9 @@ class Runner:
         active = store.active_jobs(self.conn)
         self._active = set(active)
         self._drop_checks_of_inactive_jobs()
-        # fewest running sessions first: a job with parallel sessions never starves the others
-        for job_id in sorted(active, key=self._sessions_of):
+        # fewest running sessions first: a person with many jobs, or a job with parallel sessions, never starves the others
+        whose = self._people(active)
+        for job_id in sorted(active, key=lambda j: (self._sessions_of_person(whose[j]), self._sessions_of(j))):
             try:
                 changed |= self._step_job(job_id)
             except faults.FaultInjected:
@@ -558,7 +564,7 @@ class Runner:
             member = team.get(self.conn, decision.agent) if decision.agent else None
             busy = member is not None and any(r.member and r.member.id == member.id and not r.future.done() for r in self._sessions.values())
             source = None if busy else self._source_for(job, view, decision, member if decision.nth is None else None, now)      # busy: its last turn is still being put away
-            if source is not None and decision.role == "check" and self._why_not(self._need(job_id, task, source)):
+            if source is not None and decision.role == "check" and self._why_not(self._need(job_id, task, source), job["tenant"]):
                 source = None
             if source is not None:
                 break
@@ -587,7 +593,7 @@ class Runner:
             return self._start_merge(job_id, task, decision, now)
         assert isinstance(decision, WorkOrder)
         project, need = self._project(job_id, task), self._need(job_id, task, source)
-        why = self._why_not(need)
+        why = self._why_not(need, job["tenant"])
         if why != self._waiting:
             self._waiting = why
             if why:
@@ -599,7 +605,7 @@ class Runner:
 
     def _source_for(self, job: dict, view, order: WorkOrder, member: team.Member | None, now: datetime) -> sources.JobSource | None:
         available = sources.job_sources(job)
-        blocked, running = sources.blocked_names(self.conn, available, now), self._sessions_by_source()
+        blocked, running = sources.blocked_names(self.conn, available, now), self._sessions_by_source(job["tenant"])
         if order.role == "reply":       # only with the login its conversation is with: with another one it would remember nothing
             return next((s for s in available if s.name == member.source and s.name not in blocked and not sources.busy(s, running)), None)
         if order.role == "proof" and not order.want.on:
@@ -624,7 +630,7 @@ class Runner:
         order = orchestrator.writer(view, strategy.GRADE_MARGIN_S, strategy.MIN_HOLD_MICROS)
         source = order and self._source_for(job, view, order, None, now)
         finished = [s for s in view.sessions if orchestrator.whole(view, s) and s.screen_verdict in proof.PROVABLE and "proof" not in s.screen_metrics]
-        if order is None or source is not None and not (finished and self._why_not(self._need(job["id"], task, source))):
+        if order is None or source is not None and not (finished and self._why_not(self._need(job["id"], task, source), job["tenant"])):
             return view
         available = sources.job_sources(job)
         blocked = sources.blocked_names(self.conn, available, now)
@@ -663,23 +669,26 @@ class Runner:
             self._project_bytes[job_id] = gate.tree_bytes(grader_mod.repo_path(task), task.base_commit)
         return self._project_bytes[job_id]
 
-    def _why_not(self, need: int) -> str | None:
+    def _why_not(self, need: int, tenant: str = LOCAL) -> str | None:
         """Why no further session may start now; None if one may."""
         limit = self.config.max_parallel_sessions
         if limit is None and self.room is None:
             limit = 2
         if limit is not None and self._busy_sessions() >= limit:
             return f"{limit} agents are working, the most allowed at once"
+        most = self.config.max_per_person if tenant != LOCAL else None
+        if most is not None and self._sessions_of_person(tenant) >= most:
+            return f"{most} agents of this person are working, the most allowed at once"
         if self.room is None:
             return None
         running = [r for r in self._sessions.values() if not r.future.done()]
         new = sum(time.monotonic() - r.started < capacity.SETTLING_S for r in running)
         return self.room.why_not(need, [r.usage for r in running], new)
 
-    def _sessions_by_source(self) -> dict[str, int]:
+    def _sessions_by_source(self, tenant: str) -> dict[str, int]:
         out: dict[str, int] = {}
         for r in self._sessions.values():
-            if not r.future.done():
+            if not r.future.done() and r.tenant == tenant:
                 out[r.source] = out.get(r.source, 0) + 1
         return out
 
@@ -687,6 +696,12 @@ class Runner:
         """Session threads still running for jobs that are not closed (a stray thread of a
         closed job, fenced at settlement, does not hold a slot)."""
         return sum(1 for r in self._sessions.values() if not r.future.done() and r.job_id in self._active)
+
+    def _people(self, job_ids: list[UUID]) -> dict[UUID, str]:
+        return {r["id"]: r["tenant"] for r in self.conn.execute("SELECT id, tenant FROM jobs WHERE id = ANY(%s)", (list(job_ids),)).fetchall()}
+
+    def _sessions_of_person(self, tenant: str) -> int:
+        return sum(1 for r in self._sessions.values() if r.tenant == tenant and not r.future.done() and r.job_id in self._active)
 
     def _sessions_of(self, job_id: UUID) -> int:
         return sum(1 for r in self._sessions.values() if r.job_id == job_id and not r.future.done())
@@ -1215,6 +1230,8 @@ class Runner:
         written = self._tests_so_far(view, order) if order.role == "proof" else {}
         asked = order.requirements if order.role == "proof" else tuple(r.id for r in proof.asked(self.conn, job_id)) if order.role == "check" else ()
         try:
+            if not sources.belongs_to(source, job["tenant"]):       # the API asked already; a login is worth asking twice
+                raise PermissionError(f"source {source.name} is not one of the person whose job this is")
             model = use.model
             if not model:
                 raise ValueError("job has no model")
@@ -1232,7 +1249,7 @@ class Runner:
                 task=task,
                 parent_patch=self.objects.get(order.parent_digest) if order.parent_digest else b"",
                 handoff=order.handoff, run=run, attempt_id=d.attempt_id,
-                network=OWNER_NETWORK if owner else self.config.network,
+                network=(OWNER_NETWORK if job["tenant"] == LOCAL else self.config.people_network) if owner else self.config.network,
                 session_timeout_s=timeout_s,
                 idle_timeout_s=int(settings.get("idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)),
                 login_volume=sources.login_volume(self.instance, source.supplier) if login else None,
@@ -1245,7 +1262,7 @@ class Runner:
             self._fail_attempt(self.conn, d.attempt_id, "session_error", e)
             return True
         r = _Running(Future(), job_id, d.attempt_id, d.epoch, order.parent_digest, owner,
-                     sources.PROVIDERS[source.agent], order.role, source.name, source.supplier if login else "", order.handoff, usage,
+                     sources.PROVIDERS[source.agent], order.role, source.name, job["tenant"], source.supplier if login else "", order.handoff, usage,
                      member=member, resumed=resumed, stop=stop, use=use, proofs=order.proofs, asked=asked,
                      tests={f: t for f, (t, ready) in written.items() if ready}, web=view.swarm is not None and self._served(job_id, task) is not None,
                      prompt="" if order.role in WRITES_TESTS else hashlib.sha256(text.encode()).hexdigest(), findings=given)
@@ -1359,7 +1376,7 @@ class Runner:
         if made is None and sources.refused_model(res.cli, res.ended_by, res.exit_code):
             why = sources.MODEL_UNAVAILABLE if r.use.by == "orchestrator" else sources.MODEL_REFUSED     # that one tries another
             log.warning("source %s may not use the model %s", r.source, r.use.model)
-            sources.refuse_model(conn, r.source, r.use.model)
+            sources.refuse_model(conn, r.source, r.use.model, r.tenant)
             if r.member is not None and why == sources.MODEL_UNAVAILABLE:
                 team.give(conn, r.member.id, crew.Want())
             with conn.transaction():
@@ -1389,7 +1406,7 @@ class Runner:
             self._release_if_settled(conn, r.job_id, r.attempt_id, now)
             return False
         if res.cli.ok:
-            sources.allow_model(conn, r.source, r.use.model)
+            sources.allow_model(conn, r.source, r.use.model, r.tenant)
         with conn.transaction():
             accepted = store.finish_session(conn, r.attempt_id, r.epoch, r.parent_digest, patch_digest,
                                             handoff_digest, result, now)

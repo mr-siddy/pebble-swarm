@@ -198,7 +198,7 @@ def states(client, cid):  # noqa: F811
 
 
 def swarm_of(client):  # noqa: F811
-    return client.app.state.chat_driver.chats
+    return client.app.state.chat_driver.of("local")
 
 
 def test_a_folder_has_one_swarm_however_often_the_app_is_opened(client, db, home, now, src, project):  # noqa: F811

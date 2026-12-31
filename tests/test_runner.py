@@ -185,7 +185,7 @@ def make(db, home, clock, bugfix):
     def _make(grader=None, sessions=None, task=None, cap=5_000_000, reserve=1_000_000, minutes=120,
               auth_mode="api", settings=None, owner_tokens=None, max_parallel=2):
         task = task or bugfix
-        spec = JobSpec(tenant="t1", task_digest=task.digest, agent="claude", auth_mode=auth_mode,
+        spec = JobSpec(tenant="local", task_digest=task.digest, agent="claude", auth_mode=auth_mode,
                        rate_card_version="v1", cap_micros=cap, grading_reserve_micros=reserve,
                        deadline=clock() + timedelta(minutes=minutes), idempotency_key=uuid4().hex,
                        task_path=str(task.root), model="m1",

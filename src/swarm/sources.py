@@ -9,6 +9,9 @@
 A row never holds a secret: `key_env` is only the NAME of an environment variable of swarmd. A job
 stores a snapshot of its sources in jobs.settings["sources"]; `job_sources` reads it (and describes
 a job submitted with --agent as its one source). `choose` is pure.
+
+A source belongs to one person, its `tenant` (swarm.people). Names are theirs too: two people can both have a `claude`, each with
+a volume and limits of its own, because the person is a part of the supplier.
 """
 from __future__ import annotations
 
@@ -25,6 +28,7 @@ import psycopg
 from swarm import crew, logins, metering
 from swarm.agents import AGENTS, CliResult
 from swarm.money import Rate
+from swarm.people import LOCAL
 
 KINDS = ("subscription", "api", "endpoint")
 ROLES = ("plan", "work")
@@ -74,6 +78,7 @@ class Source:
     context_window: int | None = None
     input_per_mtok: int = 0          # endpoint prices, micro-dollars per million tokens
     output_per_mtok: int = 0
+    tenant: str = LOCAL
 
     @property
     def rate(self) -> Rate:
@@ -144,10 +149,12 @@ def container_url(url: str) -> str:
 
 def build(*, kind: str, agent: str, model: str | None, name: str | None = None, base_url: str | None = None,
           key_env: str | None = None, context_window: int | None = None, max_parallel: int | None = None,
-          input_per_mtok: int | None = None, output_per_mtok: int | None = None) -> Source:
+          input_per_mtok: int | None = None, output_per_mtok: int | None = None, tenant: str = LOCAL) -> Source:
     """A validated Source, or SourceError."""
     if kind not in KINDS:
         raise SourceError(f"kind must be one of {KINDS}")
+    if tenant != LOCAL and kind != "subscription":     # keys and local models are those of the one who runs swarmd
+        raise SourceError("only a login of your own can be connected here")
     if agent not in AGENTS:
         raise SourceError(f"agent must be one of {AGENTS}")
     if not model or len(model) > 200 or not model.isprintable():
@@ -178,7 +185,7 @@ def build(*, kind: str, agent: str, model: str | None, name: str | None = None, 
             raise SourceError("base URL, key variable, context window and prices apply only to endpoints")
         prices = (0, 0)
         name = name or (agent if kind == "subscription" else f"{agent}-api")
-        supplier = _login_supplier(agent, name) if kind == "subscription" else PROVIDERS[agent]
+        supplier = _login_supplier(agent, name, tenant) if kind == "subscription" else PROVIDERS[agent]
     if not _NAME.fullmatch(name):
         raise SourceError(f"source name {name!r} must be lower-case letters, digits and dashes (at most 32)")
     single = kind == "subscription" and agent in ONE_AT_A_TIME
@@ -187,18 +194,30 @@ def build(*, kind: str, agent: str, model: str | None, name: str | None = None, 
         raise SourceError(f"one {agent} login runs one session at a time; connect another login with --name")
     if parallel is not None and parallel < 1:
         raise SourceError("parallel must be at least 1")
-    return Source(name, kind, agent, supplier, model, parallel, base_url, key_env, context_window, *prices)
+    return Source(name, kind, agent, supplier, model, parallel, base_url, key_env, context_window, *prices, tenant)
 
 
-def _login_supplier(agent: str, name: str) -> str:
-    return f"{SUBSCRIPTION_PREFIX}{agent}" + (f":{name}" if name != agent else "")
+def _login_supplier(agent: str, name: str, tenant: str) -> str:
+    return f"{SUBSCRIPTION_PREFIX}{agent}" + (f"@{tenant}" if tenant != LOCAL else "") + (f":{name}" if name != agent else "")
+
+
+def _login(supplier: str) -> tuple[str, str, str]:
+    """(agent, tenant, session)"""
+    who, _, session = supplier.removeprefix(SUBSCRIPTION_PREFIX).partition(":")
+    agent, _, tenant = who.partition("@")
+    return agent, tenant or LOCAL, session
+
+
+def belongs_to(source: JobSource, tenant: str) -> bool:
+    """Whether work of this person may use the source."""
+    return _login(source.supplier)[1] == tenant if uses_login_volume(source) else tenant == LOCAL
 
 
 def login_volume(instance: str, supplier: str) -> str:
     """The Docker volume of a subscription. It follows the supplier, not the name: a login made when there was
     one for each CLI has the CLI's volume, whatever the user called it."""
-    agent, _, session = supplier.removeprefix(SUBSCRIPTION_PREFIX).partition(":")
-    return logins.volume_name(instance, agent, session)
+    agent, tenant, session = _login(supplier)
+    return logins.volume_name(instance, agent, session, tenant)
 
 
 _FIELDS = tuple(Source.__dataclass_fields__)
@@ -209,12 +228,12 @@ def _row(row: Mapping[str, Any] | None) -> Source | None:
     return Source(**{f: row[f] for f in _FIELDS}) if row else None
 
 
-def list_all(conn: psycopg.Connection) -> list[Source]:
-    return [_row(r) for r in conn.execute(f"SELECT {_COLUMNS} FROM sources ORDER BY created_at, name").fetchall()]
+def list_all(conn: psycopg.Connection, tenant: str = LOCAL) -> list[Source]:
+    return [_row(r) for r in conn.execute(f"SELECT {_COLUMNS} FROM sources WHERE tenant = %s ORDER BY created_at, name", (tenant,)).fetchall()]
 
 
-def get(conn: psycopg.Connection, name: str) -> Source | None:
-    return _row(conn.execute(f"SELECT {_COLUMNS} FROM sources WHERE name = %s", (name,)).fetchone())
+def get(conn: psycopg.Connection, name: str, tenant: str = LOCAL) -> Source | None:
+    return _row(conn.execute(f"SELECT {_COLUMNS} FROM sources WHERE tenant = %s AND name = %s", (tenant, name)).fetchone())
 
 
 def by_supplier(conn: psycopg.Connection, supplier: str) -> Source | None:
@@ -228,7 +247,7 @@ def _lock(conn: psycopg.Connection) -> None:
 def resolve(conn: psycopg.Connection, source: Source) -> Source:
     """`source` as it can be saved: a subscription connected before keeps its login. SourceConflict if the
     name or the login belongs to another source."""
-    old = get(conn, source.name)
+    old = get(conn, source.name, source.tenant)
     if old is not None and (old.kind, old.agent) != (source.kind, source.agent):
         raise SourceConflict(f"a source named {source.name!r} already exists; disconnect it or choose another name")
     if source.kind != "subscription":
@@ -246,32 +265,32 @@ def save(conn: psycopg.Connection, source: Source) -> None:
     block (the user has just logged in again)."""
     with conn.transaction():
         _lock(conn)
-        source, old = resolve(conn, source), get(conn, source.name)
+        source, old = resolve(conn, source), get(conn, source.name, source.tenant)
         if old is not None and is_endpoint(old.supplier) and old.supplier != source.supplier:
             refuse_in_use(conn, source.name)
         values = asdict(source)
         conn.execute(
             f"INSERT INTO sources ({_COLUMNS}) VALUES ({', '.join(f'%({f})s' for f in _FIELDS)}) "
-            f"ON CONFLICT (name) DO UPDATE SET {', '.join(f'{f} = EXCLUDED.{f}' for f in _FIELDS)}", values)
+            f"ON CONFLICT (tenant, name) DO UPDATE SET {', '.join(f'{f} = EXCLUDED.{f}' for f in _FIELDS)}", values)
         if source.kind == "subscription":
             conn.execute("DELETE FROM supplier_throttles WHERE supplier = %s", (source.supplier,))
-        conn.execute("UPDATE sources SET refused = '[]' WHERE name = %s", (source.name,))      # it may be another plan now
+        conn.execute("UPDATE sources SET refused = '[]' WHERE tenant = %s AND name = %s", (source.tenant, source.name))      # it may be another plan now
 
 
-def remove(conn: psycopg.Connection, name: str) -> Source | None:
+def remove(conn: psycopg.Connection, name: str, tenant: str = LOCAL) -> Source | None:
     with conn.transaction():
         _lock(conn)
-        source = get(conn, name)
+        source = get(conn, name, tenant)
         if source is not None:
-            refuse_in_use(conn, name)
-            conn.execute("DELETE FROM sources WHERE name = %s", (name,))
+            refuse_in_use(conn, name, tenant)
+            conn.execute("DELETE FROM sources WHERE tenant = %s AND name = %s", (tenant, name))
         return source
 
 
-def refuse_in_use(conn: psycopg.Connection, name: str) -> None:
+def refuse_in_use(conn: psycopg.Connection, name: str, tenant: str = LOCAL) -> None:
     row = conn.execute(
-        "SELECT id FROM jobs WHERE state <> 'closed' AND settings->'sources' @> "
-        "jsonb_build_array(jsonb_build_object('name', %s::text)) LIMIT 1", (name,)).fetchone()
+        "SELECT id FROM jobs WHERE tenant = %s AND state <> 'closed' AND settings->'sources' @> "
+        "jsonb_build_array(jsonb_build_object('name', %s::text)) LIMIT 1", (tenant, name)).fetchone()
     if row:
         raise SourceConflict(f"source {name!r} is used by job {row['id']}, which has not finished")
 
@@ -425,24 +444,24 @@ def refused_model(cli: CliResult, ended_by: str, exit_code: int) -> bool:
     return not cli.ok and ended_by == "completed" and exit_code != 0 and bool(_NO_MODEL.search(cli.summary[:600]))
 
 
-def refuse_model(conn: psycopg.Connection, name: str, model: str) -> None:
+def refuse_model(conn: psycopg.Connection, name: str, model: str, tenant: str = LOCAL) -> None:
     """Remember it, so that the orchestrator does not ask for it again."""
-    conn.execute("UPDATE sources SET refused = refused || to_jsonb(%(m)s::text) WHERE name = %(n)s AND NOT refused ? %(m)s", {"m": model, "n": name})
+    conn.execute("UPDATE sources SET refused = refused || to_jsonb(%(m)s::text) WHERE tenant = %(t)s AND name = %(n)s AND NOT refused ? %(m)s", {"t": tenant, "m": model, "n": name})
 
 
-def allow_model(conn: psycopg.Connection, name: str, model: str) -> None:
+def allow_model(conn: psycopg.Connection, name: str, model: str, tenant: str = LOCAL) -> None:
     """It worked: the plan may have changed since."""
-    conn.execute("UPDATE sources SET refused = refused - %(m)s WHERE name = %(n)s AND refused ? %(m)s", {"m": model, "n": name})
+    conn.execute("UPDATE sources SET refused = refused - %(m)s WHERE tenant = %(t)s AND name = %(n)s AND refused ? %(m)s", {"t": tenant, "m": model, "n": name})
 
 
-def refused(conn: psycopg.Connection) -> dict[str, list[str]]:
-    return {r["name"]: r["refused"] for r in conn.execute("SELECT name, refused FROM sources").fetchall()}
+def refused(conn: psycopg.Connection, tenant: str = LOCAL) -> dict[str, list[str]]:
+    return {r["name"]: r["refused"] for r in conn.execute("SELECT name, refused FROM sources WHERE tenant = %s", (tenant,)).fetchall()}
 
 
-def kinds(conn: psycopg.Connection, sources: list[Any], rate_version: str, now) -> tuple[crew.Kind, ...]:
+def kinds(conn: psycopg.Connection, sources: list[Any], rate_version: str, now, tenant: str = LOCAL) -> tuple[crew.Kind, ...]:
     """What agents can be with these sources."""
     priced = {(r["supplier"], r["model"]) for r in conn.execute("SELECT supplier, model FROM rate_cards WHERE version = %s", (rate_version,)).fetchall()}
-    return crew.kinds(sources, refused=refused(conn), blocked=blocked_names(conn, sources, now), priced=priced)
+    return crew.kinds(sources, refused=refused(conn, tenant), blocked=blocked_names(conn, sources, now), priced=priced)
 
 
 def block_reason(cli: CliResult, ended_by: str, exit_code: int) -> str | None:

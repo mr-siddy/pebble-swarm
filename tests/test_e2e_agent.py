@@ -149,7 +149,7 @@ def rates(db):
 def lease_now(db, supplier: str, hold: int, agent: str = "claude"):
     """A job and a leased baseline attempt at wall-clock time (the gateway uses the real clock)."""
     now = utcnow()
-    spec = JobSpec(tenant="t1", task_digest="e" * 64, agent=agent, auth_mode="api",
+    spec = JobSpec(tenant="local", task_digest="e" * 64, agent=agent, auth_mode="api",
                    rate_card_version=RATE_VERSION, cap_micros=5_000_000, grading_reserve_micros=1_000_000,
                    deadline=now + timedelta(minutes=30), idempotency_key=uuid4().hex)
     job_id = create_job(db, spec, now)[0]
