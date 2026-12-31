@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 from dataclasses import replace
 from datetime import timedelta
 from inspect import signature
@@ -23,6 +24,15 @@ from tests.test_runner import Clock, FakeGrader, new_runner
 from tests.test_sources import LIMITED, OK, Sessions
 
 ANN, BOB = "ann-1", "bob-2"
+
+
+@pytest.fixture(autouse=True)
+def nothing_goes_on():
+    """Threads of a runner that was closed may still use the database, which the next test empties."""
+    yield
+    for t in threading.enumerate():
+        if t.name.startswith("swarm-"):
+            t.join(10)
 
 
 @pytest.fixture
@@ -327,7 +337,6 @@ def test_a_limit_of_one_person_stops_nobody_else(server, db, home, now, root):  
 # ---- turns ----
 
 def test_one_person_cannot_take_every_place(server, db, home, now, root):  # noqa: F811
-    import threading
     gate, ann, bob = threading.Event(), server(ANN), server(BOB)
     login(ann)
     login(bob)
@@ -354,7 +363,6 @@ def test_one_person_cannot_take_every_place(server, db, home, now, root):  # noq
 
 def test_the_one_with_least_at_work_is_asked_first(server, db, home, now, root):  # noqa: F811
     """Without any limit for a person: Ann's four projects came first, and there are two places."""
-    import threading
     gate, ann, bob = threading.Event(), server(ANN), server(BOB)
     login(ann)
     login(bob)
