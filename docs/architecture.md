@@ -56,6 +56,8 @@ Agents last longer than their containers. The conversation that Claude Code or C
 
 A client can name the agents itself, with `crew` in `POST /chats` or a later message: one to eight, each with a name, what it is good at, how it is to work, a kind and a model. From the next round on the swarm has these and no others. The orchestrator gives them parts by name, several to one if that fits, which are then done one after the other; a plan that names somebody else goes back. What the person wrote about how an agent works is quoted at the end of its prompt, below its task and the rules. If one of them has `tests`, the turns that write hidden tests and check results have its name, kind, model and instructions; each is still a new conversation, and nobody can write to it. An agent that keeps its name keeps its memory, and one that is no longer named is retired.
 
+A person can also say how the orchestrator is to work, always ([`preferences.py`](../src/swarm/preferences.py)): one text for a project, and one for all of theirs. A round keeps the two it began with. They are quoted below the orchestrator's rules and go to nobody else. If its plan cannot be used, so that one agent gets the message as it is, they are not passed on.
+
 Agents of a round can write to each other ([`talk.py`](../src/swarm/talk.py)). An agent runs `swarm-say NAME "text"` in its container, which leaves a file in an outbox. `swarmd` reads it, believes nothing in it and stores the message. `GET /jobs/{id}/detail` lists them all as `talk`, also those that have not arrived.
 
 - An agent that works is told the same way as by you, but when no command of it runs, or after a minute.
@@ -100,6 +102,7 @@ All in [`src/swarm`](../src/swarm).
 | `orchestrator.py`, `team.py` | who does what, and when; the agents of a project |
 | `plans.py`, `prompts.py`, `areas.py`, `requirements.py` | what a plan can say and what is wrong with it; what agents are told; whose files a pattern means; what was asked for in a round |
 | `crew.py` | what agents can be with the connected logins: kinds, models, effort; whose choice counts; and the agents that a person named |
+| `preferences.py` | how a person wants the orchestrator to work: for one project, and for all of theirs |
 | `people.py` | several people on one `swarmd`, kept apart: whose logins, projects and results a request may see; off unless `SWARM_PEOPLE` is set |
 | `terminal.py` | how a terminal for one of several people, or a CLI's sign-in, has to be run |
 | `capacity.py` | measures the computer: how many agents fit, and how large a container and a project may be |

@@ -179,6 +179,7 @@ Type `/` in the chat to see them all; tab completes a name.
 | - | - |
 | **Agents and models** | |
 | `/model` | choose the model and effort of the orchestrator, of all Claude or Codex agents, or of one agent. In one line: `/model orchestrator opus high`, `/model Flint sonnet`, `/model codex auto` |
+| `/preferences` | say how the orchestrator is to work, always: `/preferences Ask me before adding a package` for this project, `/preferences all Use at most three agents` for all your projects. Without words it shows them; `/preferences clear` and `/preferences all clear` take them away |
 | `/mode` | choose how the agents work together; the orchestrator decides unless you change it |
 | `/agents`, `/graph` | open these views |
 | **Your files** | |
@@ -417,6 +418,19 @@ curl http://127.0.0.1:8700/chats \
 - Send `crew` again with a later message to change it. Who keeps the name keeps their memory.
 
 The terminal app shows these names, and you can write to those that build, but it cannot set up a crew.
+
+### Preferences for the orchestrator
+
+What `/preferences` sets in the terminal app, your program can set too. A text has at most 12,000 characters, and `""` clears it.
+
+| Call | What it does |
+| --- | --- |
+| `GET /chats/{id}/preferences` | `{"text": "...", "all": "..."}`: for this project, and for all projects |
+| `POST /chats/{id}/preferences` with `{"text": "..."}` | sets those for this project |
+| `GET /preferences`, `POST /preferences` with `{"text": "..."}` | the same for all projects |
+| `"preferences": "..."` in `POST /chats` or `POST /chats/{id}/messages` | sets those for this project together with a message |
+
+They count from the next round on; one that already runs keeps what it began with. Only the orchestrator reads them, and they never count as part of a request. It is told to put them before its own rules on how many agents to start and when to ask or to check, but no code enforces them. They do not change spending limits, tests or how results are checked. A message sent directly to an agent does not go through the orchestrator, so they do not count there. Tested with scripted answers, not with real models.
 
 ### Several people on one server
 

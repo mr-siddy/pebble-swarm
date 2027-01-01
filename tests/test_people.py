@@ -125,11 +125,12 @@ def test_every_route_is_a_persons_or_refuses_them(server):
 
 
 LISTS = {("GET", "/jobs"), ("GET", "/world"), ("GET", "/chats"), ("POST", "/chats"), ("GET", "/models"), ("POST", "/models"),
-         ("GET", "/sources"), ("POST", "/sources"), ("GET", "/logins/{agent}"), ("POST", "/terminal")}
+         ("GET", "/sources"), ("POST", "/sources"), ("GET", "/logins/{agent}"), ("POST", "/terminal"), ("GET", "/preferences"), ("POST", "/preferences")}
 SOURCES = {("DELETE", "/sources/{name}"), ("POST", "/sources/{name}/check")}
 THINGS = [
     (("GET", "/chats/{chat_id}"), None), (("POST", "/chats/{chat_id}/messages"), {"text": "hello"}),
-    (("POST", "/chats/{chat_id}/model"), {"who": "orchestrator", "model": None}), (("DELETE", "/chats/{chat_id}/messages/{message_id}"), None),
+    (("POST", "/chats/{chat_id}/model"), {"who": "orchestrator", "model": None}),
+    (("GET", "/chats/{chat_id}/preferences"), None), (("POST", "/chats/{chat_id}/preferences"), {"text": "x"}), (("DELETE", "/chats/{chat_id}/messages/{message_id}"), None),
     (("POST", "/chats/{chat_id}/folder"), {}), (("POST", "/chats/{chat_id}/fresh"), None),
     (("GET", "/agents/{agent_id}"), None), (("GET", "/agents/{agent_id}/files"), None),
     (("GET", "/jobs/{job_id}"), None), (("GET", "/jobs/{job_id}/detail"), None), (("POST", "/jobs/{job_id}/cancel"), None), (("GET", "/jobs/{job_id}/result"), None),

@@ -198,6 +198,7 @@ class Swarmd:
         self.chats: dict[str, dict] = {}
         self.people: dict[str, dict] = {}       # answers of GET /agents/{id}; else they are made from the newest job
         self.next, self.down, self.world, self.ahead = DONE, False, world(), False
+        self.wishes: dict[str, str] = {}        # by chat, and "all"
 
     @staticmethod
     def source(name: str) -> dict:
@@ -261,6 +262,14 @@ class Swarmd:
             return httpx.Response(200, json=self.world)
         if path == "/models":
             return httpx.Response(200, json={"kinds": self.kinds} if r.method == "GET" else {"pick": self.picked(body)})
+        if path.endswith("/preferences"):
+            of = path.split("/")[2] if path.startswith("/chats/") else "all"
+            if r.method == "POST":
+                if len(body["text"]) > 12_000:
+                    return httpx.Response(400, json={"detail": "preferences can have at most 12,000 characters, not 12,001"})
+                self.wishes[of] = body["text"]
+                return httpx.Response(200, json=body)
+            return httpx.Response(200, json={"text": self.wishes.get(of, "")} | ({} if of == "all" else {"all": self.wishes.get("all", "")}))
         if path.endswith("/model"):
             c = self.chats[path.split("/")[2]]
             if body["model"] == "nope":
@@ -2160,6 +2169,43 @@ def test_the_graph_shows_a_finished_swarm_once_more(swarmd, tmp_path, monkeypatc
         assert "Replay" not in screen(app) and "Swarm → you" in screen(app)      # it ends by itself
         assert app.details["old"] == d
     drive(swarmd, tmp_path, script, size=(150, 50))
+
+
+# ---- /preferences ----
+
+def test_preferences_are_shown_set_and_cleared(swarmd, tmp_path):
+    with_team(swarmd, working=False)
+    chat = next(iter(swarmd.chats))
+
+    async def script(app, pilot, type_):
+        await type_("/preferences")
+        assert "There are no preferences yet" in screen(app)
+        await type_("/preferences Ask me before adding a package")
+        assert swarmd.wishes == {chat: "Ask me before adding a package"} and "For this project, from your next message on" in screen(app)
+        await type_("/preferences all Use at most three agents")
+        assert swarmd.wishes["all"] == "Use at most three agents" and "For all your projects, from your next message on" in screen(app)
+        await type_("/preferences All tests in English")                # only the small word alone means all projects
+        assert swarmd.wishes == {chat: "All tests in English", "all": "Use at most three agents"}
+        await type_("/preferences")
+        assert "This project:" in screen(app) and "All your projects:" in screen(app)
+        await type_("/preferences clear")
+        await type_("/preferences all clear")
+        assert swarmd.wishes == {chat: "", "all": ""} and "Cleared for all your projects" in screen(app)
+        await type_("/preferences " + "x" * 12_001)
+        assert "at most 12,000 characters" in screen(app)
+    drive(swarmd, tmp_path, script)
+
+
+def test_preferences_set_before_the_first_message_go_with_it(swarmd, tmp_path):
+    async def script(app, pilot, type_):
+        await type_("/preferences Ask me first")
+        await type_("/preferences")
+        assert swarmd.wishes == {} and screen(app).count("Ask me first") >= 3
+        await type_("Make a shop")
+        await type_("And a door")
+        first, *more = [b for method, path, b in swarmd.asked if method == "POST" and (path == "/chats" or path.endswith("/messages"))]
+        assert first["preferences"] == "Ask me first" and more and all("preferences" not in b for b in more)
+    drive(swarmd, tmp_path, script)
 
 
 # ---- /model ----

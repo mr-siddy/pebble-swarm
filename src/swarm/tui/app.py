@@ -25,7 +25,7 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.css.query import NoMatches
 from textual.widgets import OptionList, Static, TextArea
 
-from swarm import cli, service
+from swarm import cli, preferences, service
 from swarm.install import InstallError
 from swarm.names import ORCHESTRATOR
 from swarm.tui import attach, choose, feed, logo, patches, running
@@ -61,6 +61,7 @@ COMMANDS = {"login": "sign in with another Claude or Codex account",
             "apply": "put results in your folder; /apply ask waits for this each time, /apply auto does not",
             "undo": "take the last result out of your folder again",
             "model": "choose the model and effort of the orchestrator and of the agents",
+            "preferences": "how the orchestrator is to work, always: /preferences Ask me first",
             "run": "start the project on your computer, after asking you; /run npm start runs that",
             "stop": "stop the working swarm (esc), or what /run started",
             "new": "start anew: agents that know nothing of what was said; your files stay",
@@ -149,6 +150,7 @@ class SwarmApp(App[None]):
         self.turns: list[Turn] = []
         self.team: list[dict] = []          # the agents of this swarm, the orchestrator first
         self.picks: dict[str, dict] = {}    # models chosen before swarmd knows the swarm
+        self.wishes: str | None = None      # preferences, the same
         self.queue: list[tuple[str, str, list[dict]]] = []      # messages that could not be sent yet, with their ids and files
         self.images: dict[int, tuple[str, bytes]] = {}          # pasted: [Image #1] and so on
         self.names: list[str] = []          # the files of the folder, for @
@@ -524,7 +526,9 @@ class SwarmApp(App[None]):
             r = await self.client.post(f"/chats/{self.chat}/messages", body)
         else:
             r = await self.client.post("/chats", body | {"id": self.chat, "folder": None if self.whole_disk else str(self.folder)} | ({"picks": [
-                {"who": who, "model": f"{p['on']}/{p['model']}", "effort": p.get("effort", "")} for who, p in self.picks.items()]} if self.picks else {}))
+                {"who": who, "model": f"{p['on']}/{p['model']}", "effort": p.get("effort", "")} for who, p in self.picks.items()]} if self.picks else {})
+                                       | ({"preferences": self.wishes} if self.wishes is not None else {}))
+            self.wishes = None
             if n := r.get("too_large"):
                 self.say(f"{n} large file{'s' * (n != 1)} that git does not track {'are' if n != 1 else 'is'} not in the agents' copy: "
                          "all together the folder is too large for this computer now", AMBER)
@@ -833,6 +837,32 @@ class SwarmApp(App[None]):
             await self.set_model(chat, {"who": who[name.lower()], "model": None if more[0] == choose.AUTO else more[0], "effort": "".join(more[1:])}, kept)
         else:
             self.pick_model(chat, who[name.lower()])
+
+    async def do_preferences(self, rest: str) -> None:
+        """/preferences shows them; with words they are set for this project, and after a small `all` for all projects; `clear` takes them away."""
+        first, *more = rest.split(None, 1) or [""]
+        everywhere = first == "all"
+        text, chat = "".join(more) if everywhere else rest, self.chat if self.started else None
+        if not text:
+            kept = await self.client.get(f"/chats/{chat}/preferences") if chat else {"text": self.wishes or "", "all": (await self.client.get("/preferences"))["text"]}
+            for where, said in (("This project", kept["text"]), ("All your projects", kept["all"])):
+                if said:
+                    self.say(f"{where}: {said}")
+            if not (kept["text"] or kept["all"]):
+                self.say("There are no preferences yet. Say how the orchestrator is to work in this project: /preferences Ask me before adding a package. "
+                         "For all your projects: /preferences all Use at most three agents")
+            return
+        text = "" if text == "clear" else text
+        if everywhere or chat:
+            text = (await self.client.post("/preferences" if everywhere else f"/chats/{chat}/preferences", {"text": text}))["text"]
+        else:
+            try:
+                text = self.wishes = preferences.cleaned(text)      # it goes with the first message
+            except preferences.PreferencesError as e:
+                self.say(str(e), RED)
+                return
+        where = "all your projects" if everywhere else "this project"
+        self.say(f"For {where}, from your next message on: {text}" if text else f"Cleared for {where}")
 
     async def models(self, chat: str | None) -> tuple[list[dict], dict]:
         """The kinds of agents there can be, and the swarm with what is chosen for it."""
