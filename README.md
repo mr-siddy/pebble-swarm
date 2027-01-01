@@ -38,7 +38,15 @@ Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex wit
 
 You can also hand over a bug or a slow program with [hidden tests of your own](#your-own-task). Then only a fix that passes them is accepted. Every job ends with a signed result: the patch, the checks and the bill.
 
-### New in version 0.2
+### New in version 0.3
+
+- **Programs can name the agents**: up to eight, each with a name, instructions, a kind and a model. [Agents you name](#agents-you-name)
+- **One server can serve several people**, each with their own logins, projects and results. It is off unless you set it up. [Several people on one server](#several-people-on-one-server)
+- **A project's git settings can no longer start a command on your computer.** Before, git could run one when it looked for a missing object.
+
+If you use Pebble Swarm alone in your terminal, everything else works as in 0.2. After the update, an older version cannot connect logins any more.
+
+### Since version 0.2
 
 - **Each result says what is proven.** You see it for every single thing you asked for, with what was assumed and what is a risk. [How a result is checked](#how-a-result-is-checked)
 - **An unproven result goes into your folder, and says so.** One that failed waits until you type `/apply`.
@@ -55,7 +63,7 @@ The tests and the checker are turns of agents too, so a message can cost more th
 - **Free local models are unproven here.** We have not tested any of the four models that setup suggests. Small models solve fewer tasks than Claude or Codex.
 - **Only use code you trust.** Agents run in containers. With a Claude or ChatGPT subscription they also have internet access, can read that login and can reach other programs on your computer. With an API key or a local model they have none of this, with one exception on Linux ([details](https://github.com/mr-siddy/pebble-swarm/blob/main/SECURITY.md)).
 - **The example tasks are examples, not a benchmark.** Their hidden tests are in this repository.
-- **No real model has used version 0.2 yet,** neither from Claude or Codex nor from Ollama. We tested it with scripted answers. So nobody knows yet how good the hidden tests of a real model are, how often a checker is right, and what it all costs.
+- **No real model has used version 0.2 or 0.3 yet,** neither from Claude or Codex nor from Ollama. We tested it with scripted answers. So nobody knows yet how good the hidden tests of a real model are, how often a checker is right, and what it all costs. Several people with real logins, or many at once, were not tested either.
 - **Also not tested by us:** Windows, and Linux by hand. Our automatic tests run on Linux.
 - **The spending cap is only as right as the prices it uses.** See [what the cap covers](#spending-cap).
 
@@ -380,6 +388,54 @@ Every job has a cap: `--cap`, or `cap_usd` in `task.toml`, or $5. It can be at m
 
 As a second limit, set one in your provider's account too.
 
+## Use it from your own program
+
+`swarmd`, the background service, has an HTTP API at `http://127.0.0.1:8700`. Every request needs the token in `~/.pebble-swarm/api-token`. Who has the token can use your logins, so keep it secret. The calls are in [`api.py`](https://github.com/mr-siddy/pebble-swarm/blob/main/src/swarm/api.py).
+
+### Agents you name
+
+Send `crew` with a message, and the project's swarm has these agents and no others. This starts a project with one agent that builds and one that tests. It needs a connected Claude and a connected Codex, and uses your plans:
+
+```sh
+curl http://127.0.0.1:8700/chats \
+  -H "Authorization: Bearer $(cat ~/.pebble-swarm/api-token)" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "'$(uuidgen)'",
+    "folder": "'"$PWD"'",
+    "text": "Round prices to whole cents",
+    "crew": [
+      {"name": "Big Jade", "about": "Changes code", "instructions": "Keep changes small.", "kind": "claude"},
+      {"name": "Cobalt", "about": "Writes hard tests", "instructions": "Think of empty input.", "kind": "codex", "tests": true}
+    ]
+  }'
+```
+
+- `about` is for the orchestrator, which gives out the work. `instructions` are for the agent itself.
+- `kind`, and `model` if you want a certain one, are from `GET /models`.
+- One agent can have `tests`: it writes the hidden tests and checks results, and builds nothing.
+- Send `crew` again with a later message to change it. Who keeps the name keeps their memory.
+
+The terminal app shows these names, and you can write to those that build, but it cannot set up a crew.
+
+### Several people on one server
+
+This is for a program that serves a team, on the same computer. Make a folder with one folder for each person, and name it when you start:
+
+```sh
+SWARM_PEOPLE=/srv/people SWARM_MAX_PER_PERSON=2 pebble-swarm start
+```
+
+With each request the program then says for whom it is, for example `X-Swarm-Person: ann`. **It has to check itself who somebody is.** `swarmd` believes it.
+
+- **Each person has their own** logins, projects, agents and results. What belongs to others looks as if it did not exist. Projects have to be inside the person's folder, here `/srv/people/ann/`.
+- **Packages are shared.** Projects with the same package files use the same installation, which agents can only read. So it is made once, whoever needs it first.
+- **Logins** are plans of their own. API keys and local models stay with the one who runs the server.
+- **Limits:** `SWARM_MAX_PER_PERSON` is how many agents of one person work at once. On Linux with systemd, `SWARM_AGENTS_SLICE=agents.slice` puts all agents under the memory limit of that slice, which has to exist.
+- **Terminals:** `POST /terminal` answers with the commands that open one for a person, or sign them in to Claude or Codex.
+
+All of them share one computer and one Docker. [Security](https://github.com/mr-siddy/pebble-swarm/blob/main/SECURITY.md) says what that means.
+
 ## Stop, update, uninstall
 
 ```sh
@@ -400,9 +456,10 @@ Uninstall. **This deletes your jobs, results and logins.** Run it in this order:
 pebble-swarm stop
 ID=$(sed 's/.*"id": "\([0-9a-f]*\)".*/\1/' ~/.pebble-swarm/install.json)
 docker rm -f pebble-swarm-$ID-postgres
-docker volume rm -f pebble-swarm-$ID-pg swarm-login-$ID-claude swarm-login-$ID-codex
+docker volume rm -f pebble-swarm-$ID-pg
+docker volume ls -q -f name=swarm-login-$ID- | xargs -r docker volume rm -f
 docker volume ls -q -f name=swarm-env-$ID- | xargs -r docker volume rm -f
-docker network rm pebble-swarm-$ID-db pebble-swarm-$ID-internal
+docker network ls -q -f name=pebble-swarm-$ID- | xargs -r docker network rm
 docker image rm pebble-swarm-gateway:$ID
 rm -rf ~/.pebble-swarm
 uv tool uninstall pebble-swarm
