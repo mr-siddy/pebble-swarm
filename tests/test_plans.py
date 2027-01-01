@@ -133,3 +133,18 @@ def test_no_example_with_one_agent_asks_for_a_checker():
     examples = [json.loads(x) for x in re.findall(r"```swarm\n(.*?)\n```", Path(prompts.__file__).read_text(), re.S)]
     single = [e for e in examples if e["do"] == "work" and len(e["agents"]) == 1]
     assert single and not any(e.get("check") for e in single)
+
+
+def test_a_start_that_the_orchestrator_says_itself_is_an_answer():
+    """The block with the command alone is no plan: the rules have to ask for both."""
+    command = "Start it like this:\n```run\npython3 -m app 8000\nhttp://localhost:8000\n```"
+    both = command + '\n```swarm\n{"do": "answer"}\n```'
+    assert read(command, ()) is None and read(both, ()).do == "answer" and without_plan(both) == command
+    only_a_start = prompts.ROUTE_RULES.split("2. **Only a start.**")[1].split("3. **A question")[0]
+    assert '{"do": "answer"}' in only_a_start and "must end with" not in only_a_start
+
+
+def test_the_document_says_what_the_orchestrator_is_told():
+    text = (Path(__file__).parents[1] / "docs" / "orchestrator-instructions.md").read_text()
+    told = [x.strip() for x in re.findall(r"^````text\n(.*?)^````$", text, re.M | re.S)[:4]]
+    assert told == [x.strip() for x in (prompts.ROUTE, prompts.ROUTE_RULES, prompts._CREW, prompts.WISHES)]
