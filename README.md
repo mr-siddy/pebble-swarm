@@ -38,7 +38,15 @@ Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex wit
 
 You can also hand over a bug or a slow program with [hidden tests of your own](#your-own-task). Then only a fix that passes them is accepted. Every job ends with a signed result: the patch, the checks and the bill.
 
-### New in version 0.3.1
+### New in version 0.3.2
+
+- **The orchestrator plans big tasks with you.** Ask it to brainstorm or to write a plan, or give it something big: it works out a design, then a plan, and nobody builds until you have approved both. It uses two skills of [Superpowers](https://github.com/obra/superpowers), which come with the app.
+- **Plans are kept.** They are saved in your project, also if the work after them fails or is stopped. Every version that the orchestrator writes is kept in a folder of its own, and `/plans` lists them.
+- **Programs get them too**: a round without a result can leave `documents` in `GET /jobs/{id}/detail`, and `GET /chats/{id}/documents` lists all versions.
+
+This was tested with scripted answers, not with real models.
+
+### Since version 0.3.1
 
 - **Say once how the orchestrator is to work**, for one project or for all of yours: `/preferences Ask me before adding a package`. Programs can do the same. [Preferences for the orchestrator](#preferences-for-the-orchestrator)
 - **The orchestrator has clearer instructions.** It begins with one agent and takes more only if the parts can be done on their own, so expect fewer agents than in 0.3.0. There is still no limit.
