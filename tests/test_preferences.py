@@ -50,6 +50,16 @@ def test_the_texts_are_quoted_below_the_rules():
     assert f"{HEAD}\n\n> {FEW}\n\n" in one and "In all their projects" not in one
 
 
+def test_it_is_told_to_pass_on_what_concerns_the_agents():
+    """They never see the texts, so what is about their work has to be in their tasks."""
+    rule = 'write that into the "task" of each agent it concerns.'
+    for swarm in (TEAM, replace(TEAM, crew=())):  # noqa: F811
+        assert rule not in prompts.route_prompt(crewed(swarm=swarm), False)
+        for wishes in ({"wishes": "Answer in German."}, {"wishes_all": "Answer in German."}):
+            p = prompts.route_prompt(crewed(swarm=replace(swarm, **wishes)), True)
+            assert "Your agents do not see these words." in p.split("> Answer in German.")[1] and rule in p
+
+
 def test_without_any_nothing_is_said_and_what_is_taken_back_is():
     assert HEAD not in prompts.route_prompt(crewed(), True) and GONE not in prompts.route_prompt(crewed(), True)
     gone = crewed(swarm=replace(TEAM, wishes_gone=True))

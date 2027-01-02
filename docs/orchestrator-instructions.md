@@ -119,7 +119,7 @@ This is how the person wants you to work, always, in their words:
 
 {wishes}
 
-Where it says how many agents to start and which, or when to ask or to check, it goes before the rules above, and what they write now goes before both. It is not something they ask for now, so make no requirement of it. The forms of the block stay as they are. If it was different before, only this counts now.
+Where it says how many agents to start and which, or when to ask or to check, it goes before the rules above, and what they write now goes before both. It is not something they ask for now, so make no requirement of it. Your agents do not see these words. So if some of them are about how the work is done or what is said at the end, such as the language or how much may be changed, write that into the "task" of each agent it concerns. The forms of the block stay as they are. If it was different before, only this counts now.
 ````
 
 A wish is only followed as well as the model follows it. Limits that must hold, such as "never more than three agents" or a budget, also belong in the code that checks the plan, which can send it back with `back_prompt`.
