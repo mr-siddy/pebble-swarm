@@ -88,7 +88,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import Base64Bytes, BaseModel, ConfigDict, Field
 
-from swarm import attached, capacity, card, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, peek, people, sources, store, strategies, terminal, webui
+from swarm import attached, capacity, card, chats, connecting, crew, db, detail, experiment_report, experiments, jobs, ledger, logins, metering, models, names, ollama, peek, people, preferences, sources, store, strategies, terminal, webui
 from swarm.agents import AGENT_IMAGE, AGENTS, AUTH_MODES
 from swarm.config import Settings, command, instance_id
 from swarm.money import format_micros, usd_to_micros
@@ -291,6 +291,7 @@ class MessageRequest(BaseModel):
     message_id: UUID | None = None                 # chosen by the client: a repeated request is the same message
     files: list[FileRequest] = []
     crew: list[MateRequest] | None = None          # the agents, from the next round on; None: as they are
+    preferences: str | None = None                 # how the orchestrator is to work in this project, from the next round on; None: as it is
 
 
 class FolderRequest(BaseModel):
@@ -305,6 +306,12 @@ class PickRequest(BaseModel):
     who: str                                       # orchestrator, a kind, or an agent's id
     model: str | None = None                       # "opus", "codex/gpt-6.2-sol"; None: no choice any more
     effort: str = ""
+
+
+class PreferencesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str                                      # "": none any more
 
 
 class ChatRequest(MessageRequest):
@@ -750,7 +757,8 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
             sent = swarms(person).send(conn, chat_id, req.text, new=new, folder=folder, to=req.to,
                                message_id=req.message_id or (chat_id if new else None), request=asked,
                                files=[attached.Given(f.label, f.name, f.data, f.path) for f in req.files],
-                               picks={p.who: w.kept() for p in getattr(req, "picks", []) if (w := pick_of(conn, person, p))}, mates=mates)
+                               picks={p.who: w.kept() for p in getattr(req, "picks", []) if (w := pick_of(conn, person, p))}, mates=mates,
+                               wishes=None if req.preferences is None else wishes_of(req.preferences))
             kept = chats.show(conn, person, sent.chat_id)
         return {"id": str(sent.chat_id), "message_id": str(sent.message_id), "state": sent.state,
                 "job_id": str(sent.job_id) if sent.job_id else None, "left_out": kept["left_out"], "too_large": kept["too_large"]}
@@ -789,6 +797,41 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
                 raise _bad(f"there is no agent or kind of agents {req.who[:100]!r}")
             swarms(person).pick(conn, chat_id, req.who, want)
         return {"pick": want.kept() if want else None}
+
+    def wishes_of(text: str) -> str:
+        try:
+            return preferences.cleaned(text)
+        except preferences.PreferencesError as e:
+            raise _bad(str(e)) from None
+
+    @app.get("/preferences")
+    def preferences_for_all(person: Person) -> dict:
+        """How this person's orchestrators are to work in all their projects."""
+        with conn_factory() as conn:
+            return {"text": preferences.of_all(conn, person)}
+
+    @app.post("/preferences")
+    def prefer_for_all(person: Person, req: PreferencesRequest) -> dict:
+        text = wishes_of(req.text)
+        with conn_factory() as conn:
+            preferences.keep_for_all(conn, person, text)
+        return {"text": text}
+
+    @app.get("/chats/{chat_id}/preferences")
+    def preferences_of_chat(person: Person, chat_id: UUID) -> dict:
+        """`text`: for this project; `all`: for all of this person's. The orchestrator gets both."""
+        with conn_factory() as conn, swarm_errors():
+            chat = chats.find(conn, person, chat_id)
+            if chat is None:
+                raise LookupError(str(chat_id))
+            return {"text": chat["preferences"], "all": preferences.of_all(conn, person)}
+
+    @app.post("/chats/{chat_id}/preferences")
+    def prefer(person: Person, chat_id: UUID, req: PreferencesRequest) -> dict:
+        text = wishes_of(req.text)
+        with conn_factory() as conn, swarm_errors():
+            swarms(person).prefer(conn, chat_id, text)
+        return {"text": text}
 
     @app.get("/chats")
     def list_chats(person: Person) -> dict:

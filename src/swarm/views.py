@@ -114,6 +114,9 @@ class SwarmView:
     owners: tuple[tuple[UUID | None, str, bool], ...] | None = None    # who does each part, why, and whether with a new conversation, as it
     #                                  was decided when the plan was taken (swarm.requirements.keep); None: not yet
     crew: tuple[Mate, ...] = ()      # the agents that the person named: then there are no others, and `agents` has those that build
+    wishes: str = ""                 # how the person wants the orchestrator to work in this project (swarm.preferences) ...
+    wishes_all: str = ""             # ... and in all of theirs
+    wishes_gone: bool = False        # there are none now, but an earlier round had some
 
 
 @dataclass(frozen=True)

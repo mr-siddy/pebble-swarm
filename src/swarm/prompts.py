@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from functools import wraps
 from uuid import UUID
 
-from swarm import crew, findings, talk
+from swarm import crew, findings, preferences, talk
 from swarm.agents import MAX_PROMPT_BYTES
 from swarm.attached import clip, without
 from swarm.names import TESTS
@@ -251,14 +251,22 @@ This is how the person wants you to work, always, in their words:
 {wishes}
 
 Where it says how many agents to start and which, or when to ask or to check, it goes before the rules above, and what they write now goes before both. \
-It is not something they ask for now, so make no requirement of it. The forms of the block stay as they are.
+It is not something they ask for now, so make no requirement of it. The forms of the block stay as they are. If it was different before, only this counts now.
 """
 
 
-def _wishes(view: JobView) -> str:
-    """What the person told the orchestrator once, for all messages. SwarmView needs a field for it, `wishes`: "" until then."""
-    text = getattr(view.swarm, "wishes", "").strip()
-    return WISHES.format(wishes=talk.quoted(clip(text, 4_000))) if text else ""
+WISHES_GONE = "---\n\nThe person has taken back how they wanted you to work. What they said about that before no longer counts."
+
+
+def _wishes(view: JobView, goes_on: bool) -> str:
+    """What the person told the orchestrator once, for all messages (swarm.preferences)."""
+    swarm, room = view.swarm, _room.get()
+    if not (swarm.wishes or swarm.wishes_all):
+        return WISHES_GONE if swarm.wishes_gone and goes_on else ""
+    most = 1_000 if room and not room.share else preferences.MOST         # shortened last of all, if nothing else is left to shorten
+    mine, everywhere = (talk.quoted(t if len(t) <= most else t[:most] + "…") for t in (swarm.wishes, swarm.wishes_all))
+    both = f"In all their projects:\n\n{everywhere}\n\nIn this project, which counts more where the two disagree:\n\n{mine}"
+    return WISHES.format(wishes=both if mine and everywhere else mine or everywhere)
 
 
 HOW = """\
@@ -476,7 +484,7 @@ def route_prompt(view: JobView, goes_on: bool) -> str:
     elif view.swarm.rounds or view.swarm.changed:
         parts += ["What was before, oldest first:\n" + _told_of(view.swarm.rounds) if view.swarm.rounds else "",
                   *_folder(view.swarm)]
-    parts += [_team(view), _learned(view), _kinds(view), *_open(view), f"The person writes now:\n\n{view.swarm.message}", "---\n\n" + _rules(view.swarm.crew), _wishes(view)]
+    parts += [_team(view), _learned(view), _kinds(view), *_open(view), f"The person writes now:\n\n{view.swarm.message}", "---\n\n" + _rules(view.swarm.crew), _wishes(view, goes_on)]
     return "\n\n".join(p.strip("\n") for p in parts if p) + "\n"
 
 

@@ -278,7 +278,7 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
     mine_are = sources.job_sources(job)
     on = {s.name: crew.kind_of(s) for s in mine_are}
     did = _did(conn, [m.id for m in seen if m.kind == team.WORKER], now["position"], objects)
-    mates = crew.mates((now["known"] or {}).get("crew"))
+    mates, wishes = crew.mates((now["known"] or {}).get("crew")), (now["known"] or {}).get("preferences") or {}
     known = {m.id: AgentView(m.id, m.name, m.cli, bool(m.session), on.get(m.source, ""), area=m.area, **did.get(m.id, {})) for m in seen}
     known = {i: a if a.goes_on else replace(a, full=None) for i, a in known.items()}
     # those that came in this round are not there to choose from: the plan would mean somebody else once they are. A crew is there from the start
@@ -308,7 +308,10 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
                      first_new=max((m.nth + 1 for m in members if m.kind == team.WORKER and m.id not in mine - old), default=0),
                      owners=tuple((who and UUID(who), why, fresh) for who, why, fresh in job["plan"]["owners"]) if job["plan"] else None,
                      unproven=tuple(map(tuple, before["open"])) if "open" in before else requirements.open_of(conn, now["chat_id"], now["position"]),
-                     findings=findings.before(conn, now["chat_id"], now["position"]), crew=mates)
+                     findings=findings.before(conn, now["chat_id"], now["position"]), crew=mates,
+                     wishes=wishes.get("project", ""), wishes_all=wishes.get("all", ""), wishes_gone=not wishes and conn.execute(
+                         "SELECT 1 FROM chat_messages WHERE chat_id = %s AND position > %s AND position < %s AND known ? 'preferences' LIMIT 1",
+                         (now["chat_id"], now["fresh_from"], now["position"])).fetchone() is not None)
 
 
 def _did(conn: psycopg.Connection, agents: list[UUID], before: int, objects: Objects | None) -> dict[UUID, dict[str, Any]]:

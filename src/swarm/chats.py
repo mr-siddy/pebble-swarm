@@ -52,7 +52,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import attached, card, crew, findings, gate, names, people, requirements, talk, team
+from swarm import attached, card, crew, findings, gate, names, people, preferences, requirements, talk, team
 from swarm.attached import clip as _clip
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.sandbox import FSIZE_LIMIT
@@ -640,10 +640,11 @@ class Chats:
     def send(self, conn: psycopg.Connection, chat_id: UUID, text: str, *, new: bool = False, folder: Path | None = None,
              to: UUID | None = None, message_id: UUID | None = None, request: dict | None = None,
              files: Sequence[attached.Given] = (), picks: dict[str, dict] | None = None,
-             mates: list[dict] | None = None) -> Sent:
+             mates: list[dict] | None = None, wishes: str | None = None) -> Sent:
         """Take a message. `new`: make the chat if it is not there; the swarm of `folder` if it has one already.
         `to`: the agent it is for; None is the orchestrator. The same `message_id` twice is one message.
-        `picks`: the models chosen before there was a chat (swarm.crew). `mates`: the crew from the next round on (crew.enlist); None leaves it."""
+        `picks`: the models chosen before there was a chat (swarm.crew). `mates`: the crew from the next round on (crew.enlist); None leaves it.
+        `wishes`: the same for what the person wants of the orchestrator in this project (preferences.cleaned)."""
         text = text.strip()
         if not text:
             raise ChatError("write what you want done first")
@@ -669,6 +670,9 @@ class Chats:
                 _lock(conn, chat_id)
             for who, pick in (picks or {}).items():
                 team.picked(conn, chat_id, who, crew.want(pick))
+            if wishes is not None:
+                chat["preferences"] = wishes
+                conn.execute("UPDATE chats SET preferences = %s WHERE id = %s", (wishes, chat_id))
             if mates is not None:           # said last, so it counts more than an earlier /model
                 chat["crew"] = mates
                 conn.execute("UPDATE chats SET crew = %s WHERE id = %s", (Jsonb(mates), chat_id))
@@ -721,6 +725,15 @@ class Chats:
             if member is not None and member.kind == team.ORCHESTRATOR:
                 who, member = crew.ORCHESTRATOR, None
             team.picked(conn, chat["id"], member.id if member else who, want)
+
+    def prefer(self, conn: psycopg.Connection, chat_id: UUID, wishes: str) -> None:
+        """How the person wants the orchestrator to work in this project, from the next round on."""
+        with conn.transaction():
+            _lock(conn, chat_id)
+            chat = find(conn, self.tenant, chat_id)
+            if chat is None:
+                raise LookupError(str(chat_id))
+            conn.execute("UPDATE chats SET preferences = %s WHERE id = %s", (wishes, chat["id"]))
 
     def _member(self, conn: psycopg.Connection, chat_id: UUID, to: UUID | None) -> team.Member | None:
         if to is None:
@@ -798,7 +811,7 @@ class Chats:
         facts = now.facts() | ({"ahead": not same_files(repo, now.base, "refs/heads/folder")} if chat["folder"] else {})
         known = {"folder": {str(r["job_id"]): r["in_folder"] for r in conn.execute(
                      "SELECT job_id, in_folder FROM chat_messages WHERE chat_id = %s AND position > %s AND in_folder IS NOT NULL", (chat["id"], chat["fresh_from"])).fetchall()},
-                 "open": requirements.open_of(conn, chat["id"], m["position"])} | ({"crew": chat["crew"]} if chat["crew"] else {})
+                 "open": requirements.open_of(conn, chat["id"], m["position"])} | ({"crew": chat["crew"]} if chat["crew"] else {}) | preferences.for_round(conn, chat)
         conn.execute("UPDATE chat_messages SET job_id = %s, base_commit = %s, attempt_id = NULL, facts = %s, known = %s WHERE id = %s",
                      (job_id, now.base, Jsonb(facts), Jsonb(known), m["id"]))
         return job_id
@@ -927,7 +940,7 @@ def show(conn: psycopg.Connection, tenant: str, chat_id: UUID) -> dict | None:
         f"SELECT m.*, {WAITS} AS waits, j.state AS round, g.kind, g.nth, g.name FROM chat_messages m LEFT JOIN jobs j ON j.id = m.job_id "
         "LEFT JOIN agents g ON g.id = m.to_agent WHERE m.chat_id = %s ORDER BY m.position", (chat["id"],)).fetchall()
     return {"id": str(chat["id"]), "title": chat["title"], "name": name_of(chat), "folder": chat["folder"], "left_out": chat["left_out"],
-            "too_large": chat["too_large"], "fresh_from": chat["fresh_from"], "picks": chat["picks"],
+            "too_large": chat["too_large"], "fresh_from": chat["fresh_from"], "picks": chat["picks"], "preferences": chat["preferences"],
             "created_at": chat["created_at"].isoformat(),
             "agents": [{"id": str(m.id), "name": m.name, "kind": m.kind, "source": m.source, "cli": m.cli, "pick": m.pick.kept(), "given": m.given.kept(),
                         "working": team.running(conn, m.id, reply=True) is not None}

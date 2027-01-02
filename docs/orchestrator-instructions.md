@@ -110,7 +110,7 @@ If only one of the named agents builds, the example with two parts says "Several
 
 ### The person's own wishes
 
-Added below the rules when there are any. `SwarmView` needs a field `wishes`, a text that is empty by default. Until it has one, nothing is added.
+Added below the rules when there are any. A person sets them with `/preferences` or through the API, for one project or for all of theirs (`preferences.py`). With both, each has a line above it that says which it is, and the project's counts more. Only the orchestrator reads them. Once they are cleared, an orchestrator that goes on is told that the old ones no longer count.
 
 ````text
 ---
@@ -119,7 +119,7 @@ This is how the person wants you to work, always, in their words:
 
 {wishes}
 
-Where it says how many agents to start and which, or when to ask or to check, it goes before the rules above, and what they write now goes before both. It is not something they ask for now, so make no requirement of it. The forms of the block stay as they are.
+Where it says how many agents to start and which, or when to ask or to check, it goes before the rules above, and what they write now goes before both. It is not something they ask for now, so make no requirement of it. The forms of the block stay as they are. If it was different before, only this counts now.
 ````
 
 A wish is only followed as well as the model follows it. Limits that must hold, such as "never more than three agents" or a budget, also belong in the code that checks the plan, which can send it back with `back_prompt`.

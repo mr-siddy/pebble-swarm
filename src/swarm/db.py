@@ -10,7 +10,7 @@ TABLES = (
     "artifacts", "evidence", "ledger", "receipts", "outbox", "supplier_throttles", "gateway_reservations",
     "job_baselines", "job_artifacts", "sources", "experiments", "experiment_runs", "experiment_tries",
     "chats", "chat_messages", "agents", "activity", "vitals", "agent_messages",
-    "environments", "requirements", "findings",
+    "environments", "requirements", "findings", "preferences",
 )
 
 
