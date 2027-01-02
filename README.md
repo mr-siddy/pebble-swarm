@@ -439,7 +439,7 @@ What `/preferences` sets in the terminal app, your program can set too. A text h
 
 They are there since 0.3.1. An older version refuses a message with `preferences`, so ask first: `GET /healthz` says the `version`, and before 0.3.1 it says none.
 
-They count from the next round on; one that already runs keeps what it began with. Only the orchestrator reads them, and they never count as part of a request. It is told to put them before its own rules on how many agents to start and when to ask or to check, but no code enforces them. They do not change spending limits, tests or how results are checked. A message sent directly to an agent does not go through the orchestrator, so they do not count there. Tested with scripted answers, not with real models.
+They count from the next round on; one that already runs keeps what it began with. Only the orchestrator reads them, and they never count as part of a request. What concerns the other agents, such as "answer in German", it is told to write into their tasks. It is told to put them before its own rules on how many agents to start and when to ask or to check, but no code enforces them. They do not change spending limits, tests or how results are checked. A message sent directly to an agent does not go through the orchestrator, so they do not count there. Tested with scripted answers, not with real models.
 
 ### Several people on one server
 
