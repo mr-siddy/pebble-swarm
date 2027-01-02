@@ -120,6 +120,12 @@ To give agents a file, type `@` and choose it. `@~/` and `@/` find files outside
 
 If your message leaves something open that matters, the orchestrator may ask you, at most three questions; what you answer is the next message. Otherwise it decides, and tells you what it assumed.
 
+For a big task, or if you ask for it ("brainstorm this with me", "write a plan"), it works out a design with you first, and then a plan. Nobody builds until you have approved both; say "just build it" if you do not want that. Both are saved in your project, in `docs/superpowers/specs` and `docs/superpowers/plans`, and the agents work from them. They are part of the changes, so `/diff` shows them and `/undo` takes them out. They come into your project even if the work after them fails or is stopped.
+
+Pebble Swarm also keeps them in a folder of its own, `~/.pebble-swarm/chats/<id>/superpowers`, which is a git repository. Every version that the orchestrator writes is kept there, and what you or the agents changed since is added with your next message. Nothing is deleted there. `/plans` lists them and says where that folder is. The orchestrator can read those that are no longer in your project.
+
+It uses two skills of [Superpowers](https://github.com/obra/superpowers) for this, and they come with Pebble Swarm.
+
 Agents work on a copy of the folder, without files that look like secrets. At the end of each message you see what the result does of what you asked: what is proven, what is not, and what was assumed. [How a result is checked](#how-a-result-is-checked) says what these words mean. The result is put into your folder, also if something is unproven, but never over something you changed in the meantime. One that failed its checks, or could not be checked to the end, waits until you type `/apply`. `/undo` takes the last result out again and `/diff` shows it. If you would rather decide each time, type `/apply ask` once; then your files change only when you type `/apply`.
 
 To see your project work, ask for it: `start the server`. An agent says how to start it, Pebble Swarm shows you the whole command, and only if you agree it runs in your folder, **on your computer and not in a container**. It says "Running" once the address answers. `/stop` ends it, and so does closing the app. `/run` asks again, and `/run npm start` runs a command of your own.
@@ -191,6 +197,7 @@ Type `/` in the chat to see them all; tab completes a name.
 | `/agents`, `/graph` | open these views |
 | **Your files** | |
 | `/diff` | show what the last result changed |
+| `/plans` | list the designs and plans of this project, with all their versions |
 | `/shots` | open the screenshots of the last result, if it has any |
 | `/undo` | take the last result out of your folder again |
 | `/apply` | put a waiting result into your folder, also one that failed its checks. `/apply ask` makes every result wait for this, `/apply auto` ends that |

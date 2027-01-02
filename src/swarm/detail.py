@@ -329,6 +329,7 @@ def job_detail(conn: psycopg.Connection, job: dict, task: Task | None, objects: 
         "messages": messages(attempts, checks, events, job, typed, told, talk.heard(conn, jid)),
         "talk": talk.of_job(conn, jid),
         "questions": list(orchestrator.asked(job["outcome_reason"], turns)),       # to the person, who has to answer them
+        "documents": chats.documents_left(conn, jid),         # the design or plan that no result brings into the project: {"digest", "paths"}
         "findings": findings.of_job(conn, jid),
         "frozen_digest": frozen["parent_digest"] if frozen else None,
         "events": [{"id": e["id"], "topic": e["topic"], "at": _iso(e["created_at"]),

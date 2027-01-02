@@ -28,6 +28,8 @@ GET  /chats/{id}           what was said to it, and what became of each message
 POST /chats/{id}/messages  the next message: it starts a round, is told to an agent that works, or waits
 DELETE /chats/{id}/messages/{mid}  take back one that waits
 POST /chats/{id}/folder    look at the folder now: the person took a result, or took one back (`applied`, `undone`: those jobs)
+GET  /chats/{id}/documents the designs and plans with all their versions, and the folder they are kept in
+GET  /chats/{id}/documents/{version}?path=...  one as it was in that version
 POST /chats/{id}/fresh     start anew: new agents that know nothing of what was said
 GET  /agents/{id}          one agent of a project: its turns, what it did in them, and what was said to it
 GET  /agents/{id}/files?path=  while it works: the files it has changed so far, and one of them in full (swarm.peek)
@@ -868,6 +870,19 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
     def look_at_folder(person: Person, chat_id: UUID, body: FolderRequest | None = None) -> dict:
         with conn_factory() as conn, swarm_errors():
             return {"looked": swarms(person).look_at_folder(conn, chat_id, *((body.applied, body.undone) if body else ()))}
+
+    @app.get("/chats/{chat_id}/documents")
+    def documents(person: Person, chat_id: UUID) -> dict:
+        with conn_factory() as conn, swarm_errors():
+            return swarms(person).documents(conn, chat_id)
+
+    @app.get("/chats/{chat_id}/documents/{version}")
+    def document(person: Person, chat_id: UUID, version: str, path: str) -> Response:
+        with conn_factory() as conn, swarm_errors():
+            found = swarms(person).document(conn, chat_id, version, path)
+        if found is None:
+            raise HTTPException(status_code=404, detail="no such document")
+        return Response(found, media_type="text/plain; charset=utf-8", headers={"X-Content-Type-Options": "nosniff"})
 
     @app.post("/chats/{chat_id}/fresh")
     def start_anew(person: Person, chat_id: UUID) -> dict:

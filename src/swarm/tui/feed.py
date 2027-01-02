@@ -389,19 +389,34 @@ def card(d: dict) -> dict | None:
     return d.get("card")
 
 
+def documents(d: dict) -> dict | None:
+    """The design or plan that the orchestrator wrote, if the round has no other result (swarm.chats.documents_left)."""
+    return d.get("documents") if d.get("state") == "closed" and not card(d) else None
+
+
+def beside(d: dict) -> dict | None:
+    """The same, if there is a result that is not good enough to go in by itself: then they go in without it."""
+    return d.get("documents") if card(d) else None
+
+
+def _wrote(paths: list[str]) -> str:
+    more = f" and {len(paths) - NAMED} more" if len(paths) > NAMED else ""
+    return f"Wrote {', '.join(clean(p, 120) for p in paths[:NAMED])}{more}"
+
+
 def goes_in(d: dict) -> bool:
     """Whether the result goes into the folder by itself."""
-    return (card(d) or {}).get("tag") in ("proven", "unproven")
+    return documents(d) is not None or (card(d) or {}).get("tag") in ("proven", "unproven")
 
 
 def in_base(d: dict) -> bool:
     """Whether later rounds start from this result, also if it is not in the folder (swarm.chats._keep_last)."""
-    return d.get("outcome") in KEPT and (card(d) or {"tag": "failed"})["tag"] != "failed"
+    return documents(d) is not None or d.get("outcome") in KEPT and (card(d) or {"tag": "failed"})["tag"] != "failed"
 
 
 def result_digest(d: dict) -> str | None:
     """The patch the person can take: the final one, also if it failed."""
-    return d.get("frozen_digest") if card(d) else None
+    return d.get("frozen_digest") if card(d) else (documents(d) or {}).get("digest")
 
 
 def _under(text: Text) -> Text:
@@ -497,9 +512,10 @@ def fate(state: str, to: str, facts: dict) -> Text:
 
 def swarm(d: dict, *, tick: int = 0, everything: bool = False,
           files: list[tuple[str, int, int]] | None = None, applied: bool = False, problem: str = "",
-          facts: dict | None = None, folder: bool = True, newest: bool = True) -> Group:
+          facts: dict | None = None, folder: bool = True, newest: bool = True, wrote_in: bool = False) -> Group:
     """What came of one message, from the orchestrator to the result. `facts`: what the swarm noticed before it began.
-    `folder`: the conversation has one. `newest`: its result is the last one, which /diff and /apply are about."""
+    `folder`: the conversation has one. `newest`: its result is the last one, which /diff and /apply are about.
+    `wrote_in`: the design or plan is in the folder, though the result is not."""
     now, closed = when(d.get("now")) or datetime.now().astimezone(), d.get("state") == "closed"
     programs = {s["name"]: PROGRAMS.get(s["agent"], s["agent"]) for s in d.get("sources", [])}
     team, out = agents(d), []
@@ -530,10 +546,16 @@ def swarm(d: dict, *, tick: int = 0, everything: bool = False,
     tail = (" · ".join(x for x in facts if x), MUTED)
     if said := answer(d):
         out += [Text(""), Markdown(said, hyperlinks=False), Text("")]
-    if d.get("reason") == "answered":
+    if wrote := documents(d):
+        built = "" if d.get("reason") == "answered" else f"{FAILED.get(d.get('outcome') or '', FAILED['no_candidate'])}. "
+        out.append(Text.assemble((DOT, GREEN if not built else RED), f" {built}{_wrote(wrote['paths'])}  ", tail))
+        out.append(Text("  ").append_text(_where({"tag": "document", "requirements": []}, applied, problem, folder, newest)))
+    elif d.get("reason") == "answered":
         out.append(Text.assemble((DOT, GREEN), " Answered, no files changed  ", tail))
     elif found := card(d):
         out += _card(d, found, tail, files or [], applied, problem, everything, folder, newest)
+        if plan := beside(d):
+            out.append(Text.assemble(("  ", ""), _wrote(plan["paths"]), (" · in your folder, without the rest" if wrote_in else " · /apply puts it in your folder" if folder else "", MUTED)))
     elif d.get("reason") == "model_refused":
         a = next((a for a in team if "model_refused" in (a.get("lost_reason"), a.get("ended_by"))), {})
         out.append(Text.assemble((DOT, RED), f" The login {clean(a.get('source'), 60)} may not use {clean((a.get('told') or {}).get('model') or 'this model', 100)}. "

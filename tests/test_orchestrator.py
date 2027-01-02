@@ -793,3 +793,43 @@ def test_every_round_comes_to_an_end():
 
 def _torn(t) -> bool:
     return bool(t.conflicts or (t.screen_metrics.get("gate") or {}).get("conflicts"))
+
+
+# ---- a design and a plan, worked out with the person ----
+
+def test_questions_follow_each_other_only_for_a_design():
+    more = block(do="ask", design=True, questions=["Is this design right?"])
+    talked = SwarmView("The second way", None, BOSS, (FLINT,), rounds=(RoundView("Plan a shop"), RoundView("Brainstorm a shop", questions=("For whom?",), design=True),
+                                                                      RoundView("For bakers", questions=("Which way?",), design=True)))
+    assert decide(v(route(more), swarm=talked)) == Stop("answered")
+    d = decide(v(route(block(do="ask", questions=["And now?"])), swarm=talked))
+    assert d.role == "route" and '"design": true' in d.again                                  # a plain one goes back as before
+    d = decide(v(swarm=talked))
+    assert "You are working out a design or a plan" in d.again and "- Which way?" in d.again and "Do not ask again now" not in d.again
+    # all that was written since it began can be quoted, and what was before that cannot
+    def build(words):
+        return block(do="work", requirements=[{"id": 1, "words": words, "proof": "test", "expect": "x"}], agents=[{"name": "Flint", "requirements": [1], "task": "Do the plan"}])
+    assert [decide(v(route(build(w)), swarm=talked)).role for w in ("brainstorm a shop", "for bakers", "the second way", "plan a shop")] == ["work"] * 3 + ["route"]
+
+
+def test_who_writes_the_tests_reads_all_that_led_to_the_plan():
+    talked = SwarmView("Yes, build it", None, BOSS, (FLINT,), rounds=(RoundView("Make a shop", questions=("For whom?",), design=True), RoundView("For bakers", questions=("So?",), design=True)))
+    plan = block(do="work", requirements=[{"id": 1, "words": "make a shop", "proof": "test", "expect": "x"}], agents=[{"name": "Flint", "requirements": [1], "task": "Do it"}])
+    busy = [RunningSession("work", 0, 1, agent=FLINT.id, attempt_id=uid(500), source="a")]
+    d = decide(v(route(plan), running=busy, writer="", swarm=talked))
+    assert d.role == "proof" and "Make a shop\n\nFor bakers\n\nYes, build it" in d.prompt
+
+
+def test_the_work_starts_from_the_documents():
+    def wrote(said, n=1):
+        return replace(route(said, n), documents="docs")
+    assert decide(v(wrote(work(("new", "x"))))).parent_digest == "docs" and decide(v(route(work(("new", "x"))))).parent_digest is None
+    # a plan that goes back, or a turn that said nothing of use, does not lose them
+    d = decide(v(wrote(block(do="work", requirements=[{"id": 1, "words": "not theirs"}], agents=[{"name": "new", "requirements": [1], "task": "x"}]))))
+    assert (d.role, d.parent_digest) == ("route", "docs")
+    # both parts have them already, so they come first when these are put together
+    both = [s(2, lane=0, agent=FLINT.id, parent="docs"), s(3, lane=1, agent=OPAL.id, parent="docs")]
+    d = decide(v(wrote(work(("Flint", "a"), ("Opal", "b"))), *both))
+    assert isinstance(d, Merge) and d.patches == ("docs", "p2", "p3") and d.starts == (None, "docs", "docs")
+    lost = replace(wrote(work(("new", "x"))), lost=True)
+    assert decide(v(lost)).parent_digest is None

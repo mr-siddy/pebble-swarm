@@ -67,6 +67,7 @@ class Plan:
     interfaces: tuple[Interface, ...] = ()
     assumed: tuple[str, ...] = ()
     questions: tuple[str, ...] = ()     # to ask: the round ends with them
+    design: bool = False                # to ask: while a design or a plan is worked out, so more questions may follow
     start: str = ""                     # how the project is started, if the orchestrator says so: a command ...
     url: str = ""                       # ... and the address where it answers
     unknown: tuple[tuple[str, str], ...] = ()      # (who, whom): what it names as a part and is none
@@ -112,6 +113,12 @@ def questions(said: str) -> tuple[str, ...]:
     return plan.questions if plan and plan.do == "ask" else ()
 
 
+def designs(said: str) -> bool:
+    """Whether it asked that to work out a design or a plan."""
+    plan = read(said, ())
+    return plan is not None and plan.design
+
+
 def read(said: str, agents: tuple[AgentView, ...], kinds: tuple[Kind, ...] = (), crew_only: bool = False) -> Plan | None:
     """The plan in the orchestrator's final message; None if there is none that can be followed. `crew_only`: `agents` are all there are.
     Each can have several parts, one after the other, and what it is was decided by the person."""
@@ -123,7 +130,7 @@ def read(said: str, agents: tuple[AgentView, ...], kinds: tuple[Kind, ...] = (),
         return Plan("answer") if _beside(said, found) else None
     if plan["do"] == "ask":
         asked = tuple(q for x in _list(plan.get("questions")) if (q := _line(x, QUESTION_CHARS)))[:MAX_QUESTIONS]
-        return Plan("ask", questions=asked) if asked else None
+        return Plan("ask", questions=asked, design=plan.get("design") is True) if asked else None
     wishes, given = _wishes(plan.get("requirements")), plan.get("agents")
     ids = tuple(r.id for r in wishes)
     start = plan.get("start") if isinstance(plan.get("start"), dict) else {"command": plan.get("start")}

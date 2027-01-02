@@ -30,6 +30,7 @@ import re
 from dataclasses import dataclass, field, replace
 from uuid import uuid4
 
+from swarm import skills as orchestrators
 from swarm.money import Usage
 
 AGENTS = ("claude", "codex")
@@ -93,13 +94,14 @@ class CliResult:
 def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_url: str | None,
               lease_token: str | None, owner_token: str | None, timeout_s: int, max_turns: int,
               max_output_tokens: int = CLAUDE_MAX_OUTPUT_TOKENS, login: bool = False,
-              context_window: int | None = None, talk: Talk | None = None, effort: str = "") -> AgentRun:
+              context_window: int | None = None, talk: Talk | None = None, effort: str = "", skills: bool = False) -> AgentRun:
     """`max_output_tokens`: per request, claude in api mode only (the gateway limits codex).
     `login`: owner_subscription through the login volume at LOGIN_DIR instead of `owner_token`; the
     CLI reads and refreshes its login there, while its config and history stay in the container.
     `context_window`: for models codex does not know (api mode).
     `talk`: keep the conversation, and go on with the one it names.
-    `effort`: how much the model thinks; "" is the CLI's own default."""
+    `effort`: how much the model thinks; "" is the CLI's own default.
+    `skills`: it gets those of the orchestrator (swarm.skills)."""
     _check_args(agent, auth_mode, prompt, model, gateway_url, lease_token, owner_token, timeout_s, max_turns, login)
     api = auth_mode == "api"
     base = gateway_url.rstrip("/") if api else ""
@@ -107,11 +109,13 @@ def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_ur
     files: dict[str, bytes] = {}
     links: dict[str, str] = {}
     session, resume = talk.session if talk else "", ()
+    if skills:
+        files |= orchestrators.files()
     if agent == "claude":
         cli = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--thinking-display", "omitted",
                "--include-partial-messages",         # only they count the output of an answer (swarm.vitals)
                "--model", model, "--max-turns", str(max_turns), "--dangerously-skip-permissions",
-               *(["--effort", effort] if effort else [])]
+               *(["--effort", effort] if effort else []), *(["--plugin-dir", orchestrators.PLUGIN] if skills else [])]
         if talk:
             resume = (*cli, "--resume", "{session}", "--", "{message}")
             links[f"{HOME}/.claude/projects"] = TALK_DIR
@@ -133,6 +137,8 @@ def build_run(agent: str, auth_mode: str, prompt: str, model: str, *, gateway_ur
             resume = ("codex", "exec", "resume", *options, "{session}", "--", "{message}")
             links[f"{CODEX_HOME}/sessions"] = TALK_DIR
         env["CODEX_HOME"] = CODEX_HOME
+        if skills:
+            links[orchestrators.CODEX] = f"{orchestrators.PLUGIN}/skills"
         files[f"{CODEX_HOME}/config.toml"] = _codex_config(model, base if api else None, context_window, effort).encode()
         if api:
             env[LEASE_ENV] = lease_token

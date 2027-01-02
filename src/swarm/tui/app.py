@@ -57,6 +57,7 @@ COMMANDS = {"login": "sign in with another Claude or Codex account",
             "use": "choose which of them work: /use claude work, or /use all",
             "mode": "how the agents work together (shift+tab)",
             "diff": "show what the swarm changed",
+            "plans": "the designs and plans of this project, with their versions",
             "shots": "open the screenshots of the latest result",
             "apply": "put results in your folder; /apply ask waits for this each time, /apply auto does not",
             "undo": "take the last result out of your folder again",
@@ -94,6 +95,8 @@ class Turn:
     given: list[dict] = field(default_factory=list)         # what the person added to it
     applied: bool = False
     problem: str = ""                   # why it could not be put in the folder
+    documents: bytes | None = None      # a design or plan that goes in even if the result does not; `patch` is then without it
+    wrote: bool = False                 # it is in the folder
 
     @property
     def working(self) -> bool:
@@ -589,6 +592,9 @@ class SwarmApp(App[None]):
         digest = feed.result_digest(d)
         if digest and turn.patch is None:
             turn.patch = await self.client.patch(turn.job or "", digest)
+            if beside := feed.beside(d):
+                turn.documents, turn.wrote = await self.client.patch(turn.job or "", beside["digest"]), turn.job in self.kept.documents()
+                turn.patch = patches.without(turn.patch, beside["paths"])
             turn.files = await asyncio.to_thread(patches.changes, turn.patch)
         turn.detail = d
 
@@ -612,6 +618,7 @@ class SwarmApp(App[None]):
         or was not checked to the end, or that needs an earlier result they do not have, waits for /apply."""
         if turn.job in self.kept.applied():         # another window was faster
             turn.applied = True
+        await self.put_documents(turn)
         for t in self.turns:                        # what they say about /apply was meant for the last one
             if t.patch and not t.applied and t.detail:
                 self.draw(t)
@@ -625,14 +632,36 @@ class SwarmApp(App[None]):
             await self.put([turn])
         self.draw(turn)
 
+    async def put_documents(self, turn: Turn) -> None:
+        """The design or plan of a round whose result waits or failed: it is no work that could be wrong, and the next round has it."""
+        turn.wrote = turn.wrote or turn.job in self.kept.documents()
+        if not turn.documents or turn.wrote or turn.applied or self.whole_disk or self.kept.ask or self.needs(turn):
+            return
+        try:
+            await asyncio.to_thread(patches.apply, self.folder, [turn.documents])
+        except (patches.ApplyError, OSError):
+            return                  # /apply says why, and /plans where else it is
+        self.wrote([turn])
+        await self.tell_folder()
+
+    def wrote(self, turns: list[Turn]) -> None:
+        for t in turns:
+            if t.documents and t.job:
+                t.wrote = True
+                try:
+                    self.kept.wrote(t.job)
+                except OSError as e:
+                    self.say(f"Pebble Swarm could not note this for the next time: {e.strerror}", AMBER)
+
     async def put(self, turns: list[Turn]) -> bool:
         try:
-            await asyncio.to_thread(patches.apply, self.folder, [t.patch or b"" for t in turns])
+            await asyncio.to_thread(patches.apply, self.folder, [x for t in turns for x in ((b"" if t.wrote else t.documents or b""), t.patch or b"")])
         except (patches.ApplyError, OSError) as e:
             turns[-1].problem = f"{feed.clean(e, 300)}. Your files are not as they were when the swarm began with this"
             return False
         for t in turns:
             t.applied, t.problem = True, ""
+        self.wrote(turns)
         self.remember(turns, True)
         await self.tell_folder()
         return True
@@ -658,7 +687,7 @@ class SwarmApp(App[None]):
         stay_at_end(self.query_one("#feed", VerticalScroll))
         turn.view.update(feed.fate(turn.state, turn.to or ORCHESTRATOR, turn.facts) if turn.job is None else
                          feed.swarm(turn.detail, tick=self.tick, everything=self.everything, files=turn.files, applied=turn.applied,
-                                    problem=turn.problem, facts=turn.facts, folder=not self.whole_disk, newest=turn is self.latest()))
+                                    problem=turn.problem, facts=turn.facts, folder=not self.whole_disk, newest=turn is self.latest(), wrote_in=turn.wrote))
 
     def latest(self) -> Turn | None:
         """The last one with a result: what /diff, /shots and /apply are about."""
@@ -965,6 +994,18 @@ class SwarmApp(App[None]):
         else:
             self.push_screen(DiffScreen(turn.patch))
 
+    async def do_plans(self, _: str) -> None:
+        """The designs and plans of this project, with all their versions."""
+        kept = await self.client.get(f"/chats/{self.chat}/documents") if self.started else {"documents": []}
+        if not kept["documents"]:
+            self.say("There are no designs or plans yet. Ask for one: brainstorm this with me, or: write a plan")
+            return
+        for d in kept["documents"]:
+            n, last = len(d["versions"]), d["versions"][0]
+            self.say(f"{feed.clean(d['path'], 200)} · {n} version{'s' * (n != 1)}, the newest from {last['at'][:16].replace('T', ' ')}" + ("" if d["in_project"] else " · not in the project any more"))
+        where = kept["folder"].replace(str(Path.home()), "~", 1)
+        self.say(f"All versions are kept in {feed.clean(where, 300)}, which has a git history", MUTED)
+
     async def do_shots(self, _: str) -> None:
         turn = self.latest()
         shots = (feed.card(turn.detail) or {}).get("shots") if turn else None
@@ -1017,7 +1058,7 @@ class SwarmApp(App[None]):
         self.remember([turn], False)
         await self.tell_folder()
         self.draw(turn)
-        self.say("Your folder is as it was before that result. /apply puts it back.")
+        self.say("Your folder is as it was before that result" + (", and the design or plan stays" if turn.wrote else "") + ". /apply puts it back.")
 
     async def do_stop(self, rest: str) -> None:
         going = self.program is not None and self.program.going

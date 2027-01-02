@@ -106,8 +106,9 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import (agents, attached, bill, capacity, chats, checking, crew, environment, faults, findings, gate, jobs, leases, ledger, metering, names,
-                   orchestrator, proof, receipts, requirements, scheduler, session, settlement, sources, store, strategies, strategy, talk, team)
+from swarm import (agents, attached, bill, capacity, chats, checking, crew, environment, faults, findings, gate, jobs, leases, ledger, library, metering, names,
+                   orchestrator, proof, receipts, requirements, scheduler, session, settlement, skills, sources, store, strategies, strategy,
+                   talk, team)
 from swarm import grader as grader_mod
 from swarm.agents import AGENT_IMAGE
 from swarm.config import instance_id
@@ -206,6 +207,7 @@ class _Running:
     web: bool = False                       # the project serves a page
     prompt: str = ""                        # hash of what it was asked; none for those who know hidden tests, because it would confirm a guess
     findings: list[int] = field(default_factory=list)          # the entries of the project's log it was given
+    task: Task | None = None                # role route: for the documents it writes
 
 
 @dataclass
@@ -216,6 +218,15 @@ class _Check:
     digest: str | None = None
     attempt_id: UUID | None = None
     epoch: int | None = None
+
+
+def _older_documents(task: Task) -> dict[str, bytes]:
+    """For the orchestrator: the newest of the designs and plans that the project does not have any more."""
+    repo = grader_mod.repo_path(task).resolve()
+    there = chats.documents_in(repo, task.base_commit)
+    gone = [(path, text) for path, text in library.latest(repo.parent).items() if path not in there]
+    gone.sort(key=lambda x: x[0].rsplit("/", 1)[-1], reverse=True)          # a name begins with the day
+    return {f"{skills.KEPT}/{path.removeprefix(library.TOP)}": text for path, text in gone[:skills.MOST_FILES]}
 
 
 def _spawn(name: str, fn: Callable[..., Any], *args: Any) -> Future:
@@ -1244,7 +1255,9 @@ class Runner:
                 login=login, context_window=source.context_window,
                 timeout_s=timeout_s, max_turns=int(settings.get("max_turns", DEFAULT_MAX_TURNS)),
                 max_output_tokens=metering.output_limit(rate, order.hold_micros, agents.CLAUDE_MAX_OUTPUT_TOKENS),
-                talk=agents.Talk(member.session if resumed else "") if member else None, effort=use.effort)
+                talk=agents.Talk(member.session if resumed else "") if member else None, effort=use.effort, skills=order.role == "route")
+            if order.role == "route" and member is not None:
+                run.files.update(_older_documents(task))
             spec = SessionSpec(
                 task=task,
                 parent_patch=self.objects.get(order.parent_digest) if order.parent_digest else b"",
@@ -1265,7 +1278,8 @@ class Runner:
                      sources.PROVIDERS[source.agent], order.role, source.name, job["tenant"], source.supplier if login else "", order.handoff, usage,
                      member=member, resumed=resumed, stop=stop, use=use, proofs=order.proofs, asked=asked,
                      tests={f: t for f, (t, ready) in written.items() if ready}, web=view.swarm is not None and self._served(job_id, task) is not None,
-                     prompt="" if order.role in WRITES_TESTS else hashlib.sha256(text.encode()).hexdigest(), findings=given)
+                     prompt="" if order.role in WRITES_TESTS else hashlib.sha256(text.encode()).hexdigest(), findings=given,
+                     task=task if order.role == "route" else None)
         self._sessions[d.attempt_id] = r
         r.future = _spawn(f"swarm-session-{d.attempt_id.hex[:8]}", self._session_thread, r, spec)
         r.future.add_done_callback(lambda _f: self._wake.set())
@@ -1336,8 +1350,8 @@ class Runner:
         now = self.clock()
         if r.member is not None:         # what was said is kept also if the rest does not count
             self._keep_conversation(conn, r, res)
-        # a planner's code changes are never a candidate: only its plan (HANDOFF.md) is kept; the orchestrator,
-        # one that answers another and a checker only read
+        # a planner's code changes are never a candidate: only its plan (HANDOFF.md) is kept; of the orchestrator's only its
+        # documents; one that answers another and a checker only read
         keep = r.role == "work" and bool(res.patch.strip())
         patch_digest = self.objects.put(res.patch) if keep else None
         handoff_digest = self.objects.put(res.handoff.encode()) if res.handoff and (r.handoff or r.role == "plan") else None
@@ -1361,6 +1375,15 @@ class Runner:
             result |= {"summary": checking.words(res.cli.summary)[:SUMMARY_CHARS], "risks": list(found.risks), "limits": [checking.UNFINISHED] * unfinished}
             if wrong := {n: why for n, why in found.wrong.items() if n in r.proofs}:      # of a test it has not seen it can say nothing
                 result |= {"proof_wrong": sorted(wrong), "proof_why": {str(n): why for n, why in wrong.items()}}
+        if r.task is not None:
+            repo = grader_mod.repo_path(r.task).resolve()
+            left, texts = chats.documents(repo, r.task.base_commit, res.patch)
+            if left:
+                if r.member is not None:         # at once, so they are there whatever becomes of the round
+                    asked = conn.execute("SELECT text FROM chat_messages WHERE job_id = %s", (r.job_id,)).fetchone()
+                    library.keep(repo.parent, texts, chats.title_of(asked["text"]) if asked else "")
+                result |= {"documents": self.objects.put(left), "document_paths": list(texts)}
+                store.put_artifact(conn, r.job_id, result["documents"], "patch", [r.parent_digest] if r.parent_digest else [], r.attempt_id)
         if res.left_out:
             result["left_out"] = res.left_out
         if res.environment:

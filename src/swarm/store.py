@@ -296,10 +296,11 @@ def swarm_view(conn: psycopg.Connection, job_id: UUID, job: dict | None = None, 
         # a plan that had to go back was told to nobody
         last = next((w for w in reversed(work) if w["role"] == "route"), None)
         asked = orchestrator.asked(r["outcome_reason"], [(w["role"], w["said"] or "") for w in work])
+        left = chats.documents_left(conn, r["job_id"]) if asked else None
         rounds.append(RoundView(r["text"], called.get(r["to_agent"], ""),
                                 tuple((called[w["agent_id"]], orchestrator.without_plan(w["said"] or "")) for w in work if w["role"] != "route" or w is last),
-                                _told(conn, r["job_id"], called), "It ended with these questions to the person." if asked else r["ended"], asked,
-                                str(r["job_id"]), r["ended"] == chats.TAKEN_OUT, frozenset(j for j, there in ((r["known"] or {}).get("folder") or {}).items() if not there)))
+                                _told(conn, r["job_id"], called), r["ended"] if left or not asked else "It ended with these questions to the person.", asked,
+                                bool(asked) and orchestrator.designs(work[-1]["said"] or ""), str(r["job_id"]), r["ended"].startswith(chats.TAKEN_OUT), frozenset(j for j, there in ((r["known"] or {}).get("folder") or {}).items() if not there)))
     facts = now["facts"]
     return SwarmView(attached.noted(now["text"], now["files"], now["position"]), known.get(now["to_agent"]), next((known[m.id] for m in seen if m.kind == team.ORCHESTRATOR), None),
                      tuple(known[m.id] for m in seen if m.kind == team.WORKER and (mates or m.id not in mine - old)), tuple(rounds[-ROUNDS_KNOWN:]),
@@ -328,7 +329,7 @@ def _did(conn: psycopg.Connection, agents: list[UUID], before: int, objects: Obj
                                (SELECT e.metrics FROM evidence e WHERE e.job_id = a.job_id AND e.artifact_digest = a.output_digest AND e.stage = 'screen'
                                 ORDER BY e.id DESC LIMIT 1) e, jsonb_path_query(e.metrics, '$.gate.changes[*].path') WITH ORDINALITY p(path, n)
                            -- a patch has what it started from in it, too, and that was somebody else's
-                           WHERE p.path <> ALL (ARRAY(
+                           WHERE NOT starts_with(p.path #>> '{}', 'docs/superpowers/') AND p.path <> ALL (ARRAY(
                                SELECT jsonb_path_query(b.metrics, '$.gate.changes[*].path') FROM evidence b WHERE b.job_id = a.job_id AND b.stage = 'screen'
                                    AND (b.artifact_digest = t.parent_digest OR t.told->'joins' ? b.artifact_digest)))
                            ORDER BY p.n LIMIT %(files)s) END AS files
@@ -404,6 +405,7 @@ def _session(conn: psycopg.Connection, job_id: UUID, a: dict, objects: Objects |
         conflicts=tuple(result.get("conflicts") or ()),
         rebuild=result.get("rebuild") or "",
         proof_digest=result.get("proof_digest") if a["state"] == "succeeded" else None,
+        documents=result.get("documents") if a["state"] == "succeeded" else None,
     )
 
 

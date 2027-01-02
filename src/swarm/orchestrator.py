@@ -1,11 +1,13 @@
 """The strategy `orchestrated`: a project's orchestrator reads each message and decides who does what. Pure, like
 `swarm.strategies`: the plan is read from what the orchestrator said, so a restarted runner decides the same.
 
-The orchestrator is an agent like the others. It sees the project, but its changes are thrown away; it ends with a
+The orchestrator is an agent like the others. It sees the project, but of its changes only the documents of a design or a
+plan are kept (`_with_documents`); it ends with a
 block (swarm.plans) that says one of
 
   answer    its words are the answer, and nobody else starts;
-  ask       up to three questions to the person. The round is over, and their answer is the next message. Not twice in a row;
+  ask       up to three questions to the person. The round is over, and their answer is the next message. Not twice in a row,
+            unless the two work out a design or a plan ("design": true; the skills of swarm.skills);
   work      as many agents as it wants, each with its own part, at the same time, or after the parts it needs. One that is
             named goes on with its own conversation, and can take over what others did before ("from"). Code puts the results
             together (Merge);
@@ -75,8 +77,8 @@ from swarm import areas, plans, proof
 from swarm.attached import without
 from swarm.crew import Want, tester
 from swarm.names import agent_name
-from swarm.plans import Part, Plan, questions, read, without_plan  # noqa: F401 - used through this module
-from swarm.prompts import (_brief, _others, back_prompt, check_prompt, compete_prompt, finish_prompt, named_files, proof_prompt, repair_prompt, reply_prompt,
+from swarm.plans import Part, Plan, designs, questions, read, without_plan  # noqa: F401 - used through this module
+from swarm.prompts import (_brief, _others, back_prompt, before_answers, check_prompt, compete_prompt, finish_prompt, named_files, proof_prompt, repair_prompt, reply_prompt,
                            learned, manner, route_prompt, task_prompt, with_conflicts, with_log, with_start, wrong_with)
 from swarm.strategy import CANDIDATE_VERDICTS, best_candidate, best_failed, deadline_guard, failure
 from swarm.views import AgentView, Decision, Freeze, JobView, Merge, ProofView, RunningSession, SessionRecord, Stop, Wait, WorkOrder
@@ -87,10 +89,10 @@ TRIES = 2                        # at a turn; only a lost one is repeated
 REPAIRS = 2
 CHECKS = 2                       # in a round, also those that are lost
 REPAIR, CHECK, JOIN, FINISH = 0, 1, 2, 3       # lanes of the waves after the first; from FINISH on: what a part left out, by its place
-ROUTE_TIMEOUT_S, REPLY_TIMEOUT_S, CHECK_TIMEOUT_S, PROOF_TIMEOUT_S = 900, 300, 900, 600
+ROUTE_TIMEOUT_S, REPLY_TIMEOUT_S, CHECK_TIMEOUT_S, PROOF_TIMEOUT_S = 1800, 300, 900, 600       # of the first most is for a written plan
 # Of the budget above the grading reserve. Held while a turn runs, and what it did not use comes back. The orchestrator runs alone,
-# so holding more for it takes nothing from others; with 10 percent of $3, Codex could not send its first long request
-ROUTE_PERCENT, WORK_PERCENT, CHECK_PERCENT, LATER_PERCENT, REPLY_PERCENT, PROOF_PERCENT = 15, 45, 10, 25, 15, 10
+# so holding more for it takes nothing from others; with 15 percent of $3, Codex could not go on with a talk about a design
+ROUTE_PERCENT, WORK_PERCENT, CHECK_PERCENT, LATER_PERCENT, REPLY_PERCENT, PROOF_PERCENT = 30, 45, 10, 25, 15, 10
 SETTLE = "settle what does not fit together"      # the brief of who gets two versions of a file
 NEARLY_FULL = 80                 # percent of an agent's memory: from here on it starts anew, and gets no work that anybody can do
 MOST = 0.5                       # of a part's files: who has more owns them
@@ -146,15 +148,13 @@ def _wrong(view: JobView, plan: Plan) -> tuple[str, ...]:
     """Why a plan goes back. What the person wrote is the message, what they told the orchestrator while it decided, and what
     this is the answer to or was left open before."""
     swarm = view.swarm
-    if plan.do == "ask" and swarm.rounds and swarm.rounds[-1].questions:
-        return ("The person has just answered your questions, so do not ask again. Decide with what you know, and say in \"assumed\" what you take for granted.",)
+    if plan.do == "ask" and not plan.design and swarm.rounds and swarm.rounds[-1].questions:
+        return ("The person has just answered your questions, so do not ask again. Decide with what you know, and say in \"assumed\" what you take for granted. "
+                'Only while you work out a design or a plan with them you may go on asking, with "design": true.',)
     if plan.do == "compete" and swarm.crew:
         return ("The person named the agents, and they do not compete. Give each its own part, by name.",)
     said = [swarm.message, *(text for name, text in swarm.told if swarm.orchestrator and name == swarm.orchestrator.name), *(words for words, _ in swarm.unproven)]
-    for r in reversed(swarm.rounds):
-        if not r.questions:
-            break
-        said.append(r.text)
+    said += before_answers(swarm)
     return plans.problems(plan, "\n".join(said), swarm.agents)
 
 
@@ -178,7 +178,28 @@ def decide(view: JobView, compete, *, grade_margin_s: int, min_hold_micros: int)
     """`compete(view)`: the rules for two agents on one task (swarm.strategies)."""
     order = _decide(without_replies(view), compete, grade_margin_s=grade_margin_s, min_hold_micros=min_hold_micros)
     order = _reply(view, grade_margin_s, min_hold_micros) or order if isinstance(order, Wait) else order
+    order = _with_documents(view, order)
     return _of_crew(view, order) if view.swarm.crew and isinstance(order, WorkOrder) else order
+
+
+def _documents(view: JobView) -> str | None:
+    """The design and the plan that the orchestrator wrote down in this round."""
+    return next((s.documents for s in reversed(view.sessions) if s.role == "route" and not s.lost and s.documents), None)
+
+
+def _with_documents(view: JobView, order: Decision) -> Decision:
+    """The work starts from them, so the agents can read them and they are in the result. Like all that a part started from, they have
+    to come first when parts are put together."""
+    left = _documents(view)
+    if left is None:
+        return order
+    if isinstance(order, Merge):
+        return replace(order, patches=(left, *order.patches), starts=(None, *(order.starts or (None,) * len(order.patches))))
+    if not isinstance(order, WorkOrder) or order.role not in ("work", "route"):
+        return order
+    if order.join:
+        return replace(order, join=(left, *order.join), starts=(None, *(order.starts or (None,) * len(order.join))))
+    return order if order.parent_digest else replace(order, parent_digest=left)
 
 
 def _of_crew(view: JobView, order: WorkOrder) -> WorkOrder:
@@ -333,7 +354,7 @@ def held(view: JobView, digests) -> JobView:
 def agreed_on(view: JobView) -> str:
     """All that names something: the tests may use that, and nothing that somebody only guesses."""
     plan = plan_of(view)
-    said = [r.text for r in view.swarm.rounds[-1:] if r.questions] + [view.swarm.message]
+    said = [*before_answers(view.swarm), view.swarm.message]
     if plan is not None:
         said += [x for r in plan.requirements for x in (r.words, r.expect)] + [x for i in plan.interfaces for x in (i.name, i.spec)] + [plan.start]
     return "\n".join(said)

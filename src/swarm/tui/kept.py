@@ -46,6 +46,14 @@ class Kept:
         rest = [j for j in self.applied() if j not in jobs]
         self._write(applied=(rest + jobs if applied else rest)[-MOST:], untold=dict(list((self.untold() | dict.fromkeys(jobs, applied)).items())[-MOST:]))
 
+    def documents(self) -> list[str]:
+        """The rounds of which only the design or the plan is in the folder."""
+        got = self._read().get("documents")
+        return [x for x in got if isinstance(x, str)] if isinstance(got, list) else []
+
+    def wrote(self, job: str) -> None:
+        self._write(documents=[*(j for j in self.documents() if j != job), job][-MOST:])
+
     def untold(self) -> dict[str, bool]:
         """The results put in or taken out of which swarmd does not know."""
         got = self._read().get("untold")

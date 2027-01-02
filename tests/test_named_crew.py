@@ -42,7 +42,7 @@ OF = kinds([sources.build(kind="subscription", agent="claude", model=SONNET), so
 def test_without_a_crew_every_prompt_is_as_it_was():
     """Letter by letter: of version 0.2, and the three of the orchestrator of after 0.3.0. A prompt that is changed on purpose gets a new number here."""
     assert {k: hashlib.sha256(p.encode()).hexdigest()[:16] for k, p in every("w").items()} == {
-        "route": "4d9c548a6760c288", "route again": "93483d6e0d94d4dc", "back": "f41ac73f73c23a0e", "compete": "34aa7cd791137aba", "task": "90cf6b6b0ff83353",
+        "route": "cfd692ae27e61c7b", "route again": "6a6c8011035682e2", "back": "213f1cd61c4b95f6", "compete": "34aa7cd791137aba", "task": "90cf6b6b0ff83353",
         "task again": "db8a0eb4be092a3d", "task after": "ac25effe58b3c563", "finish": "77a1251cba8a8ea8", "finish again": "103c0ae291af3911",
         "check": "b821cb3bb5d87544", "proof": "67892c6e055c81a5", "proof again": "fac25c5279700d05", "reply": "1cb77e202ee59cdf", "repair": "f7d4cbfb612c63c1",
         "repair again": "5dae5920ae1f3963", "settle": "2290bbf0898642a2", "settle again": "6a53a1fab04d3067", "repair of one": "4c0abdbdd6893c4d"}

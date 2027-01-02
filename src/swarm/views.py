@@ -36,6 +36,7 @@ class SessionRecord:
     conflicts: tuple[str, ...] = ()  # role merge: files in which the parts do not fit together
     rebuild: str = ""                # role merge: the end of what the build printed, if it failed on the parts put together
     proof_digest: str | None = None  # the hidden tests it left (swarm.proof)
+    documents: str | None = None     # role route: a patch with the design or the plan it wrote down (swarm.skills)
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class RoundView:
     told: tuple[tuple[str, str], ...] = ()     # who was told what meanwhile
     ended: str = ""
     questions: tuple[str, ...] = ()  # the round ended with these, from the orchestrator to the person
+    design: bool = False             # they are about a design or a plan that the two work out, so more may follow
     id: str = ""
     out: bool = False                # the person took its result out of the project again
     outs: frozenset[str] = frozenset()         # the rounds of which that was so when this one began

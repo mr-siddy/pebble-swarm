@@ -13,7 +13,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from swarm import chats, daemon, metering, people, sources, store
+from swarm import chats, daemon, library, metering, people, sources, store
 from swarm.agents import CliResult
 from swarm.api import create_app
 from swarm.config import Settings
@@ -132,10 +132,14 @@ THINGS = [
     (("POST", "/chats/{chat_id}/model"), {"who": "orchestrator", "model": None}),
     (("GET", "/chats/{chat_id}/preferences"), None), (("POST", "/chats/{chat_id}/preferences"), {"text": "x"}), (("DELETE", "/chats/{chat_id}/messages/{message_id}"), None),
     (("POST", "/chats/{chat_id}/folder"), {}), (("POST", "/chats/{chat_id}/fresh"), None),
+    (("GET", "/chats/{chat_id}/documents"), None), (("GET", "/chats/{chat_id}/documents/{version}"), None),
     (("GET", "/agents/{agent_id}"), None), (("GET", "/agents/{agent_id}/files"), None),
     (("GET", "/jobs/{job_id}"), None), (("GET", "/jobs/{job_id}/detail"), None), (("POST", "/jobs/{job_id}/cancel"), None), (("GET", "/jobs/{job_id}/result"), None),
     (("GET", "/jobs/{job_id}/patches/{digest}"), None), (("GET", "/jobs/{job_id}/patches/{digest}/file"), None),
     (("GET", "/jobs/{job_id}/patches/{digest}/project.zip"), None), (("GET", "/jobs/{job_id}/shots/{digest}"), None)]
+
+
+PLAN = "docs/superpowers/plans/p.md"
 
 
 class Lab:
@@ -159,10 +163,13 @@ class Lab:
         self.digest = row["digest"]
         db.execute("INSERT INTO job_artifacts (job_id, digest, kind) VALUES (%s, %s, 'shot') ON CONFLICT DO NOTHING", (self.job, self.digest))
         self.agent = db.execute("SELECT id FROM agents WHERE chat_id = %s LIMIT 1", (self.chat,)).fetchone()["id"]
+        [root] = home.rglob(f"{self.chat}/repo")
+        library.keep(root.parent, {PLAN: b"ann secret plan"}, "ann secret")
+        self.version = library.listed(root.parent)[0]["versions"][0]["version"]
 
     def path(self, template: str) -> str:
-        return template.format(chat_id=self.chat, message_id=self.waits, agent_id=self.agent, job_id=self.job, digest=self.digest) + (
-            "?path=app.py" if template.endswith("/file") else "")
+        return template.format(chat_id=self.chat, message_id=self.waits, agent_id=self.agent, job_id=self.job, digest=self.digest, version=self.version) + (
+            "?path=app.py" if template.endswith("/file") else f"?path={PLAN}" if template.endswith("/{version}") else "")
 
 
 PATCH = b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-owner = 'ann-1'\n+owner = 'ann secret'\n"
@@ -203,6 +210,8 @@ def test_the_same_paths_answer_ann(lab):
         r = lab.ann.get(lab.path(path))
         assert r.status_code == 200, (path, r.text)
     assert "ann secret" in lab.ann.get(lab.path("/jobs/{job_id}/patches/{digest}/file")).text
+    assert lab.ann.get(lab.path("/chats/{chat_id}/documents/{version}")).text == "ann secret plan"
+    assert [d["path"] for d in lab.ann.get(lab.path("/chats/{chat_id}/documents")).json()["documents"]] == [PLAN]
     assert lab.ann.delete(lab.path("/chats/{chat_id}/messages/{message_id}")).status_code == 200
 
 
