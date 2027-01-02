@@ -12,23 +12,23 @@
     "test": "esbuild test/live.test.ts test/experiment.test.ts test/steps.test.ts test/map.test.ts test/chat.test.ts test/local.test.ts test/graph.test.ts test/card.test.tsx --bundle --platform=node --format=esm --packages=external --log-level=warning --out-extension:.js=.mjs --outdir=node_modules/.cache/tests && node node_modules/.cache/tests/live.test.mjs && node node_modules/.cache/tests/experiment.test.mjs && node node_modules/.cache/tests/steps.test.mjs && node node_modules/.cache/tests/map.test.mjs && node node_modules/.cache/tests/chat.test.mjs && node node_modules/.cache/tests/local.test.mjs && node node_modules/.cache/tests/graph.test.mjs && node node_modules/.cache/tests/card.test.mjs"
   },
   "dependencies": {
-    "@fontsource/ibm-plex-mono": "^5.1.0",
-    "@fontsource/ibm-plex-sans": "^5.1.0",
+    "@fontsource/ibm-plex-mono": "^6.0.2",
+    "@fontsource/ibm-plex-sans": "^6.0.2",
     "@react-three/fiber": "^9.0.0",
-    "@react-three/postprocessing": "^3.2.2",
+    "@react-three/postprocessing": "^3.2.4",
     "postprocessing": "^6.39.6",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "three": "^0.187.0",
-    "zustand": "^5.0.0"
+    "three": "^0.188.0",
+    "zustand": "^5.1.1"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "@types/three": "^0.187.0",
-    "@vitejs/plugin-react": "^6.3.1",
+    "@types/three": "^0.188.0",
+    "@vitejs/plugin-react": "^6.4.0",
     "esbuild": "^0.28.2",
     "typescript": "^7.1.2",
-    "vite": "^8.4.4"
+    "vite": "^8.4.6"
   }
 }
