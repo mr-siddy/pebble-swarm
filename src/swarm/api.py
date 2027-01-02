@@ -34,7 +34,7 @@ GET  /agents/{id}/files?path=  while it works: the files it has changed so far, 
 GET  /tasks                task folders that can be submitted
 POST /ui/codes, /ui/session  sign a browser in (swarm.webui)
 GET  / and /assets/*       the web UI
-GET  /healthz
+GET  /healthz              whether it runs, and its version
 
 Access control (the API is for the owner of this machine, on loopback, but a browser on the
 same machine can reach loopback too: cross-site requests and DNS rebinding):
@@ -79,6 +79,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from functools import partial
+from importlib import metadata
 from inspect import signature
 from typing import Annotated, Callable
 from uuid import UUID
@@ -610,7 +611,8 @@ def create_app(settings: Settings, *, config: ApiConfig | None = None,
     def healthz() -> dict:
         with conn_factory() as conn:
             conn.execute("SELECT 1")
-        return {"ok": True, "command": say}         # for the page, also when it is signed out
+        # command: for the page, also when it is signed out
+        return {"ok": True, "command": say, "version": metadata.version("pebble-swarm")}
 
     @app.post("/ui/codes")
     def ui_code() -> dict:

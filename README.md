@@ -38,7 +38,14 @@ Pebble Swarm lets one or several coding agents (Claude Code, Codex, or Codex wit
 
 You can also hand over a bug or a slow program with [hidden tests of your own](#your-own-task). Then only a fix that passes them is accepted. Every job ends with a signed result: the patch, the checks and the bill.
 
-### New in version 0.3
+### New in version 0.3.1
+
+- **Say once how the orchestrator is to work**, for one project or for all of yours: `/preferences Ask me before adding a package`. Programs can do the same. [Preferences for the orchestrator](#preferences-for-the-orchestrator)
+- **The orchestrator has clearer instructions.** It begins with one agent and takes more only if the parts can be done on their own, so expect fewer agents than in 0.3.0. There is still no limit.
+
+Both were tested with scripted answers, not with real models.
+
+### Since version 0.3
 
 - **Programs can name the agents**: up to eight, each with a name, instructions, a kind and a model. [Agents you name](#agents-you-name)
 - **One server can serve several people**, each with their own logins, projects and results. It is off unless you set it up. [Several people on one server](#several-people-on-one-server)
@@ -429,6 +436,8 @@ What `/preferences` sets in the terminal app, your program can set too. A text h
 | `POST /chats/{id}/preferences` with `{"text": "..."}` | sets those for this project |
 | `GET /preferences`, `POST /preferences` with `{"text": "..."}` | the same for all projects |
 | `"preferences": "..."` in `POST /chats` or `POST /chats/{id}/messages` | sets those for this project together with a message |
+
+They are there since 0.3.1. An older version refuses a message with `preferences`, so ask first: `GET /healthz` says the `version`, and before 0.3.1 it says none.
 
 They count from the next round on; one that already runs keeps what it began with. Only the orchestrator reads them, and they never count as part of a request. It is told to put them before its own rules on how many agents to start and when to ask or to check, but no code enforces them. They do not change spending limits, tests or how results are checked. A message sent directly to an agent does not go through the orchestrator, so they do not count there. Tested with scripted answers, not with real models.
 
