@@ -1,6 +1,7 @@
 """Local HTTP API: submit validation, idempotency, status, cancel, result."""
 from __future__ import annotations
 
+import tomllib
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID
@@ -80,6 +81,12 @@ def job_count(db) -> int:
 def test_healthz(client):
     r = client.get("/healthz")
     assert r.status_code == 200 and r.json()["ok"] is True
+
+
+def test_programs_can_ask_which_version_this_is(client):
+    """Requests refuse fields they do not know, so a program has to know before it sends a new one."""
+    said = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]["version"]
+    assert client.get("/healthz").json()["version"] == said
 
 
 def test_submit_creates_job_with_task_defaults(client, db, task, rate_file, now):
