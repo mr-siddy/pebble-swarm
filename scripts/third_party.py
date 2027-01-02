@@ -206,7 +206,12 @@ def render(root: Path = ROOT) -> str:
     for what, where, licence, link, text in INSIDE:
         out.append(f"| [{what}]({link}) | {where} | {_checked(what, licence, WEB_LICENCES)} |")
         texts.append((what, licence, text))
+    skills = root / "src" / "swarm" / "superpowers"
+    release = re.search(r"release ([\d.]+)", (skills / "README.md").read_text(encoding="utf-8"))[1]
     out += ["", "The fonts are IBM Plex Sans and IBM Plex Mono, as those packages deliver them, under the SIL Open Font License 1.1.", "",
+            "## Inside the package: skills for the orchestrator", "",
+            f"Two skills of [Superpowers](https://github.com/obra/superpowers/tree/v{release}) {release}, unchanged, under the MIT License:", "",
+            _block((skills / "LICENSE").read_text(encoding="utf-8")),
             "## Installed beside the package: Python", "",
             "`pip` or `uv` downloads these from PyPI. They are not inside our package. Some are for Windows only.", "",
             "| Package | Version | Licence |", "|---|---|---|"]

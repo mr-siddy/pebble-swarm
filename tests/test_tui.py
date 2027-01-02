@@ -106,6 +106,9 @@ def test_a_working_agent_shows_its_newest_steps_and_its_login():
     assert "1 earlier step (" in words(feed.swarm(job(attempts=[agent(steps=d["attempts"][0]["steps"][-5:])])))
 
 
+WROTE = DONE | {"outcome": "no_candidate", "reason": "answered", "card": None, "frozen_digest": None, "documents": {"digest": "d1", "paths": ["docs/superpowers/specs/shop.md"]}}
+
+
 @pytest.mark.parametrize("d, want", [
     (DONE, ["I set x to 2.", "Done, tests pass", "1 agent · 1m 05s · about $0.12 of plan use, not charged", "a.py +2 −1", "/apply"]),
     ({k: v for k, v in DONE.items() if k != "card"}, ["Done, tests pass", "a.py +2 −1"]),        # from a service that is older than this app
@@ -114,6 +117,8 @@ def test_a_working_agent_shows_its_newest_steps_and_its_login():
     (HELD, ["Not checked to the end (deadline passed)", "/apply puts"]),
     (DONE | {"outcome": "inconclusive", "reason": "deadline_passed", "card": None}, ["It did not finish (deadline passed)"]),
     (DONE | {"outcome": "no_candidate", "reason": "answered", "charged_micros": 1, "card": None}, ["Answered, no files changed", "$0.01 charged"]),
+    (WROTE, ["Wrote docs/superpowers/specs/shop.md", "Not in your folder yet", "/apply puts it there"]),
+    (WROTE | {"reason": "deadline_passed"}, ["No usable result came of it. Wrote docs/superpowers/specs/shop.md"]),
     (DONE | {"outcome": "cancelled", "card": None}, ["Stopped"]),
     (HELD | {"outcome": "cancelled", "reason": "cancelled"}, ["Stopped", "/apply puts"]),
     (DONE | {"outcome": "no_candidate", "reason": "deadline_passed", "card": None}, ["No usable result came of it (deadline passed)"]),
@@ -198,6 +203,7 @@ class Swarmd:
         self.chats: dict[str, dict] = {}
         self.people: dict[str, dict] = {}       # answers of GET /agents/{id}; else they are made from the newest job
         self.next, self.down, self.world, self.ahead = DONE, False, world(), False
+        self.documents, self.patches = {"folder": "", "documents": []}, {}
         self.wishes: dict[str, str] = {}        # by chat, and "all"
 
     @staticmethod
@@ -262,6 +268,8 @@ class Swarmd:
             return httpx.Response(200, json=self.world)
         if path == "/models":
             return httpx.Response(200, json={"kinds": self.kinds} if r.method == "GET" else {"pick": self.picked(body)})
+        if path.endswith("/documents"):
+            return httpx.Response(200, json=self.documents)
         if path.endswith("/preferences"):
             of = path.split("/")[2] if path.startswith("/chats/") else "all"
             if r.method == "POST":
@@ -306,6 +314,8 @@ class Swarmd:
         if "/shots/" in path:
             return httpx.Response(200, content=b"\x89PNG")
         if "/patches/" in path:
+            if (one := self.patches.get(path.rsplit("/", 1)[-1])) is not None:
+                return httpx.Response(200, content=one)
             return httpx.Response(200, content=PATCH)
         if path.endswith("/cancel"):
             self.jobs[path.split("/")[2]] = DONE | {"outcome": "cancelled", "card": None}
@@ -560,6 +570,56 @@ def test_what_did_not_fail_goes_in_by_itself(swarmd, tmp_path, d):
         assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and "In your folder" in screen(app)
         await type_("/undo")
         assert (tmp_path / "a.py").read_text() == "x = 1\n"
+    drive(swarmd, tmp_path, script)
+
+
+def test_a_design_goes_into_the_folder_though_nobody_built(swarmd, tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    swarmd.next = WROTE
+
+    async def script(app, pilot, type_):
+        await type_("Brainstorm a shop")
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and "In your folder" in screen(app)        # the patch that the stand-in has
+        await type_("/undo")
+        assert (tmp_path / "a.py").read_text() == "x = 1\n"
+    drive(swarmd, tmp_path, script)
+
+
+PLANNED = (b"diff --git a/docs/superpowers/plans/p.md b/docs/superpowers/plans/p.md\nnew file mode 100644\nindex 0000000..ce01362\n--- /dev/null\n"
+           b"+++ b/docs/superpowers/plans/p.md\n@@ -0,0 +1 @@\n+hello\n")
+
+
+def test_a_patch_without_some_of_its_files():
+    work = b"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+diff --git a/b b/b\n"
+    assert patches.without(PLANNED + work, ["docs/superpowers/plans/p.md"]) == work == patches.without(work, ["b"]) and patches.without(work, []) == work
+
+
+def test_the_plan_of_failed_work_goes_in_without_it(swarmd, tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    plan = tmp_path / "docs/superpowers/plans/p.md"
+    swarmd.patches = {"d2": PLANNED}
+    swarmd.next = DONE | {"outcome": "rejected", "reason": "rejected:proof", "card": card("failed", wants(1, "x is 2", "failed")),
+                          "documents": {"digest": "d2", "paths": ["docs/superpowers/plans/p.md"]}}
+
+    async def script(app, pilot, type_):
+        await type_("Set x to 2")
+        assert plan.read_text() == "hello\n" and (tmp_path / "a.py").read_text() == "x = 1\n" and "in your folder, without the rest" in screen(app)
+        await type_("/apply")
+        assert (tmp_path / "a.py").read_text() == "x = 2\ny = 3\n" and plan.exists()
+        await type_("/undo")
+        assert (tmp_path / "a.py").read_text() == "x = 1\n" and plan.exists() and "the design or plan stays" in screen(app)
+    drive(swarmd, tmp_path, script)
+
+
+def test_the_designs_and_plans_are_listed(swarmd, tmp_path):
+    async def script(app, pilot, type_):
+        await type_("/plans")
+        assert "There are no designs or plans yet" in screen(app)
+        await type_("Set x to 2")
+        swarmd.documents = {"folder": str(Path.home() / "kept"), "documents": [
+            {"path": "docs/superpowers/plans/p.md", "in_project": False, "versions": [{"version": "b" * 40, "at": "2027-01-03T10:00:00+00:00", "why": "x"}] * 2}]}
+        await type_("/plans")
+        assert all(x in screen(app) for x in ("p.md · 2 versions", "2027-01-03 10:00", "not in the project any more", "~/kept"))
     drive(swarmd, tmp_path, script)
 
 

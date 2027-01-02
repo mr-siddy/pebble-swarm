@@ -52,7 +52,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from swarm import attached, card, crew, findings, gate, names, people, preferences, requirements, talk, team
+from swarm import attached, card, crew, findings, gate, library, names, people, preferences, requirements, skills, talk, team
 from swarm.attached import clip as _clip
 from swarm.objects import CorruptObject, MissingObject, ObjectStore
 from swarm.sandbox import FSIZE_LIMIT
@@ -68,6 +68,7 @@ ANSWER_CHARS = 1_500
 CHANGED_SHOWN = 20                    # files the person changed, in what the agents are told
 STEP_S = 1.0                          # how often the driver looks for a message that can start
 REST_S = 3.0                          # after a round, before the next message starts: the result goes into the folder first
+FINALIST = "(SELECT g.parent_digest FROM tasks g WHERE g.job_id = j.id AND g.kind = 'grade' ORDER BY g.created_at, g.id LIMIT 1)"       # of job j
 KEEP = ("accepted", "inconclusive")   # outcomes whose finalist the next message builds on, unless it failed (swarm.card)
 
 SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -440,6 +441,31 @@ def with_folders(repo: Path, base: str, patch: bytes, folders: Sequence[str], fi
     return _difference(repo, base, _with(repo, base, made, folders, now))
 
 
+def documents(repo: Path, base: str, patch: bytes) -> tuple[bytes, dict[str, bytes]]:
+    """What is left of the orchestrator's changes, and each file: only its new and changed documents count (swarm.skills)."""
+    if not patch.strip():
+        return b"", {}
+    try:
+        was, now = _files(repo, base), _files(repo, commit_patch(repo, base, patch))
+    except RuntimeError as e:
+        log.warning("the documents of the orchestrator cannot be read: %s", e)
+        return b"", {}
+    kept: dict[bytes, tuple[str, str]] = {}
+    texts = {}
+    for path, (mode, sha) in sorted(now.items()):
+        if was.get(path) != (mode, sha) and mode in ("100644", "100755") and path.endswith(b".md") and _below(path, skills.FOLDERS) and len(kept) < skills.MOST_FILES:
+            content = gate._git(repo, "cat-file", "blob", sha).stdout
+            if len(content) <= skills.MOST_BYTES and b"\0" not in content:
+                kept[path], texts[os.fsdecode(path)] = ("100644", sha), content
+    return (_difference(repo, base, _with(repo, base, base, (), kept)), texts) if kept else (b"", {})
+
+
+def documents_in(repo: Path, commit: str) -> dict[str, bytes]:
+    """All designs and plans that the project has."""
+    return {os.fsdecode(path): gate._git(repo, "cat-file", "blob", sha).stdout for path, (mode, sha) in _files(repo, commit).items()
+            if mode in ("100644", "100755") and path.endswith(b".md") and _below(path, skills.FOLDERS)}
+
+
 def ignored(repo: Path, commit: str, names: Collection[str]) -> set[str]:
     """Those of these files that the project tells git to ignore, and that are not in `commit` all the same."""
     there = _files(repo, commit)
@@ -539,6 +565,7 @@ NOTHING = "Nothing usable came of it, and nothing was kept."
 FAILED = "The result failed its checks, so it is not part of the files you have, unless they put it there themselves."
 FAILED_IN = "The result failed its checks, but the person put it in all the same, so it is part of the files you have."
 TAKEN_OUT = "There was a result, but the person took it out of the project again, so it is not part of the files you have."
+DOCUMENTS = " These documents were written, and are part of the files you have: {files}."
 UNGRADED = "A result was kept and is part of the files you have, but it was not checked to the end."
 
 
@@ -567,7 +594,30 @@ def rounds(conn: psycopg.Connection, chat_id: UUID, after: int = 0, folder: Mapp
     return rows
 
 
+def documents_left(conn: psycopg.Connection, job_id: UUID) -> dict[str, Any] | None:
+    """{"digest", "paths"} of the design or plan from a closed round, if its result does not bring them into the project: nobody
+    built, it was stopped, or it failed. They become a part of the project all the same."""
+    row = conn.execute(
+        f"SELECT a.result->>'documents' AS digest, a.result->'document_paths' AS paths, j.outcome, {FINALIST} AS finalist "
+        "FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN jobs j ON j.id = a.job_id WHERE j.id = %s AND j.state = 'closed' AND t.role = 'route' "
+        "AND a.state = 'succeeded' AND a.result ? 'documents' ORDER BY a.created_at DESC, a.id DESC LIMIT 1", (job_id,)).fetchone()
+    if row is None or row["outcome"] in KEEP and row["finalist"] and not card.failed(conn, job_id):
+        return None
+    return {"digest": row["digest"], "paths": row["paths"] or []}
+
+
 def _ended(conn: psycopg.Connection, r: dict) -> str:
+    left = documents_left(conn, r["job_id"])
+    if left is None:
+        return _result_of(conn, r)
+    if not r["finalist"]:
+        if r["in_folder"] is False:
+            return TAKEN_OUT
+        return ("It was answered." if r["outcome_reason"] == "answered" else "Nothing usable was built.") + DOCUMENTS.format(files=", ".join(left["paths"]))
+    return _result_of(conn, r) + DOCUMENTS.format(files=", ".join(left["paths"]))
+
+
+def _result_of(conn: psycopg.Connection, r: dict) -> str:
     if r["outcome_reason"] == "answered":
         return ENDED["answered"]
     if r["finalist"] and r["in_folder"] is False:
@@ -750,6 +800,7 @@ class Chats:
         shutil.rmtree(root, ignore_errors=True)    # left by a crash: no chat has it
         try:
             left_out = make_repo(root / "repo", folder, self.room() if folder else None, shared=self.shared)
+            self._keep_documents(root, "refs/heads/main")
         except BaseException:
             shutil.rmtree(root, ignore_errors=True)
             raise
@@ -763,19 +814,44 @@ class Chats:
     def _keep_last(self, conn: psycopg.Connection, repo: Path, chat_id: UUID) -> None:
         """The last round's result becomes a part of `main`, unless it failed: once, because then `main` is no longer what it started from."""
         last = conn.execute(
-            "SELECT m.job_id, m.base_commit, m.in_folder, j.outcome, (SELECT t.parent_digest FROM tasks t WHERE t.job_id = j.id AND t.kind = 'grade' "
-            "ORDER BY t.created_at, t.id LIMIT 1) AS finalist FROM chat_messages m JOIN jobs j ON j.id = m.job_id "
+            f"SELECT m.job_id, m.base_commit, m.in_folder, j.outcome, {FINALIST} AS finalist "
+            "FROM chat_messages m JOIN jobs j ON j.id = m.job_id "
             "WHERE m.chat_id = %s ORDER BY m.position DESC LIMIT 1", (chat_id,)).fetchone()
-        if last is None or last["outcome"] not in KEEP or not last["finalist"] or last["base_commit"] != _rev(repo, "refs/heads/main"):
+        if last is None or last["base_commit"] != _rev(repo, "refs/heads/main"):
             return
-        # it waits; if the person takes it, it is a change of theirs (`sync`). Or they took it out before anybody looked
-        if card.failed(conn, last["job_id"]) or last["in_folder"] is False:
+        if left := documents_left(conn, last["job_id"]):         # only the design or the plan, unless that was all and they took it out
+            if last["in_folder"] is False and not last["finalist"]:
+                return
+            last["finalist"] = left["digest"]
+        # a failed one waits; if the person takes it, it is a change of theirs (`sync`). Or they took it out before anybody looked
+        elif last["outcome"] not in KEEP or not last["finalist"] or card.failed(conn, last["job_id"]) or last["in_folder"] is False:
             return
         try:
             commit = commit_patch(repo, last["base_commit"], self.objects.get(last["finalist"]))
         except (MissingObject, CorruptObject, RuntimeError) as e:
             raise ChatError(f"the last result can no longer be read, so this chat cannot continue: {e}") from None
         gate._git(repo, "update-ref", "refs/heads/main", commit)
+
+    @staticmethod
+    def _keep_documents(root: Path, commit: str) -> None:
+        """The versions that the person or the agents made of a design or a plan."""
+        library.make(root)
+        library.keep(root, documents_in(root / "repo", commit), "Changed in the project")
+
+    def documents(self, conn: psycopg.Connection, chat_id: UUID) -> dict[str, Any]:
+        """All designs and plans of a project with their versions, and the folder that they are kept in (swarm.library)."""
+        root = self._of(conn, chat_id)
+        there = _files(root / "repo", "refs/heads/main")
+        return {"folder": str(root / library.NAME), "documents": [d | {"in_project": os.fsencode(d["path"]) in there} for d in library.listed(root)]}
+
+    def document(self, conn: psycopg.Connection, chat_id: UUID, version: str, path: str) -> bytes | None:
+        return library.read(self._of(conn, chat_id), version, path)
+
+    def _of(self, conn: psycopg.Connection, chat_id: UUID) -> Path:
+        chat = find(conn, self.tenant, chat_id)
+        if chat is None:
+            raise LookupError(str(chat_id))
+        return self._root(chat["id"])
 
     def _look(self, conn: psycopg.Connection, chat: dict) -> Synced:
         """What the next round starts from. No round may be open."""
@@ -784,6 +860,7 @@ class Chats:
         if not chat["folder"]:
             main = _rev(repo, "refs/heads/main")
             findings.project_is_now(conn, chat["id"], lambda: contents(repo, main))
+            self._keep_documents(repo.parent, main)
             return Synced(main, LeftOut(chat["left_out"], chat["too_large"]))
         if not Path(chat["folder"]).is_dir():
             raise ChatError(f"there is no folder {chat['folder']} any more")
@@ -791,6 +868,7 @@ class Chats:
             raise ChatError(f"{chat['folder']} is not the folder it was")
         found = sync(repo, Path(chat["folder"]), self.room(), shared=self.shared)
         findings.project_is_now(conn, chat["id"], lambda: contents(repo, found.base))
+        self._keep_documents(repo.parent, found.base)
         conn.execute("UPDATE chats SET left_out = %s, too_large = %s WHERE id = %s", (found.left_out.secrets, found.left_out.large, chat["id"]))
         return found
 

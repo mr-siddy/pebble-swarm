@@ -25,6 +25,17 @@ def changes(patch: bytes) -> list[tuple[str, int, int]]:
     return out
 
 
+def without(patch: bytes, names: list[str]) -> bytes:
+    """The patch without what it does to these files."""
+    out, keep = [], True
+    for line in patch.splitlines(keepends=True):
+        if line.startswith(b"diff --git "):          # no line of a file begins like this, they have a sign before them
+            keep = not any(line.rstrip(b"\r\n") == f"diff --git a/{n} b/{n}".encode() for n in names)
+        if keep:
+            out.append(line)
+    return b"".join(out)
+
+
 def makes_links(patch: bytes) -> bool:
     """Whether it creates a link: that one could lead out of the folder, so a person looks at it first."""
     return any(x in (b"new file mode 120000", b"new mode 120000") for x in patch.split(b"\n"))

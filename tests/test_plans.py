@@ -140,7 +140,7 @@ def test_a_start_that_the_orchestrator_says_itself_is_an_answer():
     command = "Start it like this:\n```run\npython3 -m app 8000\nhttp://localhost:8000\n```"
     both = command + '\n```swarm\n{"do": "answer"}\n```'
     assert read(command, ()) is None and read(both, ()).do == "answer" and without_plan(both) == command
-    only_a_start = prompts.ROUTE_RULES.split("2. **Only a start.**")[1].split("3. **A question")[0]
+    only_a_start = prompts.ROUTE_RULES.split("2. **Only a start.**")[1].split("3. **A design")[0]
     assert '{"do": "answer"}' in only_a_start and "must end with" not in only_a_start
 
 
